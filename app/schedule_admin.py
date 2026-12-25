@@ -1,9 +1,10 @@
 """Admin form adapter. Preview uses only reads; there is no dispatch entry point."""
 from contextlib import closing
 from datetime import datetime
+import os
 import re
 import sqlite3
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import Conflict, Invalid, Task, folder_key, task_folders
 from .scheduler import Fixed, Interval, Manual, ScheduledTask, Scheduler
@@ -131,7 +132,26 @@ class ScheduleAdmin:
         session=db.execute('SELECT needs_auth FROM sessions WHERE id=?',(account,)).fetchone()
         auth='paused' if paused or session and session[0] else 'verified' if session else 'unverified'
         rule=task.schedule
-        zone=rule.timezone if isinstance(rule,Fixed) else 'UTC'
+        if isinstance(rule,Fixed):
+            zone=rule.timezone
+        else:
+            adv=getattr(task,'advanced',None)
+            candidates=(
+                getattr(adv,'archive_timezone',None) if adv is not None else None,
+                os.environ.get('TZ'),
+                'Asia/Shanghai',
+                'UTC',
+            )
+            zone='UTC'
+            for candidate in candidates:
+                if not candidate:
+                    continue
+                try:
+                    ZoneInfo(candidate)
+                    zone=candidate
+                    break
+                except (ZoneInfoNotFoundError,ValueError,OSError):
+                    continue
         state=None if adding else self._state()
         pending=bool(state and state['claim'])
         pending_status=None
@@ -156,8 +176,7 @@ class ScheduleAdmin:
             else:
                 due=rule.after(self.clock.now)
             try:
-                label=datetime.fromtimestamp(due,ZoneInfo(zone)).isoformat(' ',timespec='seconds')
-                label=label[:-6]+' '+label[-6:]
+                label=datetime.fromtimestamp(due,ZoneInfo(zone)).strftime('%Y-%m-%d %H:%M:%S')
             except (OverflowError,OSError,ValueError):
                 label='超出日历显示范围'
         return dict(rule=form(rule),timezone=zone,auth=auth,pending=pending,pending_status=pending_status,
