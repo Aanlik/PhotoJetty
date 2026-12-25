@@ -267,7 +267,11 @@ esac
 """,
         )
 
-        subprocess.run([str(fnpack), 'build', '--nosign'], cwd=pkg, check=True)
+        build_help = subprocess.run([str(fnpack), 'build', '--help'], capture_output=True, text=True, check=False)
+        build_cmd = [str(fnpack), 'build']
+        if '--nosign' in (build_help.stdout + build_help.stderr):
+            build_cmd.append('--nosign')
+        subprocess.run(build_cmd, cwd=pkg, check=True)
         built_fpk = pkg / f'{args.app_id}.fpk'
         dest = BUILD / f'{args.app_id}-native-{args.version}.fpk'
         shutil.copy2(built_fpk, dest)
