@@ -1,0 +1,856 @@
+import asyncio
+import fcntl
+import json
+import secrets
+import shutil
+import sqlite3
+import tempfile
+import re
+import os
+import stat
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from .gateway import Gateway, listener
+from . import deployment
+from . import config as task_config
+from .config import Conflict
+from .engine import execute, preview_options
+from .events import EventLog, TERMINAL
+from .retention import load_retention, save_retention
+from .run_logs import CATEGORIES as LOG_CATEGORIES
+from .discovery import DiscoveryCache, discover_account
+from .trial_cleanup import cleanup_trials, preview_trials
+from .authorized_mounts import ROOT_ID, list_roots, load_mounts, probe_permission, resolve_volume
+from .proxy import Ingress
+from .import_preview import preview as import_preview
+from .runner import LaunchFailed, Runner
+from .task_catalog import Catalog
+from .schedule_admin import ScheduleSyncFailed
+from .notices import Notices
+from .runtime_notices import RuntimeNotices
+from .smtp_settings import SMTPSettings
+from .notice_api import notice_response
+from .volume import Volume, matches_mount, mount_id, storage_paths
+
+
+class UTCClock:
+    @property
+    def now(self):
+        return int(time.time())
+
+
+def event_response(runner, data, export):
+    allowed = {'account_id','run_id','after','limit','latest','before'}
+    if export:
+        allowed = {'account_id','run_id','through'}
+    allowed.update({'task_id','since','until','result'})
+    if not isinstance(data,dict) or data.keys() - allowed:
+        raise ValueError
+    for key, size in [('account_id',32),('run_id',24)]:
+        if key in data and (not isinstance(data[key],str) or len(data[key]) != size
+                            or not re.fullmatch('[a-f0-9]+',data[key])):
+            raise ValueError
+    if 'task_id' in data and (not isinstance(data['task_id'],str)
+            or not re.fullmatch('primary|[a-f0-9]{32}',data['task_id'])):
+        raise ValueError
+    if 'result' in data and (not isinstance(data['result'],str) or data['result'] not in TERMINAL):
+        raise ValueError
+    for key in ('since','until'):
+        if key in data and (type(data[key]) is not int or not 0 <= data[key] < 2**53):
+            raise ValueError
+    if data.get('since',0)>=data.get('until',2**53):
+        raise ValueError
+    cursor = data.get('through') if export else data.get('after',0)
+    if type(cursor) is not int or not 0 <= cursor < 2**53:
+        raise ValueError
+    if not export:
+        if 'latest' in data and (data['latest'] is not True or cursor):
+            raise ValueError
+        if 'before' in data and (not data.get('latest') or type(data['before']) is not int
+                                 or not 0 < data['before'] < 2**53):
+            raise ValueError
+        rows = runner.events(**data)
+        limit=data.get('limit',100)
+        older=len(rows)>limit
+        rows=rows[-limit:]
+        return dict(rows=rows, older=older, cursor=rows[-1]['seq'] if rows else cursor,
+                    catalog=runner.event_catalog() if not cursor or rows else None)
+
+    def pages():
+        after = 0
+        while True:
+            page = runner.events(**data, after=after, limit=200)
+            if not page:
+                return
+            yield EventLog.encode(page)
+            after = page[-1]['seq']
+
+    return StreamingResponse(pages(),media_type='application/x-ndjson',
+                             headers={'Content-Disposition':'attachment; filename="photojetty.jsonl"'})
+
+
+# Bound gateway identity lifetime; a normal end requests fresh authorization.
+STREAM_TICKS = 40
+
+
+async def event_stream(runner, data, authorized):
+    if not isinstance(data, dict) or {'latest','before','limit'} & data.keys():
+        raise ValueError
+    query = dict(data)
+    # Validate and fetch before committing the HTTP status.
+    first = await asyncio.to_thread(event_response, runner, query, False)
+
+    async def frames():
+        for tick in range(STREAM_TICKS):
+            if not authorized():
+                return
+            page = first if not tick else await asyncio.to_thread(event_response, runner, query, False)
+            if not authorized():
+                return
+            if page['rows']:
+                query['after'] = page['cursor']
+                yield f"id: {page['cursor']}\ndata: {json.dumps(page,ensure_ascii=False)}\n\n"
+            elif tick % 8 == 0:
+                yield ': heartbeat\n\n'
+            if len(page['rows']) < 100:
+                await asyncio.sleep(0.5)
+        yield 'event: end\ndata: null\n\n'
+
+    return StreamingResponse(frames(),media_type='text/event-stream',
+                             headers={'X-Accel-Buffering':'no'})
+
+
+def create(root, volume, engine=execute, public=None, *, manual=False, notice_factory=None,
+           smtp_key=None, smtp_prepare=None, schedule_clock=None,
+           trusted_proxy=None, external_origin=None, gateway_origin=None, isolated_preview=False,
+           enable_scheduler=False, allow_http=False):
+    trial_only = getattr(deployment, 'TRIAL_ONLY', False)
+    if trial_only:
+        manual = False
+        enable_scheduler = False
+    if isolated_preview and (not gateway_origin or engine is not None or manual or smtp_key or smtp_prepare):
+        raise ValueError('隔离测试不能连接引擎或邮件服务')
+    ingress = Ingress.runtime(trusted_proxy, external_origin)
+    if gateway_origin is not None:
+        if ingress is not None:
+            raise ValueError('网关不能与 TCP 反代共用')
+        admin = ingress = Gateway(gateway_origin)
+    else:
+        from .admin import Admin
+        admin = Admin(root)
+
+    def identity(req):
+        return admin.actor.get() if gateway_origin is not None else req.cookies.get('pj')
+
+    runner = Runner(root, volume, engine, schedule_clock=schedule_clock)
+    discovery_cache = DiscoveryCache(runner.db)
+    clock=schedule_clock or UTCClock()
+    preview_info={}
+    if getattr(deployment, 'SHARED_ARCHIVE', False):
+        archive_label = 'PhotoJetty-V1（共享目录）'
+    elif getattr(deployment, 'PRIVATE_PAIR', False):
+        archive_label = '应用私有存储（@appdata）'
+    else:
+        archive_label = '独立归档卷（/archive）'
+    if deployment.INSTALL_BINDING:
+        slot=os.getenv('PHOTOJETTY_ARCHIVE_SLOT')
+        preview_info['archiveSlot']=slot if slot in ('x','y') else None
+    if isolated_preview:
+        from .smtp_vault import managed_key
+        directory=Path('/run/secrets')
+        preview_info['mailMountReadOnly']=managed_key(directory) is not None
+    catalog = Catalog(root,runner,clock)
+
+    async def scheduler_loop():
+        ticks = 0
+        while True:
+            try:
+                await asyncio.sleep(30)
+                ticks += 1
+                await asyncio.to_thread(catalog.dispatch_once, dispatch_enabled=True)
+                if ticks % 60 == 0:
+                    retention = await asyncio.to_thread(load_retention, runner.state)
+                    await asyncio.to_thread(runner.prune_logs, max_age_days=retention['log_retention_days'])
+                    app.state.notices.prune_old(max_age_days=retention['notice_retention_days'])
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+    @asynccontextmanager
+    async def lifespan(app):
+        # Keep the single-owner ledger on the ASGI loop.
+        app.state.notices = (notice_factory(admin) if notice_factory else
+                             Notices(root/'notices.db', clock, None, admin=admin, ingress=ingress if ingress and ingress.origin else None))
+        app.state.smtp = SMTPSettings(root,admin,smtp_key,smtp_prepare,
+                                          app.state.notices if notice_factory is None else None)
+        observer=RuntimeNotices(runner,catalog,app.state.notices,
+                                None if notice_factory else app.state.smtp.refresh)
+        app.state.observer=observer
+        sched_task = None
+        try:
+            async with app.state.notices.background_delivery(), observer.running():
+                if enable_scheduler and not isolated_preview and not trial_only:
+                    sched_task = asyncio.create_task(scheduler_loop())
+                try:
+                    yield
+                finally:
+                    if sched_task is not None:
+                        sched_task.cancel()
+                        try:
+                            await sched_task
+                        except asyncio.CancelledError:
+                            pass
+                    with runner.lock:
+                        if runner.current:
+                            runner.cancel(runner.current.id)
+                    while runner.current:
+                        await asyncio.sleep(.1)
+        finally:
+            app.state.notices.close()
+            runner.close()
+
+    app = FastAPI(openapi_url=None, lifespan=lifespan)
+
+    @app.middleware('http')
+    async def protect(req: Request, call_next):
+        if gateway_origin is not None:
+            if not admin.authorize(req):
+                return JSONResponse({},403)
+            origin_ok = req.method != 'POST' or admin.accepts_origin(req)
+        elif ingress:
+            if not ingress.accepts(req):
+                return JSONResponse({},403)
+            origin_ok = req.headers.getlist('origin') == [ingress.origin]
+        else:
+            if not allow_http and req.url.scheme != 'https' and req.url.hostname not in ('localhost','127.0.0.1','::1'):
+                return JSONResponse({},403)
+            origin_ok = req.headers.getlist('origin') == [f'{req.url.scheme}://{req.url.netloc}']
+        if req.url.query or req.method == 'POST' and (
+                not origin_ok or req.headers.getlist('x-photojetty') != ['1']
+                or req.headers.getlist('content-type') != ['application/json']):
+            return JSONResponse({},403)
+        if req.method == 'POST':
+            length = req.headers.get('content-length','')
+            if not length.isdecimal() or len(length)>5 or int(length)>8192:
+                return JSONResponse({},413)
+        res = await call_next(req)
+        res.headers['Cache-Control'] = 'no-store'
+        ancestors = "'self'" if gateway_origin is not None else "'none'"
+        res.headers['Content-Security-Policy'] = f"default-src 'self'; img-src 'self' data:; frame-ancestors {ancestors}; object-src 'none'; base-uri 'none'"
+        res.headers['X-Content-Type-Options'] = 'nosniff'
+        return res
+
+    @app.exception_handler(Exception)
+    async def failure(req, exc):
+        return JSONResponse({},500)
+
+    @app.get('/api/state')
+    def state(req: Request):
+        if not admin.valid(identity(req)):
+            return dict(login=False, initialized=admin.file.is_file())
+        with runner.lock:
+            try:
+                volume.check()
+                storage = True
+            except OSError:
+                storage = False
+            history=runner.history()
+            def attach_discovery(desc, plan):
+                snap = plan.config.read()
+                if snap.task:
+                    desc['discovery'] = discovery_cache.get(snap.task.identity)
+                else:
+                    desc['discovery'] = None
+                return desc
+            primary_desc = attach_discovery(catalog.describe(catalog.lookup('primary'),history=history),
+                                            catalog.lookup('primary'))
+            others_desc = {key:attach_discovery(catalog.describe(plan,history=history), plan)
+                           for key,plan in catalog.items.items() if key!='primary'}
+            roots_map = {
+                r['id']: {
+                    'label': r['label'],
+                    'host_path': r['host_path'],
+                    'ok': bool(r['permission']['ok']),
+                    'writable': bool(r['permission'].get('writable', False)),
+                    'free_bytes': int(r['permission'].get('free_bytes', 0)),
+                    'total_bytes': int(r['permission'].get('total_bytes', 0)),
+                    'reason': r['permission'].get('reason'),
+                }
+                for r in list_roots(volume, runner.state, archive_label)
+            }
+            return dict(login=True, isolatedPreview=isolated_preview, **preview_info,
+                        boundedRetryAvailable=task_config.BOUNDED_RETRY_AVAILABLE,
+                        jpegPatchAvailable=task_config.JPEG_PATCH_AVAILABLE,
+                        archiveLabel=archive_label,
+                        archiveRoots=roots_map,
+                        retention=load_retention(runner.state),
+                        schedulerEnabled=bool(enable_scheduler and not isolated_preview and not trial_only),
+                        smtpTransportEnabled=smtp_prepare is not None,
+                        manual=manual, storage=storage, writeBlocked=runner.write_blocked,
+                        **primary_desc,
+                        others=others_desc,
+                        active=runner.status() if runner.current else None, history=history)
+
+    @app.post('/api/{op}')
+    async def change(op: str, req: Request):
+        if gateway_origin is not None and op in ('login','logout'):
+            raise HTTPException(404)
+        if isolated_preview and op not in {
+            'preview','save','task-add','import-preview','import-save','schedule-sync',
+            'storage-check','events','events-stream','events-export','notice-list','notice-detail','smtp-read',
+            'run-logs','run-logs-export',
+        }:
+            raise HTTPException(403)
+        token = identity(req)
+        if op != 'login' and not admin.valid(token):
+            raise HTTPException(401)
+        try:
+            data = await req.json()
+            if trial_only:
+                if op not in {'login','logout','preview','save','start','answer','cancel',
+                              'storage-check','events','events-stream','notice-list','notice-detail',
+                              'run-logs','run-logs-export'}:
+                    raise HTTPException(403)
+                if op == 'save' and isinstance(data, dict):
+                    task = data.get('task')
+                    if (data.get('schedule', {'mode':'manual'}) != {'mode':'manual'}
+                            or not isinstance(task, dict) or task.get('videos') is not False
+                            or task.get('region') != 'com' or task.get('bounded_retry')
+                            or bool(task.get('advanced'))):
+                        raise HTTPException(403)
+            if op=='storage-check':
+                if data!={}:
+                    raise ValueError
+                ok=runner.check_storage()
+                app.state.observer.check()
+                roots = list_roots(volume, runner.state, archive_label)
+                return dict(ok=ok, roots=roots)
+            if op.startswith('smtp-'):
+                if not admin.valid(token):
+                    raise HTTPException(401)
+                result = app.state.smtp.handle(op,data,token)
+                if op == 'smtp-test':
+                    delivery = await app.state.notices.receipt(result)
+                    err_hint = getattr(app.state.notices.send, 'last_error', None) if delivery == 'failed' else None
+                    return dict(delivery=delivery, **({'error': err_hint} if err_hint else {}))
+                if op == 'smtp-test-status' and isinstance(result, dict) and result.get('delivery') == 'failed':
+                    err_hint = getattr(app.state.notices.send, 'last_error', None)
+                    if err_hint:
+                        return dict(result, error=err_hint)
+                return result
+            if op.startswith('notice-'):
+                if notice_factory is None:
+                    app.state.smtp.refresh()
+                if not admin.valid(token):
+                    raise HTTPException(401)
+                result = notice_response(app.state.notices,op,data,token,catalog.account_targets)
+                if op == 'notice-resend':
+                    return dict(delivery=await app.state.notices.receipt(data['id']))
+                return result
+            if op == 'retention-read':
+                if data != {}:
+                    raise ValueError
+                return load_retention(runner.state)
+            if op == 'retention-save':
+                saved = save_retention(runner.state, data)
+                log_res = runner.prune_logs(max_age_days=saved['log_retention_days'])
+                notices_pruned = app.state.notices.prune_old(max_age_days=saved['notice_retention_days'])
+                return {**saved, **log_res, 'notices_deleted': notices_pruned}
+            if op == 'run-logs':
+                if not isinstance(data, dict) or data.keys() - {'run_id','category','after','limit'}:
+                    raise ValueError
+                run_id = data.get('run_id')
+                if not isinstance(run_id, str) or not re.fullmatch(r'[a-f0-9]{24}|cleanup-[a-f0-9]{16}', run_id):
+                    raise ValueError
+                cat = data.get('category')
+                if cat is not None and (not isinstance(cat, str) or cat not in LOG_CATEGORIES):
+                    raise ValueError
+                after = data.get('after', 0)
+                limit = data.get('limit', 200)
+                return runner.get_run_logs(run_id, category=cat, after=after, limit=limit)
+            if op == 'run-logs-clear':
+                if not isinstance(data, dict) or data.keys() - {'run_id'}:
+                    raise ValueError
+                rid = data.get('run_id')
+                if rid is not None and (not isinstance(rid, str) or not re.fullmatch(r'[a-f0-9]{24}|cleanup-[a-f0-9]{16}', rid)):
+                    raise ValueError
+                return runner.clear_run_logs(run_id=rid)
+            if op == 'events-clear':
+                if data != {}:
+                    raise ValueError
+                return runner.clear_events()
+            if op == 'run-logs-export':
+                if not isinstance(data, dict) or data.keys() - {'run_id','format'} or 'run_id' not in data:
+                    raise ValueError
+                run_id = data['run_id']
+                if not isinstance(run_id, str) or not re.fullmatch(r'[a-f0-9]{24}|cleanup-[a-f0-9]{16}', run_id):
+                    raise ValueError
+                fmt = data.get('format', 'text')
+                if fmt not in ('text', 'jsonl'):
+                    raise ValueError
+                ext = 'jsonl' if fmt == 'jsonl' else 'txt'
+                mime = 'application/x-ndjson' if fmt == 'jsonl' else 'text/plain; charset=utf-8'
+                chunks = runner.iter_run_logs_export(run_id, fmt=fmt)
+                return StreamingResponse(iter(chunks), media_type=mime,
+                                         headers={'Content-Disposition': f'attachment; filename="photojetty-{run_id}.{ext}"'})
+            if op == 'archive-dirs':
+                if not isinstance(data, dict) or data.keys() - {'create', 'root'}:
+                    raise ValueError
+                req_root = data.get('root', 'default')
+                if not isinstance(req_root, str) or (req_root != 'default' and not ROOT_ID.fullmatch(req_root)):
+                    raise ValueError
+                roots = list_roots(volume, runner.state, archive_label)
+                selected_meta = next((r for r in roots if r['id'] == req_root), None)
+                if selected_meta is None:
+                    if 'create' in data:
+                        raise ValueError
+                    return {
+                        'roots': roots,
+                        'currentRoot': req_root,
+                        'rootLabel': '已移除的授权目录',
+                        'rootPath': '',
+                        'permission': {'ok': False, 'writable': False, 'free_bytes': 0, 'total_bytes': 0,
+                                       'reason': '该授权目录已从飞牛应用权限移除或尚未重新挂载。'},
+                        'dirs': [],
+                    }
+                try:
+                    target_vol = resolve_volume(req_root, volume, runner.state)
+                except OSError:
+                    if 'create' in data:
+                        raise
+                    return {
+                        'roots': roots,
+                        'currentRoot': req_root,
+                        'rootLabel': selected_meta['label'],
+                        'rootPath': selected_meta['host_path'],
+                        'permission': selected_meta['permission'],
+                        'dirs': [],
+                    }
+                perm = selected_meta['permission']
+                if not perm['ok'] and not perm['writable']:
+                    if 'create' in data:
+                        raise OSError('readonly')
+                    return {
+                        'roots': roots,
+                        'currentRoot': req_root,
+                        'rootLabel': selected_meta['label'],
+                        'rootPath': selected_meta['host_path'],
+                        'permission': perm,
+                        'dirs': [],
+                    }
+                root_fd = os.open(target_vol.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    if 'create' in data:
+                        folder_name = data['create']
+                        if (not isinstance(folder_name, str) or not 1 <= len(folder_name) <= 64
+                                or not re.fullmatch(r'[\w-][\w .-]*', folder_name)
+                                or folder_name.endswith((' ', '.'))
+                                or folder_name.startswith('.')
+                                or re.fullmatch(r'trial-[0-9a-f]{24}', folder_name)):
+                            raise ValueError
+                        try:
+                            os.mkdir(folder_name, mode=0o700, dir_fd=root_fd)
+                        except FileExistsError:
+                            info = os.stat(folder_name, dir_fd=root_fd, follow_symlinks=False)
+                            if not stat.S_ISDIR(info.st_mode):
+                                raise ValueError
+                        else:
+                            if req_root == 'default':
+                                new_fd = os.open(folder_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+                                try:
+                                    marker_fd = os.open(
+                                        '.photojetty-staging',
+                                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                        0o600,
+                                        dir_fd=new_fd,
+                                    )
+                                    os.close(marker_fd)
+                                finally:
+                                    os.close(new_fd)
+                    claimed = set()
+                    try:
+                        with runner.lock:
+                            for t in catalog.tasks():
+                                t_root = getattr(t, 'archive_root', None) or 'default'
+                                if t_root == req_root:
+                                    for f in task_config.task_folders(t):
+                                        claimed.add(task_config.folder_key(f))
+                    except Conflict:
+                        pass
+                    dirs = []
+                    with os.scandir(root_fd) as entries:
+                        for entry in entries:
+                            if entry.name.startswith('.') or re.fullmatch(r'trial-[0-9a-f]{24}', entry.name):
+                                continue
+                            try:
+                                info = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if not stat.S_ISDIR(info.st_mode):
+                                continue
+                            fcount = 0
+                            try:
+                                cfd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+                                try:
+                                    with os.scandir(cfd) as sub:
+                                        for s in sub:
+                                            if s.name not in ('.owner', '.photojetty-staging'):
+                                                fcount += 1
+                                finally:
+                                    os.close(cfd)
+                            except OSError:
+                                pass
+                            dirs.append({
+                                'name': entry.name,
+                                'file_count': fcount,
+                                'occupied': task_config.folder_key(entry.name) in claimed,
+                            })
+                    dirs.sort(key=lambda d: d['name'].casefold())
+                    return {
+                        'roots': roots,
+                        'currentRoot': req_root,
+                        'rootLabel': selected_meta['label'],
+                        'rootPath': selected_meta['host_path'],
+                        'permission': perm,
+                        'dirs': dirs,
+                    }
+                finally:
+                    os.close(root_fd)
+            if op == 'trial-cleanup-preview':
+                if data != {}:
+                    raise ValueError
+                with runner.lock:
+                    known_accounts = {r[0] for r in runner.db.execute('SELECT id FROM sessions').fetchall()}
+                    try:
+                        known_accounts.update(t.identity for t in catalog.tasks())
+                    except Conflict:
+                        pass
+                merged = []
+                for r in list_roots(volume, runner.state, archive_label):
+                    if not r['permission']['ok']:
+                        continue
+                    try:
+                        vol = resolve_volume(r['id'], volume, runner.state)
+                        for item in preview_trials(vol, valid_accounts=known_accounts):
+                            merged.append({**item, 'root_id': r['id'], 'root_label': r['label']})
+                    except OSError:
+                        continue
+                merged.sort(key=lambda r: r['modified_at'], reverse=True)
+                return {'items': merged}
+            if op == 'trial-cleanup':
+                if not isinstance(data, dict) or set(data) not in ({'names'}, {'items'}):
+                    raise ValueError
+                grouped: dict[str, list[str]] = {}
+                if 'names' in data:
+                    names = data['names']
+                    if not isinstance(names, list) or not names or len(names) > 100:
+                        raise ValueError
+                    grouped['default'] = names
+                else:
+                    raw_items = data['items']
+                    if not isinstance(raw_items, list) or not raw_items or len(raw_items) > 100:
+                        raise ValueError
+                    for entry in raw_items:
+                        if not isinstance(entry, dict) or set(entry) != {'root', 'name'}:
+                            raise ValueError
+                        rid = entry['root']
+                        name = entry['name']
+                        if (not isinstance(rid, str) or (rid != 'default' and not ROOT_ID.fullmatch(rid))
+                                or not isinstance(name, str)):
+                            raise ValueError
+                        grouped.setdefault(rid, []).append(name)
+                with runner.lock:
+                    if runner.current:
+                        raise Conflict
+                    known_accounts = {r[0] for r in runner.db.execute('SELECT id FROM sessions').fetchall()}
+                    try:
+                        known_accounts.update(t.identity for t in catalog.tasks())
+                    except Conflict:
+                        pass
+                log_id = 'cleanup-' + secrets.token_hex(8)
+
+                def _run_cleanup():
+                    log_fn = lambda msg, level='info', category='delete': runner.record_op_log(
+                        log_id, msg, level=level, category=category
+                    )
+                    removed = []
+                    skipped = []
+                    freed_bytes = 0
+                    freed_files = 0
+                    for rid, names in grouped.items():
+                        vol = resolve_volume(rid, volume, runner.state)
+                        res = cleanup_trials(vol, names, log_fn=log_fn,
+                                             valid_accounts=known_accounts)
+                        for item in res['removed']:
+                            removed.append({**item, 'root_id': rid})
+                        skipped.extend(res['skipped'])
+                        freed_bytes += res['freed_bytes']
+                        freed_files += res['freed_files']
+                    return {
+                        'removed': removed,
+                        'skipped': skipped,
+                        'freed_bytes': freed_bytes,
+                        'freed_files': freed_files,
+                        'at': int(time.time()),
+                        'log_run_id': log_id,
+                    }
+
+                return await asyncio.to_thread(_run_cleanup)
+            if op == 'discover':
+                if not isinstance(data, dict) or data.keys() - {'task_id'}:
+                    raise ValueError
+                tid = data.get('task_id', 'primary')
+                if not isinstance(tid, str):
+                    raise ValueError
+                plans = catalog.lookup(tid)
+                with runner.lock:
+                    if runner.current:
+                        raise Conflict
+                    snap = plans.config.read()
+                    if not snap.task or not runner.linked(snap.task):
+                        raise Conflict
+                    row = runner.db.execute(
+                        'SELECT generation FROM sessions WHERE id=? AND needs_auth=0',
+                        (snap.task.identity,),
+                    ).fetchone()
+                    if not row:
+                        raise Conflict
+                    source = runner.state / row[0]
+                    if source.is_symlink() or not source.is_dir():
+                        raise Conflict
+                    task_obj = snap.task
+                with tempfile.TemporaryDirectory(dir=runner.state) as work:
+                    session = Path(work) / 'session'
+                    shutil.copytree(source, session)
+                    try:
+                        found = await asyncio.to_thread(discover_account, task_obj, session)
+                    except RuntimeError as exc:
+                        return JSONResponse({'error': str(exc)}, 409)
+                    except ValueError:
+                        return JSONResponse({'error': 'invalid_response'}, 502)
+                with runner.lock:
+                    cached = discovery_cache.set(task_obj.identity, found['libraries'], found['albums'])
+                return cached
+            if op == 'events-stream':
+                return await event_stream(runner, data, lambda: admin.valid(token))
+            if op in ('events','events-export'):
+                return await asyncio.to_thread(event_response, runner, data, op=='events-export')
+            notice_id=None
+            if op=='start' and isinstance(data,dict) and 'notice_id' in data:
+                notice_id=data.pop('notice_id')
+                if data.get('action')!='auth' or type(notice_id) is not int or not 0<notice_id<2**53:
+                    raise ValueError
+            fields = {'schedule-sync':{'task_id','version'},'task-add':{'task','version','schedule'},'import-save':{'task','version','schedule','intent'},
+                      'import-preview':{'text'},'login':{'password'}, 'logout':set(), 'preview':{'task'},
+                      'manual':{'version','folder'}, 'save':{'task','version'}, 'start':{'action','version'},
+                      'answer':{'id','stage','value'}, 'cancel':{'id'}}
+            if op in ('task-add','import-save','import-preview','preview','save','start','manual') and isinstance(data,dict) and 'task_id' in data:
+                fields[op].add('task_id')
+            if op in ('preview','save') and isinstance(data,dict) and 'schedule' in data:
+                fields[op].add('schedule')
+            if op=='preview' and isinstance(data,dict) and data.get('intent')=='add' and 'schedule' in data:
+                fields[op].add('intent')
+            if (not isinstance(data,dict) or set(data) != fields.get(op)
+                    or any(not isinstance(v,dict if k in ('task','schedule') else str) for k,v in data.items())):
+                raise ValueError
+            plans=catalog.lookup(data.get('task_id','primary'))
+            config=plans.config
+            if op == 'import-preview':
+                snap=config.read()
+                if snap.repair:
+                    raise Conflict
+                with runner.lock:
+                    existing=[task.model_dump() for task in catalog.tasks()]
+                result=import_preview(data['text'],existing=existing,reject_secrets=True)
+                if result.error:
+                    return JSONResponse({'error':result.error},422)
+                draft=None
+                if result.candidate:
+                    draft=dict(task=result.candidate,version=snap.version,schedule={'mode':'manual'})
+                return dict(rows=result.rows,draft=draft,version=snap.version)
+            if op == 'login':
+                try:
+                    key = await asyncio.to_thread(admin.login, data['password'])
+                except BlockingIOError:
+                    raise HTTPException(429)
+                if not key:
+                    raise HTTPException(401)
+                res = JSONResponse({})
+                res.set_cookie('pj',key,httponly=True,secure=ingress is not None or req.url.scheme=='https',samesite='strict')
+                return res
+            if op == 'logout':
+                admin.logout(token)
+                res = JSONResponse({})
+                res.delete_cookie('pj',secure=ingress is not None or req.url.scheme=='https',
+                                  httponly=True,samesite='strict')
+                return res
+            if op == 'preview':
+                with runner.lock:
+                    snap=config.read()
+                    adding=data.get('intent')=='add'
+                    if adding and (snap.repair or not snap.task):
+                        raise Conflict
+                    task=plans.draft(data,snap)
+                    scope, adv_options = preview_options(task)
+                    target_root_id = task.archive_root or 'default'
+                    roots_now = list_roots(volume, runner.state, archive_label)
+                    root_meta = next((r for r in roots_now if r['id'] == target_root_id), None)
+                    root_prefix = root_meta['host_path'] if root_meta else (f'/mnt/nas/{task.archive_root}' if task.archive_root else '/archive')
+                    return dict(path=f'{root_prefix}/{task.folder}/IMG_0001.HEIC',
+                                current_folder=bool(
+                                    snap.task
+                                    and (getattr(snap.task, 'archive_root', None) or 'default') == (task.archive_root or 'default')
+                                    and task_config.folder_key(task.folder) == task_config.folder_key(snap.task.folder)
+                                ),
+                                videos=task.videos,occupied=catalog.occupied(task,None if adding else plans.task_id),
+                                directory_conflict=plans.directory_conflict(task,snap),
+                                folders=list(task_config.task_folders(task)),
+                                scope=scope,
+                                advanced_options=adv_options,
+                                schedule=plans.describe(task,snap,adding=adding))
+            with runner.lock:
+                if op == 'answer':
+                    runner.answer(data['id'],data['stage'],data['value'])
+                elif op == 'cancel':
+                    if not runner.current or runner.current.id!=data['id'] or not runner.cancel(data['id']):
+                        raise Conflict
+                elif runner.current:
+                    raise Conflict
+                elif op=='schedule-sync':
+                    plans.retry_sync(data['version'])
+                elif op in ('save','import-save','task-add'):
+                    key=catalog.save(plans,data,add=op=='task-add')
+                    return dict(id=key) if op=='task-add' else {}
+                elif op in ('start','manual'):
+                    snap = config.read()
+                    if not snap.task or snap.version != data['version']:
+                        raise Conflict
+                    if catalog.occupied(snap.task,plans.task_id):
+                        raise Conflict
+                    if op == 'manual':
+                        if not manual:
+                            raise HTTPException(403)
+                        if data['folder'] != snap.task.folder:
+                            raise Conflict
+                        action = 'backup'
+                    else:
+                        action = data['action']
+                        if action not in ('auth','sample','dry_run','xmp_only','list_names'):
+                            raise HTTPException(403)
+                        if trial_only and action not in ('auth','sample'):
+                            raise HTTPException(403)
+                    # A replaced session can invalidate the link without changing the TOML.
+                    if notice_id is not None:
+                        rows=app.state.notices.records(event=notice_id,account_target=catalog.account_targets)
+                        target=dict(id=plans.task_id,version=snap.version)
+                        if not rows or target not in rows[0].get('targets',[]):
+                            raise Conflict
+                    if action != 'auth' and not runner.linked(snap.task):
+                        raise Conflict
+                    return dict(id=runner.start(snap.task,action,task_id=plans.task_id))
+            return {}
+        except (Conflict,BlockingIOError):
+            raise HTTPException(409) from None
+        except (ValueError,RecursionError):
+            raise HTTPException(422) from None
+        except ScheduleSyncFailed as exc:
+            return JSONResponse({'error':'schedule_sync','id':exc.task_id},503)
+        except LaunchFailed:
+            return JSONResponse({"error":"launch_failed"},503)
+        except (OSError,sqlite3.Error):
+            raise HTTPException(503) from None
+
+    if public:
+        app.mount('/', StaticFiles(directory=public,html=True))
+    return app
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--allow-manual-backup', action='store_true')
+    parser.add_argument('--trusted-proxy', help='唯一受信任的直连反代 IP（内网或回环）')
+    parser.add_argument('--external-origin', help='固定 HTTPS 来源，含非默认端口，不含尾斜杠')
+    parser.add_argument('--gateway-origin', help='飞牛统一网关 auto 或固定 HTTPS 来源，仅监听私有 Unix Socket')
+    parser.add_argument('--require-enrollment',action='store_true')
+    parser.add_argument('--fnos-managed-key',action='store_true')
+    parser.add_argument('--enable-scheduler',action='store_true')
+    parser.add_argument('--enable-smtp',action='store_true')
+    parser.add_argument('--standalone',action='store_true',help='通用 Docker 独立模式（不强制校验 /proc/self/mountinfo）')
+    parser.add_argument('--allow-http',action='store_true',help='允许独立模式下通过局域网明文 HTTP 访问（仅限可信内网）')
+    options = parser.parse_args()
+    if options.allow_http and (not options.standalone or options.gateway_origin
+                               or options.trusted_proxy or options.external_origin):
+        parser.error('--allow-http requires --standalone without proxy or gateway mode')
+    smtp_key=Path('/run/secrets/photojetty-smtp')
+    if options.fnos_managed_key:
+        if not options.gateway_origin:
+            parser.error('managed key requires the fnOS gateway')
+        from .smtp_vault import managed_key
+        smtp_key=managed_key(smtp_key.parent)
+    os.umask(0o077)
+    state, archive_path = storage_paths()
+    if getattr(deployment, 'NATIVE_HOST', False) and not options.fnos_managed_key:
+        pkgetc_raw = os.environ.get('TRIM_PKGETC', '').strip()
+        if pkgetc_raw:
+            pkgetc_path = Path(pkgetc_raw)
+            if not pkgetc_path.is_absolute():
+                raise SystemExit('TRIM_PKGETC 必须为绝对路径')
+            try:
+                pkgetc = pkgetc_path.resolve(strict=True)
+            except OSError:
+                raise SystemExit('TRIM_PKGETC 路径不可用') from None
+            state_resolved = state.resolve(strict=False)
+            if (not pkgetc.is_dir() or pkgetc == state_resolved
+                    or state_resolved in pkgetc.parents or pkgetc in state_resolved.parents):
+                raise SystemExit('TRIM_PKGETC 路径不安全')
+            smtp_key = pkgetc / 'photojetty-smtp'
+        else:
+            smtp_key = None
+    if not os.getuid():
+        raise SystemExit('需要非 root 用户与独立状态卷')
+    lock = os.open(state,os.O_DIRECTORY | os.O_NOFOLLOW)
+    if not options.standalone and not matches_mount(state, mount_id(lock)):
+        os.close(lock)
+        raise SystemExit('需要独立状态卷')
+    try:
+        fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit('状态卷正被占用，请检查运行中的服务或等待登记完成') from None
+    if options.require_enrollment:
+        from .enroll import registered_archive
+        archive=registered_archive(state,archive_path)
+    else:
+        key = state/'volume.key'
+        archive = Volume(archive_path, key.read_bytes() if key.is_file() else b'',
+                         require_mount=not options.standalone)
+    engine = execute
+    if getattr(deployment, 'ARCHIVE_ENGINE', False):
+        if not options.require_enrollment or not options.gateway_origin:
+            parser.error('archive build requires the enrolled gateway')
+        from .archive_process import archive_engine
+        engine = archive_engine
+    smtp_prepare = None
+    if options.enable_smtp:
+        from .smtp_transport import prepare_starttls
+        smtp_prepare = prepare_starttls
+    app = create(state,archive,engine=engine,public='public',manual=options.allow_manual_backup,
+                 trusted_proxy=options.trusted_proxy,external_origin=options.external_origin,
+                 gateway_origin=options.gateway_origin,
+                 smtp_key=smtp_key, smtp_prepare=smtp_prepare,
+                 enable_scheduler=options.enable_scheduler,
+                 allow_http=options.allow_http)
+    if options.gateway_origin is not None:
+        with listener() as sock:
+            server = uvicorn.Server(uvicorn.Config(app,proxy_headers=False,access_log=False,log_level='critical'))
+            server.run(sockets=[sock])
+    else:
+        uvicorn.run(app,host='0.0.0.0',port=8080,access_log=False,proxy_headers=False,log_level='critical')

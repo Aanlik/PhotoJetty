@@ -1,0 +1,38 @@
+services:
+  photojetty:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: photojetty:universal
+    container_name: photojetty
+    restart: unless-stopped
+    user: "1000:1000"
+    ports:
+      - "8080:8080"
+    environment:
+      TZ: Asia/Shanghai
+      # 允许可信局域网通过 http://<NAS-IP>:8080 直接访问；接入 HTTPS 反代时请删除并改用下方反向代理变量
+      PHOTOJETTY_ALLOW_HTTP: "1"
+      # HTTPS 反向代理模式（设置后自动覆盖 PHOTOJETTY_ALLOW_HTTP）
+      # PHOTOJETTY_TRUSTED_PROXY: "172.17.0.1"
+      # PHOTOJETTY_EXTERNAL_ORIGIN: "https://photo.example.com"
+      # 首次启动可选：自动创建管理员密码（至少 8 位；创建后请立即删除或注释）
+      # 也可不设此项，启动后运行：docker compose exec photojetty python -m app.admin
+      # PHOTOJETTY_ADMIN_PASSWORD: "replace-with-strong-password"
+      # 可选：额外挂载进 /mnt/nas/ 的照片根目录（冒号分隔）
+      # PHOTOJETTY_EXTRA_ROOTS: "/mnt/nas/FamilyPhotos:/mnt/nas/MyPhotos"
+    volumes:
+      # 默认使用命名卷，自动继承镜像内 1000:1000 属主，开箱即用
+      - photojetty_state:/state
+      - photojetty_archive:/archive
+      # 如需改用宿主机目录 bind mount，请先执行：mkdir -p state archive && chown 1000:1000 state archive
+      # - ./state:/state
+      # - ./archive:/archive
+      # 如需在网页里切换其他照片根目录，取消注释并同步配置上方 PHOTOJETTY_EXTRA_ROOTS
+      # - /path/to/family-photos:/mnt/nas/FamilyPhotos
+    # 如需使用 SMTP 邮件通知加密密钥，取消注释并挂载一个 32 字节只读密钥文件：
+    # - ./smtp.key:/run/secrets/photojetty-smtp:ro
+
+volumes:
+  photojetty_state: {}
+  photojetty_archive: {}

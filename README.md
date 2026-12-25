@@ -1,0 +1,148 @@
+<div align="center">
+
+<img src="web/public/logo.png" alt="PhotoJetty Logo" width="88" height="88" />
+
+# PhotoJetty
+
+**自托管的 NAS iCloud 照片单向备份工具 · Self-hosted iCloud Photos backup for NAS**
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-2563eb.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.12%2B-3776ab.svg)](https://www.python.org/)
+[![Docker](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ed.svg)](deploy/docker/README.md)
+[![fnOS Native](https://img.shields.io/badge/fnOS-Native%20FPK-0ea5e9.svg)](deploy/fnos-native/README.md)
+
+</div>
+
+---
+
+PhotoJetty 为家庭与个人 NAS 提供开箱即用的 **iCloud 照片单向备份** Web 管理界面，内置经过扩展的 `icloudpd` 下载引擎，支持多 Apple 账号（国区 / 国际区）、双重认证、可读的定时调度、结构化运行日志、可配置的保留周期与 SMTP 邮件告警。
+
+同一套源码同时支持 **通用 Docker 部署** 与 **飞牛（fnOS）纯原生 FPK 部署**，无需维护两份代码。
+
+## 部署形态对比
+
+| 特性 | 通用 Docker 版（`deploy/docker/`） | 飞牛纯原生 FPK 版（`deploy/fnos-native/`） |
+| --- | --- | --- |
+| 适用平台 | 群晖 Synology、威联通 QNAP、Unraid、极空间、任意 Linux（`amd64` / `arm64`） | 飞牛 fnOS（`x86`） |
+| 运行依赖 | Docker / Docker Compose | 飞牛官方 `python312` 应用（免 Docker、不打包 Python） |
+| 安装体积 | 常规容器镜像 | 约 `0.5 MB` 安装包 |
+| 目录授权 | 命名卷或宿主机 bind mount + `PHOTOJETTY_EXTRA_ROOTS` | 飞牛「应用权限」直连宿主机路径，无需重建容器 |
+| 访问入口 | 局域网 HTTP 或 HTTPS 反向代理 | 飞牛统一网关（私有 Unix Socket + 管理员身份校验） |
+
+## 核心功能
+
+### 多账号与安全认证
+- 支持管理多个 Apple ID（支持 `com` 国际区与 `cn` 国区），按账号隔离独立会话目录。
+- 原生风格 2FA 验证码输入框，支持 `mfa_no_auto_push` 等认证选项。
+- **不保存 Apple 密码与验证码**，凭据仅在认证瞬间于内存传递给引擎。
+
+### 备份任务与调度
+- 支持自定义任务名称、目标根目录与相对子目录，防止多任务目录冲突。
+- 提供手动立即备份、远程演练（`dry_run`）、文件名预览（`list_names`）与小样本试备份。
+- 支持按小时滚动或固定日程定时调度，支持运行中**中止备份、继续备份与取消备份**。
+- 可视化拉取账号下的照片库与用户相册列表。
+
+### 目录命名、高级选项与引擎扩展
+- 默认采用 `Asia/Shanghai` 时区、按年月目录结构（`{:%Y/%m}`）及 `name-size-dedup-with-suffix` 去重匹配策略。
+- 分类标签页组织全部高级参数：目录与命名、照片库与相册、画质/RAW 与元数据、日期/性能与认证。
+- **内置引擎扩展**：支持按任务开关 `--preserve-original-jpeg-extension`（保留 `public.jpeg` 原图原始 `.JPEG`/`.jpeg` 扩展名，默认关闭）。
+- **高危选项隔离保护**：删除/隔离相关选项（如 `--auto-delete`、`--prune-orphans`、`--delete-after-download` 等）默认全部关闭，须在独立标签页中明确勾选并完成二次确认后方可保存。
+
+### 日志、邮件通知与保留策略
+- 结构化运行日志与明细分类筛选（支持按账号筛选、按记录或全部清理、文本 / JSONL 导出）。
+- 内置常用 SMTP 预设（Gmail / QQ / 163 / Hotmail / Outlook / iCloud / Foxmail），支持投递记录查看与已完结记录清理（保留发送中与未关闭告警）。
+- **可配置保留周期**：在「系统设置 → 存储与清理 → 日志与通知保留周期」中自定义 `1–365` 天（默认 `30` 天），后台每 30 分钟自动巡检清理。
+- **多根存储检查与试备份清理**：实时检测各授权目录的挂载状态、读写权限与剩余空间，支持安全扫描与清理残留试备份目录。
+
+### 安全边界
+- 默认以非 `root` 身份运行（通用 Docker 使用 `1000:1000`）。
+- 状态卷与归档目录严格配对校验（`.photojetty` / `volume.key`），标记缺失或错配时 fail-closed 拒绝写入。
+- 严格拦截符号链接逃逸、父级目录穿越（`..`）、系统敏感目录重叠及未授权来源的写请求（Origin / CSRF 校验）。
+- 运行日志与导出内容自动脱敏（Cookie、令牌、密码提示与路径敏感信息）。
+
+---
+
+## 快速开始
+
+### 1. 通用 Docker 部署
+
+```bash
+git clone https://github.com/Aanlik/PhotoJetty.git
+cd PhotoJetty/deploy/docker
+docker compose up -d --build
+```
+
+启动后初始化管理员密码（推荐方式）：
+
+```bash
+docker compose exec photojetty python -m app.admin
+```
+
+默认配置使用命名卷（自动继承 `1000:1000` 属主）并开启 `PHOTOJETTY_ALLOW_HTTP=1`，局域网浏览器访问 `http://<NAS-IP>:8080` 即可使用。
+
+#### 常用环境变量
+
+| 变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `TZ` | 容器时区 | `Asia/Shanghai` |
+| `PHOTOJETTY_ALLOW_HTTP` | 设为 `1` 允许可信局域网通过明文 HTTP 访问（公网请改用 HTTPS 反代） | `"1"`（Compose 默认） |
+| `PHOTOJETTY_TRUSTED_PROXY` | HTTPS 反向代理直连 IP（与 `PHOTOJETTY_EXTERNAL_ORIGIN` 成对设置） | 未设置 |
+| `PHOTOJETTY_EXTERNAL_ORIGIN` | 反向代理外部固定 HTTPS Origin（不含尾斜杠） | 未设置 |
+| `PHOTOJETTY_ADMIN_PASSWORD` | 首次启动可选：自动创建管理员密码（至少 8 位，创建后请立即移除） | 未设置 |
+| `PHOTOJETTY_EXTRA_ROOTS` | 额外挂载到 `/mnt/nas/<名称>` 的照片根目录，冒号分隔（禁止符号链接与 `..`） | 未设置 |
+
+> **提示**
+> - 如需将 `/state`、`/archive` 改为宿主机目录 bind mount，请先执行 `mkdir -p state archive && chown 1000:1000 state archive`。
+> - 如需启用 SMTP 密码加密密钥，可执行 `head -c 32 /dev/urandom > smtp.key && chmod 600 smtp.key`，并在 `volumes` 中只读挂载到 `/run/secrets/photojetty-smtp:ro`。
+> - 更多细节见 [deploy/docker/README.md](deploy/docker/README.md)。
+
+### 2. 飞牛纯原生 FPK 安装与构建
+
+可直接从 [GitHub Releases](https://github.com/Aanlik/PhotoJetty/releases) 下载已构建好的 `photojetty-native-x.y.z.fpk` 在飞牛应用中心手动安装（依赖官方 `python312` 运行时，安装时会自动创建独立虚拟环境并拉取依赖）。
+
+如需自行从源码构建，请准备 Node.js、Python 3.12 环境及飞牛打包工具 `.build/fnpack`：
+
+```bash
+python -B deploy/fnos-native/build.py --version 1.1.0
+```
+
+产出轻量化原生安装包 `.build/photojetty-native-1.1.0.fpk`（约 `0.5 MB`）。更多说明见 [deploy/fnos-native/README.md](deploy/fnos-native/README.md)。
+
+---
+
+## 项目结构
+
+```text
+app/                  FastAPI 后端、任务目录、调度器、存储校验与运行时逻辑
+web/                  React + TypeScript + Vite 前端界面
+engine/               内置 icloudpd fork 源码（保留上游 MIT 许可）
+deploy/docker/        通用 Docker 多阶段镜像、Compose 与部署说明
+deploy/fnos-native/   飞牛纯原生 FPK 构建脚本、启动入口与说明
+deploy/gateway_key.py 飞牛部署密钥初始化与授权目录同步工具
+```
+
+## 本地开发与构建
+
+```bash
+# 前端类型检查与构建
+cd web
+npm ci
+npm run build
+npm run build:gateway
+
+# 构建飞牛纯原生 FPK
+cd ..
+python -B deploy/fnos-native/build.py --version 1.1.0
+```
+
+## 安全说明
+
+- 请勿将开启 `PHOTOJETTY_ALLOW_HTTP=1` 的实例直接暴露到公网；公网访问请配置 HTTPS 反向代理。
+- 涉及删除/隔离的高危高级参数仅建议在完全理解作用范围后手动启用。
+- 升级或迁移时请妥善保留状态卷与加密密钥文件（如 `smtp.key` / `volume.key`），切勿随意删除或重建。
+
+## 开源协议与声明
+
+- PhotoJetty 主项目基于 **[Apache License 2.0](LICENSE)** 开源。
+- `engine/` 目录内置的 `icloudpd` fork 保留其上游 **[MIT License](engine/LICENSE.md)**（详情见 [engine/UPSTREAM.md](engine/UPSTREAM.md)）。
+- PhotoJetty 与 Apple Inc. 无任何官方隶属关系。
