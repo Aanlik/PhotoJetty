@@ -119,7 +119,9 @@ class ManagedTarget:
                         continue
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                         raise TargetFault('target_guard')
-                    if depth == 0 and entry.name=='.owner':
+                    if depth == 0 and (entry.name == '.owner' or entry.name.startswith('.icloudpd-')):
+                        continue
+                    if entry.name in ('.DS_Store', 'Thumbs.db', 'desktop.ini') or entry.name.startswith('._'):
                         continue
                     count+=1
                     if entry.name.endswith(('.partial', '.part', '.download')) or not info.st_size:
