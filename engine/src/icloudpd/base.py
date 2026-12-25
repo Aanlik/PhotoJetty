@@ -2501,11 +2501,17 @@ def core_single_run(
             if retry_fd is not None and authenticated:
                 delay = next(delays, None)
                 if delay is None:
+                    logger.error("Stream retry budget exhausted (%s)", type(error).__name__)
                     try:
                         os.write(retry_fd, b'{"version":1,"result":"stream_exhausted"}\n')
                     except OSError:
                         return 1
                     return 1
+                logger.warning(
+                    "Stream error (%s), retrying in %ds...",
+                    type(error).__name__,
+                    delay,
+                )
                 time.sleep(delay)
             logger.debug("Retrying...")
             # these errors we can safely retry

@@ -1,6 +1,8 @@
 """M1 single active operation. Only the current challenge lives in memory."""
 from contextlib import ExitStack
+import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -15,8 +17,140 @@ from .authorized_mounts import resolve_volume
 from .volume import RootFault, TargetFault
 from .events import EventLog, TERMINAL
 from .retention import load_retention
-from .run_logs import RunLogStore
+from .run_logs import RunLogStore, classify_log_line
 from .scheduler import check_destination, init_schedule, record_auth
+
+_RE_DOWNLOADING_COUNT = re.compile(r'\bDownloading\s+(\d+)\s+')
+_RE_DOWNLOADED = re.compile(r'\bDownloaded\s+')
+_RE_DELETED = re.compile(r'\bDeleted\s+')
+
+
+def _observe_stats(job, message: str, level: str | None) -> None:
+    if not isinstance(message, str) or not message:
+        return
+    stats = getattr(job, 'stats', None)
+    if stats is None:
+        return
+    match = _RE_DOWNLOADING_COUNT.search(message)
+    if match:
+        count = int(match.group(1))
+        if stats['cloud_total'] is None or count > stats['cloud_total']:
+            stats['cloud_total'] = count
+    if _RE_DOWNLOADED.search(message):
+        stats['downloaded'] += 1
+    elif 'already exists' in message or (
+        'Skipping ' in message
+        and 'Skipping auto-delete' not in message
+        and 'Skipping orphan pruning' not in message
+    ):
+        stats['skipped'] += 1
+    if _RE_DELETED.search(message):
+        stats['deleted'] += 1
+    if 'consecutive previously downloaded' in message.lower():
+        stats['early_stopped'] = True
+    eff_level = level if level in ('info', 'warn', 'error') else classify_log_line(message)[0]
+    if eff_level == 'error':
+        stats['errors'] += 1
+
+
+def build_run_summary(task, action: str, status: str, stats: dict, started: int, finished: int) -> dict | None:
+    """Build a structured coverage summary describing what a run actually covered."""
+    if action in ('auth', 'verify'):
+        return None
+    adv = getattr(task, 'advanced', None)
+    reasons: list[str] = []
+    if action == 'sample':
+        reasons.append('试备份（最近 3 项）')
+    elif action == 'dry_run':
+        reasons.append('远程演练（最近 3 项）')
+    elif action == 'xmp_only':
+        reasons.append('仅写入 XMP')
+    elif action == 'list_names':
+        reasons.append('仅列出文件名')
+    if not getattr(task, 'videos', True):
+        reasons.append('仅静态照片（跳过视频与实况）')
+    if adv is not None:
+        if adv.recent:
+            reasons.append(f'仅最近 {adv.recent} 项')
+        if adv.until_found:
+            reasons.append(f'连续 {adv.until_found} 个已存在提前停止')
+        if adv.albums:
+            reasons.append(f'仅 {len(adv.albums)} 个指定相册')
+        if adv.library:
+            reasons.append(f'指定图库：{adv.library}')
+        if adv.created_after or adv.created_before:
+            after = adv.created_after or '不限'
+            before = adv.created_before or '不限'
+            reasons.append(f'日期范围：{after} ~ {before}')
+        if adv.skip_photos:
+            reasons.append('跳过静态照片')
+        if adv.skip_live_photos and getattr(task, 'videos', True):
+            reasons.append('跳过实况照片')
+        if adv.skip_screenshots:
+            reasons.append('跳过截图')
+        if adv.exclude_filename:
+            reasons.append(f'排除规则 {len(adv.exclude_filename)} 条')
+    if stats.get('early_stopped'):
+        reasons.append('触发提前停止')
+    is_partial = bool(
+        action != 'backup'
+        or stats.get('early_stopped')
+        or (
+            adv is not None
+            and (
+                adv.recent
+                or adv.until_found
+                or adv.albums
+                or adv.library
+                or adv.created_after
+                or adv.created_before
+                or adv.skip_photos
+                or adv.skip_screenshots
+                or adv.exclude_filename
+            )
+        )
+    )
+    if status not in ('completed', 'empty'):
+        scope, scope_label = 'incomplete', '未完整遍历'
+    elif is_partial:
+        scope, scope_label = 'partial', '局部范围'
+    else:
+        scope, scope_label = 'full', '全量遍历'
+    cloud_total = stats.get('cloud_total')
+    downloaded = int(stats.get('downloaded', 0))
+    skipped = int(stats.get('skipped', 0))
+    if (
+        cloud_total is not None
+        and status in ('completed', 'empty')
+        and not stats.get('early_stopped')
+        and action in ('backup', 'sample')
+    ):
+        skipped = max(skipped, max(0, int(cloud_total) - downloaded))
+    return {
+        'scope': scope,
+        'scope_label': scope_label,
+        'scope_reasons': reasons,
+        'cloud_total': cloud_total,
+        'downloaded': downloaded,
+        'skipped': skipped,
+        'deleted': int(stats.get('deleted', 0)),
+        'errors': int(stats.get('errors', 0)),
+        'duration_sec': max(0, int(finished) - int(started)),
+        'completed_traversal': scope != 'incomplete',
+    }
+
+
+def _decode_run(row) -> dict:
+    item = dict(row)
+    raw = item.get('summary')
+    if isinstance(raw, str) and raw:
+        try:
+            item['summary'] = json.loads(raw)
+        except ValueError:
+            item['summary'] = None
+    elif not isinstance(raw, dict):
+        item['summary'] = None
+    return item
 
 
 _STORAGE_FAULT_MSG = {
@@ -61,6 +195,14 @@ class Job:
         self.secret = None
         self.guard = lambda: None
         self.files = None
+        self.stats = {
+            'downloaded': 0,
+            'skipped': 0,
+            'deleted': 0,
+            'errors': 0,
+            'cloud_total': None,
+            'early_stopped': False,
+        }
         self.emit = lambda code: None
         self.log = lambda message, level=None, category=None: None
 
@@ -98,6 +240,9 @@ class Runner:
             CREATE TABLE IF NOT EXISTS sessions(
                 id TEXT PRIMARY KEY, generation TEXT, refreshed INTEGER, needs_auth INTEGER);
         """)
+        run_cols = {row[1] for row in self.db.execute('PRAGMA table_info(runs)')}
+        if 'summary' not in run_cols:
+            self.db.execute('ALTER TABLE runs ADD COLUMN summary TEXT')
         columns={row[1] for row in self.db.execute('PRAGMA table_info(volume_observation)')}
         if 'task_id' not in columns:
             self.db.execute('ALTER TABLE volume_observation ADD COLUMN task_id TEXT')
@@ -124,6 +269,7 @@ class Runner:
 
     def record_log(self, job, message, *, level=None, category=None):
         with self.lock:
+            _observe_stats(job, message, level)
             try:
                 self.run_logs.append(job.id, message, level=level, category=category, email=job.account)
             except sqlite3.Error:
@@ -201,7 +347,7 @@ class Runner:
 
     def recent(self, task_id, account_id):
         with self.lock:
-            return [dict(r) for r in self.db.execute("""
+            return [_decode_run(r) for r in self.db.execute("""
                 SELECT r.*, e.schedule_claim IS NOT NULL AS scheduled
                 FROM run_events e JOIN runs r ON r.id=e.run_id
                 WHERE e.task_id=? AND e.account_id=? AND e.code='running'
@@ -210,7 +356,7 @@ class Runner:
 
     def history(self):
         with self.lock:
-            return [dict(r) for r in self.db.execute("""
+            return [_decode_run(r) for r in self.db.execute("""
                 SELECT r.*, e.task_id, e.account_id, e.schedule_claim IS NOT NULL AS scheduled
                 FROM runs r
                 LEFT JOIN run_events e ON e.run_id=r.id AND e.code='running'
@@ -457,8 +603,18 @@ class Runner:
                 self.db.execute('UPDATE sessions SET needs_auth=1 WHERE id=?',
                                 (task.identity,))
                 record_auth(self.db, task.identity, self._now(), verified=False)
-            self.db.execute('UPDATE runs SET stage=?,files=? WHERE id=?',
-                            (status, job.files, job.id))
+            summary = build_run_summary(
+                task,
+                job.action,
+                status,
+                job.stats,
+                job.started,
+                self._now(),
+            )
+            self.db.execute(
+                'UPDATE runs SET stage=?,files=?,summary=? WHERE id=?',
+                (status, job.files, json.dumps(summary, ensure_ascii=False) if summary else None, job.id),
+            )
             verified=(job.action=='backup' and status=='completed') or (
                 job.action=='sample' and status in ('completed','empty'))
             if fault or verified:

@@ -5,7 +5,6 @@ import os
 import secrets
 import stat
 from pathlib import Path
-from .deployment import INSTALL_BINDING
 from .volume import DIR, Volume, mount_id, writable, matches_mount, storage_paths
 
 
@@ -18,28 +17,9 @@ def enroll_gateway(state, root, *, require_mount=True):
     _register(state,root,require_mount,private=True)
 
 
-def _check_install(volumes):
-    expected=b''.join(f'{s.st_dev}:{s.st_ino}:{s.st_ctime_ns}\n'.encode()
-                      for s in (os.fstat(fd) for _,_,fd,_ in volumes))
-    try:
-        fd=os.open(INSTALL_BINDING,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
-        try:
-            info=os.fstat(fd)
-            if (stat.S_ISREG(info.st_mode) and info.st_nlink==1 and info.st_uid==os.getuid()
-                    and stat.S_IMODE(info.st_mode)==0o600 and os.read(fd,len(expected)+1)==expected):
-                return
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
-    raise OSError('无法确认安装时的状态卷和归档卷，请恢复原挂载及安装记录')
-
-
 def _register(state,root,require_mount,*,private):
     from . import deployment
     shared = getattr(deployment, 'SHARED_ARCHIVE', False)
-    if INSTALL_BINDING and not private:
-        raise OSError('此包必须使用网关登记入口')
     with ExitStack() as stack:
         volumes=[]
         for path,name in ((state,'volume.key'),(root,'.photojetty')):
@@ -66,8 +46,6 @@ def _register(state,root,require_mount,*,private):
                 raise OSError('登记目录已变化，请重新核对挂载')
             if (private or path==root) and os.listdir(fd):
                 raise OSError('首次登记需要两个空卷' if private else '需要专用空卷')
-        if INSTALL_BINDING:
-            _check_install(volumes)
         key=secrets.token_bytes(32)
         for _,name,fd,_ in volumes:
             flags=os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW
@@ -122,19 +100,8 @@ if __name__ == '__main__':
         raise SystemExit('不能使用 root')
     register=enroll_gateway if options.gateway else enroll
     try:
-        from . import deployment
-        candidate = getattr(deployment, 'ARCHIVE_ENGINE', False)
-        if candidate and not options.gateway:
-            parser.error('archive build requires gateway enrollment')
         state, root = storage_paths()
         register(state, root)
-        if candidate:
-            import sqlite3
-            from contextlib import closing
-            from media_match import Staging
-            volume = registered_archive(state, root)
-            with closing(sqlite3.connect(state/'archive.sqlite')) as db:
-                Staging.enroll(volume, db)
     except OSError as exc:
         raise SystemExit(str(exc) if exc.errno is None else '登记失败，请检查挂载和权限') from None
     print('专用备份卷已登记，请启动服务。')

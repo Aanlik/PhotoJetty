@@ -71,7 +71,7 @@ class EventLog:
                 if bound.rowcount != 1:
                     raise BlockingIOError
                 task_id=self.db.execute('SELECT task_id FROM schedule_state WHERE claim=?',(claim,)).fetchone()[0]
-            self.db.execute("INSERT INTO runs VALUES(?,?,?,'running',NULL)",
+            self.db.execute("INSERT INTO runs(id, action, started, stage, files) VALUES(?,?,?,'running',NULL)",
                             (job.id,job.action,now))
             self.db.execute("""INSERT INTO run_events(run_id,account_id,action,at,code,schedule_claim,task_id)
                                VALUES(?,?,?,?,'running',?,?)""",(job.id,account_id,job.action,now,claim,task_id))

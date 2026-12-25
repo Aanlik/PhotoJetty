@@ -2,6 +2,19 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Download, RefreshCw, Search, Terminal, Trash2 } from "lucide-react";
 import { gatewaySignal, rejectGatewayAccess } from "./gatewayAccess";
 
+export type RunSummary = {
+  scope: "full" | "partial" | "incomplete";
+  scope_label: string;
+  scope_reasons: string[];
+  cloud_total: number | null;
+  downloaded: number;
+  skipped: number;
+  deleted: number;
+  errors: number;
+  duration_sec: number;
+  completed_traversal: boolean;
+};
+
 type LogRow = {
   seq: number;
   run_id: string;
@@ -36,10 +49,21 @@ function fmtTime(sec: number) {
   return new Date(sec * 1000).toLocaleTimeString("zh-CN", { hour12: false });
 }
 
+function fmtDuration(sec: number) {
+  if (!Number.isFinite(sec) || sec <= 0) return "<1 秒";
+  if (sec < 60) return `${Math.round(sec)} 秒`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  if (m < 60) return s > 0 ? `${m} 分 ${s} 秒` : `${m} 分`;
+  const h = Math.floor(m / 60);
+  return `${h} 小时 ${m % 60} 分`;
+}
+
 export function RunLogsPanel({
   runId,
   active = false,
   title,
+  summary,
   onClear,
   clearing = false,
   refreshKey = 0,
@@ -47,6 +71,7 @@ export function RunLogsPanel({
   runId: string;
   active?: boolean;
   title?: string;
+  summary?: RunSummary | null;
   onClear?: () => void;
   clearing?: boolean;
   refreshKey?: number;
@@ -190,6 +215,63 @@ export function RunLogsPanel({
           )}
         </div>
       </div>
+
+      {summary && (
+        <div className={`coverage-bar scope-${summary.scope}`}>
+          <div className="coverage-scope">
+            <span
+              className={`pill ${
+                summary.scope === "full" ? "ok" : summary.scope === "partial" ? "warn" : "bad"
+              }`}
+            >
+              {summary.scope_label}
+            </span>
+            {summary.scope_reasons.length > 0 && (
+              <div className="coverage-reasons">
+                {summary.scope_reasons.map((reason, idx) => (
+                  <span key={idx} className="coverage-reason-chip">{reason}</span>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="coverage-metrics">
+            {summary.cloud_total !== null && (
+              <div className="coverage-metric">
+                <span>范围内云端</span>
+                <strong>{summary.cloud_total}</strong>
+              </div>
+            )}
+            <div className="coverage-metric">
+              <span>新下载</span>
+              <strong className="tone-ok">{summary.downloaded}</strong>
+            </div>
+            <div className="coverage-metric">
+              <span>已跳过</span>
+              <strong>{summary.skipped}</strong>
+            </div>
+            {summary.deleted > 0 && (
+              <div className="coverage-metric">
+                <span>已清理</span>
+                <strong>{summary.deleted}</strong>
+              </div>
+            )}
+            <button
+              type="button"
+              className={`coverage-metric coverage-metric-btn ${summary.errors > 0 ? "has-error" : ""}`}
+              disabled={summary.errors === 0}
+              onClick={() => setCategory("error")}
+              title={summary.errors > 0 ? "筛选错误明细" : undefined}
+            >
+              <span>错误</span>
+              <strong className={summary.errors > 0 ? "tone-bad" : ""}>{summary.errors}</strong>
+            </button>
+            <div className="coverage-metric">
+              <span>耗时</span>
+              <strong>{fmtDuration(summary.duration_sec)}</strong>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="log-toolbar">
         <div className="log-pills" role="tablist" aria-label="日志分类">

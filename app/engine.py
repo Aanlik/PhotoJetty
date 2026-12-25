@@ -134,12 +134,6 @@ def preview_options(task, action='backup'):
 
 
 def command(task, action, session):
-    from . import deployment
-    has_adv = task.advanced is not None and task.advanced.has_overrides()
-    if getattr(deployment, 'TRIAL_ONLY', False) and (
-            action not in ('auth','verify','sample') or task.videos or task.region != 'com'
-            or task.bounded_retry or has_adv):
-        raise ValueError('仅支持国际区手动静态照片试备份')
     common = ['--domain', task.region, '--cookie-directory', str(session)]
     if action == 'verify':
         return cli_policy.validate_argv(
@@ -216,7 +210,7 @@ def drain(proc):
 EXHAUSTED = b'{"version":1,"result":"stream_exhausted"}\n'
 
 
-def exchange(proc, task, action, job, report=None, *, archive=False, timeout=None):
+def exchange(proc, task, action, job, report=None, *, timeout=None):
     streams = {proc.stdout: b'', proc.stderr: b''}
     line_bufs = {proc.stdout: b'', proc.stderr: b''}
     if report is not None:
@@ -305,24 +299,10 @@ def exchange(proc, task, action, job, report=None, *, archive=False, timeout=Non
         except subprocess.TimeoutExpired:
             continue
     job.check()
-    if archive:
-        if time.monotonic() >= deadline:
-            raise EngineDeadline()
-        if action == 'backup' and code == 0 and evidence == b'v1:verified\n':
-            job.emit('backup_exited')
-            return
-        if action == 'backup' and code == 1 and evidence == b'v1:incomplete\n':
-            log_fn = getattr(job, 'log', None)
-            if log_fn is not None:
-                log_fn('备份未完成（exit=1, report=incomplete）', level='error', category='error')
-            raise Stop('incomplete')
-        if code:
-            log_fn = getattr(job, 'log', None)
-            if log_fn is not None:
-                log_fn(f'归档进程异常退出（exit={code}）', level='error', category='error')
-            job.emit('engine_nonzero')
-        raise Stop('failed')
     if code == 1 and evidence == EXHAUSTED and action in ('sample','backup'):
+        log_fn = getattr(job, 'log', None)
+        if log_fn is not None:
+            log_fn('流传输重试预算已耗尽（5s / 15s 均失败），已中止并触发告警', level='error', category='error')
         job.emit('stream_exhausted')
         raise StreamExhausted()
     if code:
@@ -356,6 +336,9 @@ def execute(task, action, session, job, folder):
         report = None
         pass_fds = ()
         if bounded_retry:
+            log_fn = getattr(job, 'log', None)
+            if log_fn is not None:
+                log_fn('已启用有限流传输重试保护（5s / 15s，最多 2 次，取消优先）', level='info', category='system')
             reader, writer = os.pipe()
             report = stack.enter_context(os.fdopen(reader, 'rb', buffering=0))
             sink = stack.enter_context(os.fdopen(writer, 'wb', buffering=0))

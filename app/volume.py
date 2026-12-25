@@ -23,8 +23,6 @@ def storage_paths():
         return Path(pkgvar) / 'state-v1', Path(share)
     if getattr(deployment, 'SHARED_ARCHIVE', False):
         return Path('/private/state-v1'), Path('/archive')
-    if getattr(deployment, 'PRIVATE_PAIR', False):
-        return Path('/private/state-v1'), Path('/private/archive-v1')
     return Path('/state'), Path('/archive')
 
 
@@ -36,10 +34,6 @@ def matches_mount(path, mid):
         if path not in (state, archive):
             return False
         anchor = path.parent if path == state else path
-    elif getattr(deployment, 'PRIVATE_PAIR', False):
-        if path not in storage_paths():
-            return False
-        anchor = path.parent
     with open('/proc/self/mountinfo') as mounts:
         return any(row[0] == str(mid) and row[4] == str(anchor)
                    for row in map(str.split, mounts))

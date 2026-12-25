@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semantic version (X.Y.Z) to build"
+        required: true
+        type: string
+      push_docker:
+        description: "Push Docker image to GHCR"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  validate:
+    name: Validate build
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        name: Resolve version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version: $VERSION" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/engine/src:${{ github.workspace }}
+        run: |
+          python -c "import tomllib, pathlib; deps = tomllib.loads(pathlib.Path('engine/pyproject.toml').read_text())['project']['dependencies']; pathlib.Path('/tmp/engine-requirements.txt').write_text('\n'.join(deps) + '\n')"
+          pip install --disable-pip-version-check -r requirements.txt -r /tmp/engine-requirements.txt
+          python -m compileall -q app deploy
+          python -c "import app.main, app.config, app.engine, app.runner; assert app.config.JPEG_PATCH_AVAILABLE is True; assert app.config.BOUNDED_RETRY_AVAILABLE is True"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Check frontend build
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+  build-fpk:
+    name: Build fnOS native FPK
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install build dependencies
+        run: |
+          pip install --disable-pip-version-check pillow
+          curl -fsSL -o /tmp/fnpack https://static2.fnnas.com/fnpack/fnpack-1.2.1-linux-amd64
+          chmod +x /tmp/fnpack
+      - name: Install frontend packages
+        working-directory: web
+        run: npm ci
+      - name: Build native FPK
+        env:
+          FNPACK_BIN: /tmp/fnpack
+        run: |
+          VERSION="${{ needs.validate.outputs.version }}"
+          python -B deploy/fnos-native/build.py --version "$VERSION"
+          cd .build
+          sha256sum "photojetty-native-${VERSION}.fpk" > SHA256SUMS.txt
+      - name: Upload FPK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: photojetty-native-fpk
+          path: |
+            .build/photojetty-native-*.fpk
+            .build/SHA256SUMS.txt
+      - name: Attach FPK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            .build/photojetty-native-*.fpk
+            .build/SHA256SUMS.txt
+          generate_release_notes: true
+
+  build-docker:
+    name: Build multi-arch Docker image
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Determine image name and push flag
+        id: img
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "name=ghcr.io/${OWNER}/photojetty" >> "$GITHUB_OUTPUT"
+          if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ] || [ "${{ inputs.push_docker }}" = "true" ]; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Log in to GHCR
+        if: steps.img.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.img.outputs.name }}
+          tags: |
+            type=semver,pattern={{version}},value=v${{ needs.validate.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.validate.outputs.version }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.img.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

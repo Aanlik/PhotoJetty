@@ -130,14 +130,8 @@ async def event_stream(runner, data, authorized):
 
 def create(root, volume, engine=execute, public=None, *, manual=False, notice_factory=None,
            smtp_key=None, smtp_prepare=None, schedule_clock=None,
-           trusted_proxy=None, external_origin=None, gateway_origin=None, isolated_preview=False,
+           trusted_proxy=None, external_origin=None, gateway_origin=None,
            enable_scheduler=False, allow_http=False):
-    trial_only = getattr(deployment, 'TRIAL_ONLY', False)
-    if trial_only:
-        manual = False
-        enable_scheduler = False
-    if isolated_preview and (not gateway_origin or engine is not None or manual or smtp_key or smtp_prepare):
-        raise ValueError('隔离测试不能连接引擎或邮件服务')
     ingress = Ingress.runtime(trusted_proxy, external_origin)
     if gateway_origin is not None:
         if ingress is not None:
@@ -153,20 +147,10 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
     runner = Runner(root, volume, engine, schedule_clock=schedule_clock)
     discovery_cache = DiscoveryCache(runner.db)
     clock=schedule_clock or UTCClock()
-    preview_info={}
     if getattr(deployment, 'SHARED_ARCHIVE', False):
         archive_label = 'PhotoJetty-V1（共享目录）'
-    elif getattr(deployment, 'PRIVATE_PAIR', False):
-        archive_label = '应用私有存储（@appdata）'
     else:
         archive_label = '独立归档卷（/archive）'
-    if deployment.INSTALL_BINDING:
-        slot=os.getenv('PHOTOJETTY_ARCHIVE_SLOT')
-        preview_info['archiveSlot']=slot if slot in ('x','y') else None
-    if isolated_preview:
-        from .smtp_vault import managed_key
-        directory=Path('/run/secrets')
-        preview_info['mailMountReadOnly']=managed_key(directory) is not None
     catalog = Catalog(root,runner,clock)
 
     async def scheduler_loop():
@@ -198,7 +182,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
         sched_task = None
         try:
             async with app.state.notices.background_delivery(), observer.running():
-                if enable_scheduler and not isolated_preview and not trial_only:
+                if enable_scheduler:
                     sched_task = asyncio.create_task(scheduler_loop())
                 try:
                     yield
@@ -291,7 +275,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                 }
                 for r in roots_list
             }
-            return dict(login=True, isolatedPreview=isolated_preview, **preview_info,
+            return dict(login=True,
                         appVersion=getattr(deployment, 'APP_VERSION', '1.1.0'),
                         nativeHost=bool(getattr(deployment, 'NATIVE_HOST', False)),
                         noDefaultShare=bool(getattr(deployment, 'NO_DEFAULT_SHARE', False)),
@@ -300,7 +284,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         archiveLabel=archive_label,
                         archiveRoots=roots_map,
                         retention=load_retention(runner.state),
-                        schedulerEnabled=bool(enable_scheduler and not isolated_preview and not trial_only),
+                        schedulerEnabled=bool(enable_scheduler),
                         smtpTransportEnabled=smtp_prepare is not None,
                         manual=manual, storage=storage, writeBlocked=runner.write_blocked,
                         **primary_desc,
@@ -311,29 +295,11 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
     async def change(op: str, req: Request):
         if gateway_origin is not None and op in ('login','logout'):
             raise HTTPException(404)
-        if isolated_preview and op not in {
-            'preview','save','task-add','import-preview','import-save','schedule-sync',
-            'storage-check','events','events-stream','events-export','notice-list','notice-detail','smtp-read',
-            'run-logs','run-logs-export',
-        }:
-            raise HTTPException(403)
         token = identity(req)
         if op != 'login' and not admin.valid(token):
             raise HTTPException(401)
         try:
             data = await req.json()
-            if trial_only:
-                if op not in {'login','logout','preview','save','start','answer','cancel',
-                              'storage-check','events','events-stream','notice-list','notice-detail',
-                              'run-logs','run-logs-export'}:
-                    raise HTTPException(403)
-                if op == 'save' and isinstance(data, dict):
-                    task = data.get('task')
-                    if (data.get('schedule', {'mode':'manual'}) != {'mode':'manual'}
-                            or not isinstance(task, dict) or task.get('videos') is not False
-                            or task.get('region') != 'com' or task.get('bounded_retry')
-                            or bool(task.get('advanced'))):
-                        raise HTTPException(403)
             if op=='storage-check':
                 if data!={}:
                     raise ValueError
@@ -787,8 +753,6 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         action = data['action']
                         if action not in ('auth','sample','dry_run','xmp_only','list_names'):
                             raise HTTPException(403)
-                        if trial_only and action not in ('auth','sample'):
-                            raise HTTPException(403)
                     # A replaced session can invalidate the link without changing the TOML.
                     if notice_id is not None:
                         rows=app.state.notices.records(event=notice_id,account_target=catalog.account_targets)
@@ -878,11 +842,6 @@ if __name__ == '__main__':
         archive = Volume(archive_path, key.read_bytes() if key.is_file() else b'',
                          require_mount=not options.standalone)
     engine = execute
-    if getattr(deployment, 'ARCHIVE_ENGINE', False):
-        if not options.require_enrollment or not options.gateway_origin:
-            parser.error('archive build requires the enrolled gateway')
-        from .archive_process import archive_engine
-        engine = archive_engine
     smtp_prepare = None
     if options.enable_smtp:
         from .smtp_transport import prepare_starttls

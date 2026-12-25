@@ -1,6 +1,5 @@
 """Build the pure native (non-Docker) fnOS FPK declaring install_dep_apps = python312."""
 import argparse
-import base64
 import json
 import os
 from pathlib import Path
@@ -10,31 +9,28 @@ import subprocess
 from tempfile import TemporaryDirectory
 import tomllib
 
-from playwright.sync_api import sync_playwright
+from PIL import Image, ImageDraw
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BUILD = ROOT / '.build'
-FNPACK = BUILD / 'fnpack'
+
+
+def _render_rounded_icon(src: Image.Image, size: int, radius: int, dest: Path) -> None:
+    resized = src.resize((size, size), Image.Resampling.LANCZOS)
+    mask = Image.new('L', (size, size), 0)
+    draw = ImageDraw.Draw(mask)
+    draw.rounded_rectangle((0, 0, size - 1, size - 1), radius=radius, fill=255)
+    out = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+    out.paste(resized, (0, 0), mask)
+    out.save(dest, format='PNG')
 
 
 def _render_icons(logo_png: Path, out64: Path, out256: Path) -> None:
-    b64 = base64.b64encode(logo_png.read_bytes()).decode('ascii')
-    html = (
-        '<html><body style="margin:0;padding:0;background:transparent;">'
-        f'<img id="i" src="data:image/png;base64,{b64}" '
-        'style="display:block;width:256px;height:256px;border-radius:56px;object-fit:cover;" />'
-        '</body></html>'
-    )
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(executable_path=os.getenv('TEST_CHROMIUM'))
-        page = browser.new_page(viewport={'width': 256, 'height': 256}, device_scale_factor=1)
-        page.set_content(html)
-        page.screenshot(path=str(out256), omit_background=True)
-        page.set_viewport_size({'width': 64, 'height': 64})
-        page.evaluate("() => { const i = document.getElementById('i'); i.style.width='64px'; i.style.height='64px'; i.style.borderRadius='14px'; }")
-        page.screenshot(path=str(out64), omit_background=True)
-        browser.close()
+    with Image.open(logo_png) as img:
+        rgba = img.convert('RGBA')
+        _render_rounded_icon(rgba, 256, 56, out256)
+        _render_rounded_icon(rgba, 64, 14, out64)
 
 
 def _write_exec(path: Path, content: str) -> None:
@@ -46,13 +42,19 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--version', default='1.1.0', help='Semantic version X.Y.Z')
     parser.add_argument('--app-id', default='photojetty', help='fnOS appname')
+    parser.add_argument(
+        '--fnpack',
+        default=os.environ.get('FNPACK_BIN') or str(BUILD / 'fnpack'),
+        help='Path to fnpack binary',
+    )
     args = parser.parse_args()
     if not re.fullmatch(r'\d+\.\d+\.\d+', args.version):
         parser.error('--version must be X.Y.Z')
     if not re.fullmatch(r'[a-z][a-z0-9]{2,31}', args.app_id):
         parser.error('--app-id must be lowercase alphanumeric')
-    if not FNPACK.is_file():
-        raise SystemExit(f'fnpack not found at {FNPACK}')
+    fnpack = Path(args.fnpack).resolve()
+    if not fnpack.is_file():
+        raise SystemExit(f'fnpack not found at {fnpack}')
 
     BUILD.mkdir(exist_ok=True)
     ui_out = BUILD / 'native-ui'
@@ -71,7 +73,7 @@ def main() -> None:
     deps = tomllib.loads((ROOT / 'engine' / 'pyproject.toml').read_text(encoding='utf-8'))['project']['dependencies']
 
     with TemporaryDirectory(dir=BUILD) as tmp:
-        subprocess.run([str(FNPACK), 'create', args.app_id, '--template', 'native'], cwd=tmp, check=True)
+        subprocess.run([str(fnpack), 'create', args.app_id, '--template', 'native'], cwd=tmp, check=True)
         pkg = Path(tmp) / args.app_id
         app_dir = pkg / 'app'
         for junk in pkg.rglob('.DS_Store'):
@@ -97,7 +99,7 @@ desktop_applaunchname = {args.app_id}.Application
         # Copy backend, vendored engine, UI, and requirements (ZERO Python binary bundled!)
         shutil.copytree(ROOT / 'app', app_dir / 'app', ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.DS_Store'))
         (app_dir / 'app' / 'deployment.py').write_text(
-            'INSTALL_BINDING = None\nARCHIVE_ENGINE = False\nSHARED_ARCHIVE = False\n'
+            'SHARED_ARCHIVE = False\n'
             'NATIVE_HOST = True\nNO_DEFAULT_SHARE = True\n'
             f'APP_VERSION = {args.version!r}\nGATEWAY_PREFIX = {("/app/" + args.app_id)!r}\n',
             encoding='utf-8',
@@ -265,7 +267,7 @@ esac
 """,
         )
 
-        subprocess.run([str(FNPACK), 'build', '--nosign'], cwd=pkg, check=True)
+        subprocess.run([str(fnpack), 'build', '--nosign'], cwd=pkg, check=True)
         built_fpk = pkg / f'{args.app_id}.fpk'
         dest = BUILD / f'{args.app_id}-native-{args.version}.fpk'
         shutil.copy2(built_fpk, dest)

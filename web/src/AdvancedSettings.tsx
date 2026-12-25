@@ -734,8 +734,8 @@ export function AdvancedSettingsPanel({
                   <strong>有限重试保护（--bounded-retry）</strong>
                   <small>
                     {boundedRetryAvailable
-                      ? "可在任务级控制流传输重试次数上限。"
-                      : "当前使用标准引擎基线，暂未开放此补丁开关。"}
+                      ? "流传输异常时按 5 秒 → 15 秒最多重试 2 次；用户取消优先立即中止；预算耗尽后中止并触发站内/邮件告警（开启高危删除选项时自动停用）。可在上方「步骤 3：备份范围与运行计划」开启。"
+                      : "当前引擎不包含此补丁，暂未开放。"}
                   </small>
                 </div>
                 <span className={`pill ${boundedRetryAvailable ? "ok" : "muted"}`}>
@@ -768,13 +768,13 @@ export function AdvancedSettingsPanel({
                       "auto_delete",
                       e.target.checked,
                       "同步删除本地文件（--auto-delete）",
-                      "当照片连续两次完整扫描在 iCloud 中不存在且确认位于「最近删除」时，会直接删除 NAS 本地对应的文件。",
+                      "引擎采用两轮安全确认机制：第 1 次完整扫描仅记录基线不会删除；连续第 2 次完整扫描仍确认照片位于 iCloud「最近删除」且已不在活跃图库后，才会删除 NAS 本地对应文件（无法从本应用撤销）。",
                     )
                   }
                 />
                 <div>
                   <strong>同步删除本地文件（--auto-delete）</strong>
-                  <small>后果：云端连续两次扫描确认已删除后，直接删除 NAS 上的对应本地文件，无法从本应用撤销。</small>
+                  <small>需连续两轮完整扫描生效：首轮仅记录基线、次轮确认位于「最近删除」后才删除 NAS 本地文件，无法从本应用撤销。</small>
                 </div>
               </label>
 

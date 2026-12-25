@@ -169,43 +169,26 @@ class AdvancedSettings(BaseModel):
         return bool(self.model_dump(exclude_defaults=True))
 
 
-# Only reviewed artifacts can enter this list. Docker verifies the archive
-# against the bundled pin before installing the single engine.
-_RETRY_PINS: frozenset[str] = frozenset()
-
-
-def retry_available(pin):
+def _bounded_retry_available() -> bool:
+    base_py = Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'base.py'
     try:
-        line = pin.read_bytes()
+        return base_py.is_file() and 'PHOTOJETTY_RETRY_FD' in base_py.read_text(encoding='utf-8')
     except OSError:
         return False
-    match = re.fullmatch(rb'([0-9a-f]{64})  engine[.]tar\n?', line)
-    return bool(match and match[1].decode('ascii') in _RETRY_PINS)
 
 
-BOUNDED_RETRY_AVAILABLE = retry_available(Path(__file__).resolve().parents[1]/'engine.sha256')
-
-_V1_FORK_PINS: frozenset[str] = frozenset({
-    'cfc1bb145c77926f68657b73ec0223fbe59ec78dc269b14f396b9f3309a82cba',
-})
+BOUNDED_RETRY_AVAILABLE = _bounded_retry_available()
 
 
-def v1_fork_available(pin):
+def _jpeg_patch_available() -> bool:
     cli_py = Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'cli.py'
     try:
-        if cli_py.is_file() and '--preserve-original-jpeg-extension' in cli_py.read_text(encoding='utf-8'):
-            return True
-    except OSError:
-        pass
-    try:
-        line = pin.read_bytes()
+        return cli_py.is_file() and '--preserve-original-jpeg-extension' in cli_py.read_text(encoding='utf-8')
     except OSError:
         return False
-    match = re.fullmatch(rb'([0-9a-f]{64})  engine-v1[.]tar\n?', line)
-    return bool(match and match[1].decode('ascii') in _V1_FORK_PINS)
 
 
-JPEG_PATCH_AVAILABLE = v1_fork_available(Path(__file__).resolve().parents[1]/'engine-v1.sha256')
+JPEG_PATCH_AVAILABLE = _jpeg_patch_available()
 
 
 def folder_key(folder):

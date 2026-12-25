@@ -12,10 +12,10 @@
 ## 本地构建命令
 
 ```bash
-TEST_CHROMIUM="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-  .venv/bin/python -B deploy/fnos-native/build.py --version 1.1.1
+# 需预先安装 Pillow（pip install pillow）及放置 fnpack 可执行文件（或通过 --fnpack / FNPACK_BIN 指定）
+.venv/bin/python -B deploy/fnos-native/build.py --version 1.2.0
 ```
 
-产出文件位于 `.build/photojetty-native-1.1.1.fpk`。
+产出文件位于 `.build/photojetty-native-1.2.0.fpk`。
 
 > 注意：纯原生版与旧 Docker 过渡版 `photojettyshare` 使用独立 `appname = photojetty`，不会覆盖已有运行实例。

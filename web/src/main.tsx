@@ -8,7 +8,7 @@ import {
   type Advanced,
   type DiscoveryInfo,
 } from "./AdvancedSettings";
-import { RunLogsPanel } from "./RunLogsPanel";
+import { RunLogsPanel, type RunSummary } from "./RunLogsPanel";
 import { RetentionCard } from "./RetentionCard";
 import { UpdateCard } from "./UpdateCard";
 import { TrialCleanupPanel } from "./TrialCleanupPanel";
@@ -42,7 +42,6 @@ import {
 } from "lucide-react";
 import "./style.css";
 
-const trialOnly = import.meta.env.BASE_URL === "/app/photojettytrial/";
 const gateway = import.meta.env.MODE === "gateway";
 const pages = ["概览", "Apple 账号", "运行日志", "系统设置"];
 const icons = [LayoutDashboard, UserRound, History, Settings];
@@ -89,6 +88,7 @@ type Run = {
   needs_review?: boolean;
   started: number;
   files: number | null;
+  summary?: RunSummary | null;
 };
 type State = {
   id?: string;
@@ -116,7 +116,6 @@ type State = {
   login: boolean;
   initialized: boolean;
   storage: boolean;
-  archiveSlot?: "x" | "y" | null;
   archiveLabel?: string;
   archiveRoots?: Record<
     string,
@@ -140,8 +139,6 @@ type State = {
   discovery?: DiscoveryInfo | null;
   writeBlocked?: boolean;
   boundedRetryAvailable?: boolean;
-  isolatedPreview?: boolean;
-  mailMountReadOnly?: boolean;
   task: Task | null;
   schedule?: Plan | null;
   version: string;
@@ -153,9 +150,7 @@ type State = {
   recent?: Run[];
 };
 function archiveLabel(s: State) {
-  if (s.archiveLabel) return s.archiveLabel;
-  if (s.archiveSlot === undefined) return undefined;
-  return s.archiveSlot === "x" ? "归档卷 X" : s.archiveSlot === "y" ? "归档卷 Y" : "无法确认";
+  return s.archiveLabel;
 }
 
 function taskStorageInfo(s: State, t: Task) {
@@ -323,7 +318,6 @@ function Draft({
   const [checkingPerm, setCheckingPerm] = useState(false);
   const permReqIdRef = useRef(0);
   async function checkLocalPerm(rootOverride?: string) {
-    if (trialOnly || s.isolatedPreview) return;
     const reqId = ++permReqIdRef.current;
     setCheckingPerm(true);
     try {
@@ -348,7 +342,7 @@ function Draft({
   }
   useEffect(() => {
     void checkLocalPerm(task.archive_root || "default");
-  }, [s.isolatedPreview, task.archive_root]);
+  }, [task.archive_root]);
   const [v, updateVersion] = useState(imported?.version ?? s.version);
   const [confirmed, confirm] = useState(false);
   const stale = v !== s.version;
@@ -519,7 +513,6 @@ function Draft({
               服务区域
               <select
                 required
-                disabled={trialOnly}
                 value={task.region}
                 onChange={(e) => set({ ...task, region: e.target.value })}
               >
@@ -564,16 +557,14 @@ function Draft({
                 )}
               </small>
             </div>
-            {!trialOnly && !s.isolatedPreview && (
-              <button
-                type="button"
-                className="btn-ghost btn-sm"
-                disabled={checkingPerm}
-                onClick={() => void checkLocalPerm()}
-              >
-                {checkingPerm ? "检测中…" : "重新检测权限"}
-              </button>
-            )}
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              disabled={checkingPerm}
+              onClick={() => void checkLocalPerm()}
+            >
+              {checkingPerm ? "检测中…" : "重新检测权限"}
+            </button>
           </div>
 
           {s.noDefaultShare && Object.keys(s.archiveRoots ?? {}).length === 0 && (
@@ -587,7 +578,7 @@ function Draft({
             </div>
           )}
 
-          {!trialOnly && !s.isolatedPreview && dirPerm && (
+          {dirPerm && (
             <div className={`perm-banner ${dirPerm.ok ? "ok" : "bad"}`}>
               {dirPerm.ok ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
               <div>
@@ -621,15 +612,13 @@ function Draft({
                   onChange={(e) => set({ ...task, folder: e.target.value })}
                 />
               </div>
-              {!trialOnly && !s.isolatedPreview && (
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() => setShowDirPicker(true)}
-                >
-                  <FolderOpen size={15} /> 选择 / 新建目录
-                </button>
-              )}
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setShowDirPicker(true)}
+              >
+                <FolderOpen size={15} /> 选择 / 新建目录
+              </button>
             </div>
           </label>
           <p className="hint" style={{ marginBottom: 0 }}>
@@ -669,7 +658,6 @@ function Draft({
               <input
                 type="radio"
                 name="media_scope"
-                disabled={trialOnly}
                 checked={task.videos === false}
                 onChange={() =>
                   set({ ...task, videos: false, advanced: stripVideoAdvanced(task.advanced) })
@@ -684,7 +672,6 @@ function Draft({
               <input
                 type="radio"
                 name="media_scope"
-                disabled={trialOnly}
                 checked={task.videos === true}
                 onChange={() => set({ ...task, videos: true })}
               />
@@ -695,7 +682,7 @@ function Draft({
             </label>
           </div>
 
-          {!s.isolatedPreview && !imported && s.task && task.videos !== s.task.videos && (
+          {!imported && s.task && task.videos !== s.task.videos && (
             <p role="status" className="status-note ok">
               {task.videos
                 ? "保存后，下次备份将包含视频和实况照片的动态部分。"
@@ -703,15 +690,11 @@ function Draft({
             </p>
           )}
 
-          {trialOnly ? (
-            <p className="hint">联网验收 · 仅手动检查最近 3 项，只保存静态照片。</p>
-          ) : (
-            <div className="form-grid-2" style={{ marginTop: 12 }}>
-              <ScheduleFields rule={schedule} change={change} />
-            </div>
-          )}
+          <div className="form-grid-2" style={{ marginTop: 12 }}>
+            <ScheduleFields rule={schedule} change={change} />
+          </div>
 
-          {!trialOnly && s.boundedRetryAvailable && (
+          {s.boundedRetryAvailable && (
             <label className="patch-card" style={{ marginTop: 10 }}>
               <input
                 type="checkbox"
@@ -733,7 +716,7 @@ function Draft({
             <h2 style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <Image size={16} /> 生效预览与保存
             </h2>
-            {!trialOnly && !s.isolatedPreview && dirPerm && (
+            {dirPerm && (
               <span className={`pill ${dirPerm.ok ? "ok" : "bad"}`}>
                 {dirPerm.ok ? "权限就绪" : "权限异常"}
               </span>
@@ -849,19 +832,17 @@ function Draft({
           </p>
         </section>
       </aside>
-      {!trialOnly && (
-        <AdvancedSettingsPanel
-          value={task.advanced}
-          videos={task.videos === true}
-          jpegPatchAvailable={Boolean(s.jpegPatchAvailable)}
-          boundedRetryAvailable={Boolean(s.boundedRetryAvailable)}
-          discovery={s.discovery}
-          linked={Boolean(s.linked)}
-          taskId={s.id ?? "primary"}
-          onDiscover={(tid) => api("discover", { task_id: tid })}
-          onChange={(next) => set({ ...task, advanced: next })}
-        />
-      )}
+      <AdvancedSettingsPanel
+        value={task.advanced}
+        videos={task.videos === true}
+        jpegPatchAvailable={Boolean(s.jpegPatchAvailable)}
+        boundedRetryAvailable={Boolean(s.boundedRetryAvailable)}
+        discovery={s.discovery}
+        linked={Boolean(s.linked)}
+        taskId={s.id ?? "primary"}
+        onDiscover={(tid) => api("discover", { task_id: tid })}
+        onChange={(next) => set({ ...task, advanced: next })}
+      />
     </form>
   );
 }
@@ -1394,15 +1375,13 @@ function App() {
     : s.storage;
   const rootEntries = Object.entries(s.archiveRoots ?? {});
   const needsFolderAuth = Boolean(s.noDefaultShare) && rootEntries.length === 0;
-  const headerStorageText = s.isolatedPreview
-    ? "临时测试卷"
-    : needsFolderAuth
-      ? "尚未授权 NAS 目录 · 请先授权"
-      : allTaskEntries.length === 1
-        ? `${uniqueTargetPaths[0]} · ${allTargetsOk ? "存储就绪" : "目录异常"}`
-        : allTaskEntries.length > 1
-          ? `${uniqueTargetPaths[0]} 等 ${uniqueTargetPaths.length} 个目录 · ${allTargetsOk ? "全部就绪" : "存在异常"}`
-          : `${installedVolume ? installedVolume + " · " : ""}${s.storage ? "存储就绪" : "存储未就绪"}`;
+  const headerStorageText = needsFolderAuth
+    ? "尚未授权 NAS 目录 · 请先授权"
+    : allTaskEntries.length === 1
+      ? `${uniqueTargetPaths[0]} · ${allTargetsOk ? "存储就绪" : "目录异常"}`
+      : allTaskEntries.length > 1
+        ? `${uniqueTargetPaths[0]} 等 ${uniqueTargetPaths.length} 个目录 · ${allTargetsOk ? "全部就绪" : "存在异常"}`
+        : `${installedVolume ? installedVolume + " · " : ""}${s.storage ? "存储就绪" : "存储未就绪"}`;
 
   function dismissRun(rid: string) {
     if (!window.confirm("放弃本次中止状态并将任务恢复为「立即备份」？（运行记录与已下载照片均会保留）")) return;
@@ -1640,7 +1619,7 @@ function App() {
   const auth = (
     <button
       className={s.linked ? "light" : ""}
-      disabled={offline || s.isolatedPreview || s.writeBlocked || busy || !!job}
+      disabled={offline || s.writeBlocked || busy || !!job}
       onClick={() => start("auth")}
     >
       {s.linked || s.reminder === "expired" ? "重新认证" : "验证账号"}
@@ -1725,22 +1704,15 @@ function App() {
                   <HardDrive size={13} />
                   {headerStorageText}
                 </span>
-                {!trialOnly && (
-                  <span className={`chip ${s.schedulerEnabled ? "ok" : "muted"}`}>
-                    {s.schedulerEnabled ? "自动调度运行中" : "手动调度"}
-                  </span>
-                )}
-                {!trialOnly && s.jpegPatchAvailable && (
+                <span className={`chip ${s.schedulerEnabled ? "ok" : "muted"}`}>
+                  {s.schedulerEnabled ? "自动调度运行中" : "手动调度"}
+                </span>
+                {s.jpegPatchAvailable && (
                   <span className="chip info">JPEG 扩展名补丁已内置</span>
                 )}
               </div>
             </div>
           </header>
-          {s.isolatedPreview && (
-            <p className="preview-note">
-              <b>隔离测试</b> · 示例任务会保存，超时告警为模拟数据。请勿填写真实账号或密码。
-            </p>
-          )}
           {raw && !staleAccount &&
             page === 1 && accountEditor && !imported &&
             (selected !== "primary" ||
@@ -1902,6 +1874,145 @@ function App() {
 
                 {needsFolderAuth && authGuideCard}
 
+                {(() => {
+                  const todoItems: { key: string; tone: "warn" | "bad"; text: string; actionLabel: string; onAction: () => void }[] = [];
+                  if (needsFolderAuth) {
+                    todoItems.push({
+                      key: "auth-dir",
+                      tone: "warn",
+                      text: "尚未授权任何 NAS 照片存放目录",
+                      actionLabel: "去授权",
+                      onAction: () => { setSettingsTab("storage"); go(3); },
+                    });
+                  }
+                  for (const [id, item] of configured) {
+                    const t = item.task!;
+                    const title = item.taskName || item.taskAlias || t.folder;
+                    if (!item.linked || item.reminder === "expired" || item.reminder === "late" || item.reminder === "renew") {
+                      const msg = !item.linked
+                        ? "待完成 Apple 账号认证"
+                        : item.reminder === "expired"
+                          ? "Apple 会话已过期，需重新认证"
+                          : item.reminder === "late"
+                            ? "会话建议立即续验"
+                            : "会话即将到期";
+                      todoItems.push({
+                        key: `auth-${id}`,
+                        tone: !item.linked || item.reminder === "expired" ? "bad" : "warn",
+                        text: `${title}：${msg}`,
+                        actionLabel: "去认证",
+                        onAction: () => { choose(id); go(1); },
+                      });
+                    }
+                    if (!taskStorageInfo(s, t).ok) {
+                      todoItems.push({
+                        key: `storage-${id}`,
+                        tone: "bad",
+                        text: `${title}：目标目录权限或挂载异常`,
+                        actionLabel: "查存储",
+                        onAction: () => { setSettingsTab("storage"); go(3); },
+                      });
+                    }
+                    if (item.repair) {
+                      todoItems.push({
+                        key: `repair-${id}`,
+                        tone: "warn",
+                        text: `${title}：配置文件需要检查修复`,
+                        actionLabel: "去检查",
+                        onAction: () => openAccountSettings(id),
+                      });
+                    }
+                  }
+                  const recentFailed = (raw?.history ?? []).slice(0, 3).find((r) =>
+                    ["failed", "launch_failed", "event_write_failed", "storage_lost", "timeout", "incomplete", "network", "service", "limited"].includes(r.stage)
+                  );
+                  if (recentFailed) {
+                    todoItems.push({
+                      key: `run-${recentFailed.id}`,
+                      tone: "bad",
+                      text: `最近存在异常运行记录（${stages[recentFailed.stage] || recentFailed.stage}）`,
+                      actionLabel: "看日志",
+                      onAction: () => {
+                        setLogAccountFilter("all");
+                        setSelectedRunLog(recentFailed.id);
+                        setLogsTab("detail");
+                        go(2);
+                      },
+                    });
+                  }
+                  if (todoItems.length === 0) return null;
+                  return (
+                    <section className="card todo-card">
+                      <div className="card-head" style={{ marginBottom: 10 }}>
+                        <h2>待处理事项（{todoItems.length}）</h2>
+                      </div>
+                      <div className="todo-list">
+                        {todoItems.map((todo) => (
+                          <div key={todo.key} className={`todo-item ${todo.tone}`}>
+                            <div className="todo-text">
+                              <AlertTriangle size={15} />
+                              <span>{todo.text}</span>
+                            </div>
+                            <button type="button" className="btn-ghost btn-sm" onClick={todo.onAction}>
+                              {todo.actionLabel}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  );
+                })()}
+
+                {rootEntries.length > 0 && (
+                  <section className="card">
+                    <div className="card-head" style={{ marginBottom: 10 }}>
+                      <h2><HardDrive size={16} style={{ display: "inline", verticalAlign: "-3px", marginRight: 6 }} />存储空间</h2>
+                      <button className="btn-ghost btn-sm" onClick={() => { setSettingsTab("storage"); go(3); }}>
+                        存储检查 <ArrowRight size={13} />
+                      </button>
+                    </div>
+                    <div className="storage-overview-list">
+                      {rootEntries.map(([rootId, meta]) => {
+                        const ok = meta.ok !== false && meta.writable !== false;
+                        const total = meta.total_bytes ?? 0;
+                        const free = meta.free_bytes ?? 0;
+                        const used = total > 0 ? Math.max(0, total - free) : 0;
+                        const usedPct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+                        const lowSpace = ok && total > 0 && (free / total < 0.1 || free < 10 * 1024 * 1024 * 1024);
+                        const barTone = !ok ? "bad" : lowSpace ? "warn" : "ok";
+                        return (
+                          <div key={rootId} className="storage-overview-item">
+                            <div className="storage-overview-top">
+                              <div>
+                                <strong>{meta.label}</strong>
+                                <small>{meta.host_path}</small>
+                              </div>
+                              <span className={`pill ${barTone}`}>
+                                {!ok ? "异常" : lowSpace ? "空间偏低" : "可读写"}
+                              </span>
+                            </div>
+                            {total > 0 ? (
+                              <>
+                                <div className="usage-bar" aria-label={`已用 ${usedPct}%`}>
+                                  <div className={`usage-bar-fill ${barTone}`} style={{ width: `${usedPct}%` }} />
+                                </div>
+                                <div className="storage-overview-meta">
+                                  <span>可用 {fmtGB(free)}</span>
+                                  <span>总计 {fmtGB(total)}（已用 {usedPct}%）</span>
+                                </div>
+                              </>
+                            ) : (
+                              <small className="hint" style={{ margin: "4px 0 0" }}>
+                                {meta.reason || "暂无法读取容量信息"}
+                              </small>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+
                 {configured.length === 0 ? (
                   <section className="card">
                     <div className="card-head">
@@ -1995,7 +2106,7 @@ function App() {
                                 </>
                               ) : (
                                 <>
-                                  {!s.isolatedPreview && item.linked && s.manual && (
+                                  {item.linked && s.manual && (
                                     <button
                                       className="btn-ghost btn-sm"
                                       disabled={s.writeBlocked || item.schedule?.pending || busy || !!job || !taskStorageInfo(s, t).ok}
@@ -2137,20 +2248,18 @@ function App() {
                                 <dd>{last ? `${stages[last.stage] || last.stage} · ${new Date(last.started * 1000).toLocaleDateString("zh-CN")}` : "尚未运行"}</dd>
                               </dl>
                               <div className="account-card-actions">
-                                {!s.isolatedPreview && (
-                                  <button
-                                    type="button"
-                                    className="btn-ghost btn-sm"
-                                    disabled={s.writeBlocked || busy || !!job}
-                                    onClick={() => {
-                                      choose(id);
-                                      act("start", { action: "auth", version: item.version, task_id: id });
-                                    }}
-                                  >
-                                    <ShieldCheck size={14} /> {item.linked ? "重新验证" : "验证登录"}
-                                  </button>
-                                )}
-                                {!s.isolatedPreview && item.linked && (
+                                <button
+                                  type="button"
+                                  className="btn-ghost btn-sm"
+                                  disabled={s.writeBlocked || busy || !!job}
+                                  onClick={() => {
+                                    choose(id);
+                                    act("start", { action: "auth", version: item.version, task_id: id });
+                                  }}
+                                >
+                                  <ShieldCheck size={14} /> {item.linked ? "重新验证" : "验证登录"}
+                                </button>
+                                {item.linked && (
                                   <button
                                     type="button"
                                     className="btn-ghost btn-sm"
@@ -2163,7 +2272,7 @@ function App() {
                                     试备份
                                   </button>
                                 )}
-                                {!s.isolatedPreview && item.linked && s.manual && (
+                                {item.linked && s.manual && (
                                   <button
                                     type="button"
                                     className="btn-sm"
@@ -2249,7 +2358,7 @@ function App() {
                         act("save", { task, version, schedule })
                       }
                     />
-                    {task && !s.isolatedPreview && (
+                    {task && (
                       <section className="card">
                         <div className="card-head">
                           <div>
@@ -2258,7 +2367,7 @@ function App() {
                           </div>
                           <div className="btn-group">
                             {auth}
-                            {!trialOnly && s.linked && (
+                            {s.linked && (
                               <>
                                 <button
                                   type="button"
@@ -2523,6 +2632,9 @@ function App() {
                               )}
                               <small>
                                 {new Date(r.started * 1000).toLocaleString("zh-CN", { hour12: false })}
+                                {r.summary
+                                  ? ` · ${r.summary.scope === "full" ? "全量" : r.summary.scope === "partial" ? "局部" : "未完成"}`
+                                  : ""}
                                 {r.files != null && r.files > 0 ? ` · ${r.files} 个文件` : ""}
                               </small>
                             </div>
@@ -2533,6 +2645,7 @@ function App() {
                     <RunLogsPanel
                       runId={effectiveRunId}
                       active={Boolean(s.active && effectiveRunId === s.active.id)}
+                      summary={filteredHistory.find((r) => r.id === effectiveRunId)?.summary ?? null}
                       clearing={clearingLogs}
                       refreshKey={logRefreshKey}
                       onClear={() => void clearAllLogs()}
@@ -2589,38 +2702,27 @@ function App() {
               {settingsTab === "storage" && (
                 <>
                   {!alertView && storagePanel}
-                  {!trialOnly && !s.isolatedPreview && (
-                    <RetentionCard
-                      initial={s.retention}
-                      api={api}
-                      disabled={busy || !!job}
-                      onSaved={(saved) => {
-                        set((prev: any) => (prev ? { ...prev, retention: saved } : prev));
-                        setLogRefreshKey((n) => n + 1);
-                        refreshNotices();
-                        void api("state").then(set).catch(() => {});
-                      }}
-                    />
-                  )}
-                  {!trialOnly && !s.isolatedPreview && (
-                    <TrialCleanupPanel api={api} disabled={busy || !!job} />
-                  )}
+                  <RetentionCard
+                    initial={s.retention}
+                    api={api}
+                    disabled={busy || !!job}
+                    onSaved={(saved) => {
+                      set((prev: any) => (prev ? { ...prev, retention: saved } : prev));
+                      setLogRefreshKey((n) => n + 1);
+                      refreshNotices();
+                      void api("state").then(set).catch(() => {});
+                    }}
+                  />
+                  <TrialCleanupPanel api={api} disabled={busy || !!job} />
                 </>
               )}
-              {settingsTab === "smtp" &&
-                (s.isolatedPreview ? (
-                  <section className="card">
-                    <h2>邮件通知</h2>
-                    <p>{s.mailMountReadOnly ? "邮件密钥目录已只读挂载。" : "邮件密钥目录未通过只读检查。"}</p>
-                    <p>预览版只记录站内通知，不保存密码，也不发送邮件。</p>
-                  </section>
-                ) : (
-                  <Smtp
-                    api={api}
-                    changed={refreshNotices}
-                    transportEnabled={Boolean(s.smtpTransportEnabled)}
-                  />
-                ))}
+              {settingsTab === "smtp" && (
+                <Smtp
+                  api={api}
+                  changed={refreshNotices}
+                  transportEnabled={Boolean(s.smtpTransportEnabled)}
+                />
+              )}
               {settingsTab === "update" && (
                 <UpdateCard
                   currentVersion={s.appVersion || "1.1.0"}
