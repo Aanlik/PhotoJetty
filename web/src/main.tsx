@@ -10,6 +10,7 @@ import {
 } from "./AdvancedSettings";
 import { RunLogsPanel } from "./RunLogsPanel";
 import { RetentionCard } from "./RetentionCard";
+import { UpdateCard } from "./UpdateCard";
 import { TrialCleanupPanel } from "./TrialCleanupPanel";
 import { OtpInput } from "./OtpInput";
 import { DirectoryPicker, fmtGB, type ArchivePermission } from "./DirectoryPicker";
@@ -130,6 +131,9 @@ type State = {
     }
   >;
   retention?: { log_retention_days: number; notice_retention_days: number };
+  appVersion?: string;
+  nativeHost?: boolean;
+  noDefaultShare?: boolean;
   jpegPatchAvailable?: boolean;
   schedulerEnabled?: boolean;
   smtpTransportEnabled?: boolean;
@@ -326,6 +330,9 @@ function Draft({
       const res = await api("archive-dirs", { root: rootOverride ?? (task.archive_root || "default") });
       if (reqId !== permReqIdRef.current) return;
       if (res.permission) setDirPerm(res.permission);
+      if (typeof res.currentRoot === "string" && res.currentRoot && res.currentRoot !== "default" && !task.archive_root) {
+        set((prev) => (prev.archive_root ? prev : { ...prev, archive_root: res.currentRoot }));
+      }
     } catch {
       if (reqId !== permReqIdRef.current) return;
       setDirPerm({
@@ -542,13 +549,19 @@ function Draft({
             <div style={{ flex: 1 }}>
               <h2>NAS 本地目录与权限检查</h2>
               <small>
-                照片将保存到{" "}
-                <code>
-                  {(task.archive_root
-                    ? s.archiveRoots?.[task.archive_root]?.host_path || s.archiveRoots?.[task.archive_root]?.label
-                    : s.archiveRoots?.default?.host_path || archiveLabel(s)) || "PhotoJetty-V1"}
-                </code>{" "}
-                下的指定子目录
+                {s.noDefaultShare && Object.keys(s.archiveRoots ?? {}).length === 0 ? (
+                  "尚未授权任何 NAS 目录，请先在飞牛「应用权限」中添加可读写文件夹"
+                ) : (
+                  <>
+                    照片将保存到{" "}
+                    <code>
+                      {(task.archive_root
+                        ? s.archiveRoots?.[task.archive_root]?.host_path || s.archiveRoots?.[task.archive_root]?.label
+                        : s.archiveRoots?.default?.host_path || archiveLabel(s)) || "待选择授权目录"}
+                    </code>{" "}
+                    下的指定子目录
+                  </>
+                )}
               </small>
             </div>
             {!trialOnly && !s.isolatedPreview && (
@@ -562,6 +575,17 @@ function Draft({
               </button>
             )}
           </div>
+
+          {s.noDefaultShare && Object.keys(s.archiveRoots ?? {}).length === 0 && (
+            <div className="auth-guide" style={{ marginBottom: 12 }}>
+              <h3>目录授权引导</h3>
+              <ol className="auth-steps">
+                <li>打开飞牛「应用中心」→「PhotoJetty」→「应用权限」；</li>
+                <li>在「可访问文件夹」中添加照片存放目录并设为「读写」；</li>
+                <li>保存后点击右上角「重新检测权限」即可选择子目录。</li>
+              </ol>
+            </div>
+          )}
 
           {!trialOnly && !s.isolatedPreview && dirPerm && (
             <div className={`perm-banner ${dirPerm.ok ? "ok" : "bad"}`}>
@@ -869,7 +893,7 @@ function App() {
   const [alertView, setAlertView] = useState<Detail>();
   const [selectedRunLog, setSelectedRunLog] = useState<string>("");
   const [accountEditor, setAccountEditor] = useState<boolean>(false);
-  const [settingsTab, setSettingsTab] = useState<"storage" | "smtp" | "notices">("storage");
+  const [settingsTab, setSettingsTab] = useState<"storage" | "smtp" | "notices" | "update">("storage");
   const [logsTab, setLogsTab] = useState<"detail" | "events">("detail");
   const [logRefreshKey, setLogRefreshKey] = useState(0);
   const [logAccountFilter, setLogAccountFilter] = useState<string>("all");
@@ -1368,13 +1392,17 @@ function App() {
   const allTargetsOk = allTaskEntries.length
     ? allTaskEntries.every(([, item]) => taskStorageInfo(s, item.task!).ok)
     : s.storage;
+  const rootEntries = Object.entries(s.archiveRoots ?? {});
+  const needsFolderAuth = Boolean(s.noDefaultShare) && rootEntries.length === 0;
   const headerStorageText = s.isolatedPreview
     ? "临时测试卷"
-    : allTaskEntries.length === 1
-      ? `${uniqueTargetPaths[0]} · ${allTargetsOk ? "存储就绪" : "目录异常"}`
-      : allTaskEntries.length > 1
-        ? `${uniqueTargetPaths[0]} 等 ${uniqueTargetPaths.length} 个目录 · ${allTargetsOk ? "全部就绪" : "存在异常"}`
-        : `${installedVolume ? installedVolume + " · " : ""}${s.storage ? "存储就绪" : "存储未就绪"}`;
+    : needsFolderAuth
+      ? "尚未授权 NAS 目录 · 请先授权"
+      : allTaskEntries.length === 1
+        ? `${uniqueTargetPaths[0]} · ${allTargetsOk ? "存储就绪" : "目录异常"}`
+        : allTaskEntries.length > 1
+          ? `${uniqueTargetPaths[0]} 等 ${uniqueTargetPaths.length} 个目录 · ${allTargetsOk ? "全部就绪" : "存在异常"}`
+          : `${installedVolume ? installedVolume + " · " : ""}${s.storage ? "存储就绪" : "存储未就绪"}`;
 
   function dismissRun(rid: string) {
     if (!window.confirm("放弃本次中止状态并将任务恢复为「立即备份」？（运行记录与已下载照片均会保留）")) return;
@@ -1389,7 +1417,27 @@ function App() {
     });
   }
 
-  const rootEntries = Object.entries(s.archiveRoots ?? {});
+  const authGuideCard = (
+    <section className="card auth-guide-card">
+      <div className="card-head">
+        <div>
+          <h2>首次使用引导：授权 NAS 照片目录</h2>
+          <p className="hint" style={{ margin: "4px 0 0" }}>
+            飞牛纯原生版不再自动创建多余的默认共享文件夹。请先在应用权限中添加你希望备份到的目录：
+          </p>
+        </div>
+        <button type="button" className="btn-sm" disabled={busy} onClick={() => act("storage-check", {}, 4)}>
+          重新检查目录权限
+        </button>
+      </div>
+      <ol className="auth-steps">
+        <li>打开飞牛桌面「应用中心」→ 找到「PhotoJetty」→ 点击「应用权限」；</li>
+        <li>在「可访问文件夹」中添加一个或多个照片存放目录，并将权限设为「读写」；</li>
+        <li>保存后返回此处，点击右上角「重新检查目录权限」即可开始配置账号与任务（无需重启应用）。</li>
+      </ol>
+    </section>
+  );
+
   const storagePanel = (
     <section className="card">
       <div className="card-head">
@@ -1404,6 +1452,17 @@ function App() {
         </button>
       </div>
       {storageResult && <p role="status" className="status-note ok">{storageResult}</p>}
+
+      {needsFolderAuth && (
+        <div className="auth-guide" style={{ marginBottom: 14 }}>
+          <h3>尚未授权任何 NAS 目录</h3>
+          <ol className="auth-steps">
+            <li>打开飞牛桌面「应用中心」→ 找到「PhotoJetty」→ 点击「应用权限」；</li>
+            <li>在「可访问文件夹」中添加照片存放目录，并将权限设为「读写」；</li>
+            <li>保存后点击右上角「重新检查」即可看到已授权目录。</li>
+          </ol>
+        </div>
+      )}
 
       <h3 style={{ fontSize: 13.5, margin: "14px 0 8px", color: "var(--ink-secondary)" }}>
         任务备份目录状态
@@ -1434,7 +1493,11 @@ function App() {
         已挂载存储根目录
       </h3>
       {rootEntries.length === 0 ? (
-        <StorageLocation state={s} folder={task?.folder} />
+        needsFolderAuth ? (
+          <p className="empty-note">当前无已授权的存储根目录，请先按上方步骤完成目录授权。</p>
+        ) : (
+          <StorageLocation state={s} folder={task?.folder} />
+        )
       ) : (
         <div className="storage-check-grid">
           {rootEntries.map(([rid, meta]) => {
@@ -1655,7 +1718,10 @@ function App() {
             <div>
               <h1>{pages[page]}</h1>
               <div className="status-chips">
-                <span className={`chip ${allTargetsOk ? "ok" : "bad"}`}>
+                <span
+                  className={`chip ${needsFolderAuth ? "warn clickable" : allTargetsOk ? "ok" : "bad"}`}
+                  onClick={needsFolderAuth ? () => { setSettingsTab("storage"); go(3); } : undefined}
+                >
                   <HardDrive size={13} />
                   {headerStorageText}
                 </span>
@@ -1833,6 +1899,8 @@ function App() {
                     </span>
                   </div>
                 </div>
+
+                {needsFolderAuth && authGuideCard}
 
                 {configured.length === 0 ? (
                   <section className="card">
@@ -2503,6 +2571,7 @@ function App() {
                     ["storage", "存储与清理"],
                     ["smtp", "邮件通知"],
                     ["notices", "通知记录"],
+                    ["update", "版本与更新"],
                   ] as const
                 ).map(([key, label]) => (
                   <button
@@ -2552,6 +2621,13 @@ function App() {
                     transportEnabled={Boolean(s.smtpTransportEnabled)}
                   />
                 ))}
+              {settingsTab === "update" && (
+                <UpdateCard
+                  currentVersion={s.appVersion || "1.1.0"}
+                  api={api}
+                  nativeHost={Boolean(s.nativeHost)}
+                />
+              )}
               {settingsTab === "notices" && (
                 <Notices
                   openAlert={openAlert}

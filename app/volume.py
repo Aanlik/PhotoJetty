@@ -13,8 +13,12 @@ def storage_paths():
     from . import deployment
     if getattr(deployment, 'NATIVE_HOST', False):
         pkgvar = os.environ.get('TRIM_PKGVAR', '').strip()
+        if not pkgvar:
+            raise RuntimeError('原生模式缺少 TRIM_PKGVAR')
+        if getattr(deployment, 'NO_DEFAULT_SHARE', False):
+            return Path(pkgvar) / 'state-v1', None
         share = os.environ.get('TRIM_DATA_SHARE_PATHS', '').split(':')[0].strip()
-        if not pkgvar or not share:
+        if not share:
             raise RuntimeError('原生模式缺少 TRIM_PKGVAR 或 TRIM_DATA_SHARE_PATHS')
         return Path(pkgvar) / 'state-v1', Path(share)
     if getattr(deployment, 'SHARED_ARCHIVE', False):
@@ -196,39 +200,23 @@ class Volume:
                     except PermissionError:
                         raise TargetFault('target_readonly') from None
                     except FileNotFoundError:
-                        dup_fd = os.open('.', DIR, dir_fd=child)
                         try:
-                            with os.scandir(dup_fd) as entries:
-                                found = []
-                                for entry in entries:
-                                    found.append(entry.name)
-                                    if len(found) >= 2:
-                                        break
-                        finally:
-                            os.close(dup_fd)
-                        if found == ['.photojetty-staging']:
-                            entry_info = os.stat('.photojetty-staging', dir_fd=child, follow_symlinks=False)
-                            if (stat.S_ISREG(entry_info.st_mode)
-                                    and entry_info.st_nlink == 1
-                                    and entry_info.st_size == 0):
-                                try:
-                                    file = os.open(
-                                        '.owner',
-                                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                                        0o600,
-                                        dir_fd=child,
-                                    )
-                                except PermissionError:
-                                    raise TargetFault('target_readonly') from None
-                                except FileExistsError:
-                                    raise TargetFault('target_guard') from None
-                                with os.fdopen(file, 'wb') as out:
-                                    out.write(owner)
-                                os.unlink('.photojetty-staging', dir_fd=child)
-                            else:
-                                raise TargetFault('target_not_empty') from None
-                        elif found:
-                            raise TargetFault('target_not_empty') from None
+                            file = os.open(
+                                '.owner',
+                                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                0o600,
+                                dir_fd=child,
+                            )
+                        except PermissionError:
+                            raise TargetFault('target_readonly') from None
+                        except FileExistsError:
+                            raise TargetFault('target_guard') from None
+                        with os.fdopen(file, 'wb') as out:
+                            out.write(owner)
+                        try:
+                            os.unlink('.photojetty-staging', dir_fd=child)
+                        except FileNotFoundError:
+                            pass
 
                 def guard():
                     if self.check() != expected:

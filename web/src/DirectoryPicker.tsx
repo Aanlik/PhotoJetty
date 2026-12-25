@@ -44,7 +44,7 @@ export function DirectoryPicker({
 }) {
   const [selectedRoot, setSelectedRoot] = useState<string>(currentRoot || "default");
   const [roots, setRoots] = useState<ArchiveRoot[]>([]);
-  const [rootLabel, setRootLabel] = useState("PhotoJetty-V1（共享目录）");
+  const [rootLabel, setRootLabel] = useState("");
   const [perm, setPerm] = useState<ArchivePermission | null>(null);
   const [dirs, setDirs] = useState<DirEntry[]>([]);
   const [newName, setNewName] = useState("");
@@ -63,11 +63,15 @@ export function DirectoryPicker({
       const res = await api("archive-dirs", payload);
       if (reqId !== reqIdRef.current) return;
       if (Array.isArray(res.roots)) setRoots(res.roots);
-      setRootLabel(res.rootLabel || "PhotoJetty-V1（共享目录）");
+      if (typeof res.currentRoot === "string" && res.currentRoot && res.currentRoot !== rootId) {
+        setSelectedRoot(res.currentRoot);
+      }
+      setRootLabel(res.rootLabel || "");
       if (res.permission) setPerm(res.permission);
       setDirs(res.dirs ?? []);
       if (create) {
-        onSelect(create, rootId === "default" ? undefined : rootId);
+        const chosenRoot = typeof res.currentRoot === "string" && res.currentRoot ? res.currentRoot : rootId;
+        onSelect(create, chosenRoot === "default" ? undefined : chosenRoot);
         onClose();
       }
     } catch {
@@ -128,84 +132,102 @@ export function DirectoryPicker({
           </div>
         )}
 
-        {perm && (
-          <div className={`perm-banner ${perm.ok ? "ok" : "bad"}`}>
-            {perm.ok ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
-            <div>
-              <strong>{perm.ok ? `「${rootLabel}」可读写` : `「${rootLabel}」权限检查未通过`}</strong>
+        {!busy && roots.length === 0 ? (
+          <div className="auth-guide">
+            <h3>尚未授权任何 NAS 目录</h3>
+            <p className="hint" style={{ margin: "4px 0 8px" }}>
+              本版本不再自动创建多余的默认共享文件夹。请先按以下步骤授权你希望存放照片的目录：
+            </p>
+            <ol className="auth-steps">
+              <li>打开飞牛桌面「应用中心」→ 找到「PhotoJetty」→ 点击「应用权限」；</li>
+              <li>在「可访问文件夹」中添加照片存放目录，并将权限设置为「读写」；</li>
+              <li>保存后回到此处，点击右上角「刷新」即可选用（无需重启应用）。</li>
+            </ol>
+          </div>
+        ) : (
+          <>
+            {perm && (
+              <div className={`perm-banner ${perm.ok ? "ok" : "bad"}`}>
+                {perm.ok ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+                <div>
+                  <strong>{perm.ok ? `「${rootLabel || "当前目录"}」可读写` : `「${rootLabel || "当前目录"}」权限检查未通过`}</strong>
+                  <small>
+                    {perm.ok
+                      ? `可用空间 ${fmtGB(perm.free_bytes)} / 总计 ${fmtGB(perm.total_bytes)}`
+                      : perm.reason || "请在飞牛「应用权限」中检查该目录是否授予「读写」权限。"}
+                  </small>
+                </div>
+              </div>
+            )}
+
+            <div className="perm-banner info">
+              <Info size={16} />
               <small>
-                {perm.ok
-                  ? `可用空间 ${fmtGB(perm.free_bytes)} / 总计 ${fmtGB(perm.total_bytes)}`
-                  : perm.reason || "请在飞牛「应用权限」中检查该目录是否授予「读写」权限。"}
+                在飞牛「应用设置 → 应用权限」勾选新的 NAS 文件夹并授予「读写」权限后，点击右上角「刷新」即可选用。
               </small>
             </div>
-          </div>
-        )}
 
-        <div className="perm-banner info">
-          <Info size={16} />
-          <small>
-            在飞牛「应用设置 → 应用权限」勾选新的 NAS 文件夹并授予「读写」权限后，应用会自动同步挂载（如未立即出现，重启一次 PhotoJetty 即可在上方列表中选用）。
-          </small>
-        </div>
-
-        <form
-          className="dir-create"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const trimmed = newName.trim();
-            if (!trimmed) return;
-            void load(selectedRoot, trimmed);
-          }}
-        >
-          <input
-            type="text"
-            placeholder="输入新子目录名，例如 家庭相册"
-            value={newName}
-            maxLength={64}
-            onChange={(e) => setNewName(e.target.value)}
-          />
-          <button type="submit" disabled={busy || !newName.trim() || perm?.writable === false}>
-            <FolderPlus size={15} /> 新建并选中
-          </button>
-        </form>
-
-        {error && <p className="inline-error">{error}</p>}
-
-        <div className="dir-list">
-          {dirs.length === 0 ? (
-            <p className="empty-note">{busy ? "正在读取目录…" : "当前根目录下还没有子目录，请在上方新建。"}</p>
-          ) : (
-            dirs.map((d) => {
-              const isCurrent = Boolean(
-                selectedRoot === (currentRoot || "default") &&
-                  current &&
-                  d.name.toLowerCase() === current.toLowerCase(),
-              );
-              const blocked = d.occupied && !isCurrent;
-              return (
-                <button
-                  key={d.name}
-                  type="button"
-                  disabled={blocked}
-                  className={`dir-row ${isCurrent ? "active" : ""}`}
-                  onClick={() => {
-                    onSelect(d.name, selectedRoot === "default" ? undefined : selectedRoot);
-                    onClose();
-                  }}
-                >
-                  <span className="dir-row-main">
-                    <Folder size={16} />
-                    <strong>{d.name}</strong>
-                    {isCurrent && <span className="pill info">当前</span>}
-                    {blocked && <span className="pill warn">已被其他任务占用</span>}
-                  </span>
-                  <small>{d.file_count} 个项目</small>
+            {perm?.ok && (
+              <form
+                className="dir-create"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = newName.trim();
+                  if (!trimmed) return;
+                  void load(selectedRoot, trimmed);
+                }}
+              >
+                <input
+                  type="text"
+                  placeholder="输入新子目录名，例如 家庭相册"
+                  value={newName}
+                  maxLength={64}
+                  onChange={(e) => setNewName(e.target.value)}
+                />
+                <button type="submit" disabled={busy || !newName.trim() || perm?.writable === false}>
+                  <FolderPlus size={15} /> 新建并选中
                 </button>
-              );
-            })
-          )}
-        </div>
+              </form>
+            )}
+
+            {error && <p className="inline-error">{error}</p>}
+
+            <div className="dir-list">
+              {dirs.length === 0 ? (
+                <p className="empty-note">{busy ? "正在读取目录…" : "当前根目录下还没有子目录，请在上方新建。"}</p>
+              ) : (
+                dirs.map((d) => {
+                  const isCurrent = Boolean(
+                    selectedRoot === (currentRoot || "default") &&
+                      current &&
+                      d.name.toLowerCase() === current.toLowerCase(),
+                  );
+                  const blocked = d.occupied && !isCurrent;
+                  return (
+                    <button
+                      key={d.name}
+                      type="button"
+                      disabled={blocked}
+                      className={`dir-row ${isCurrent ? "active" : ""}`}
+                      onClick={() => {
+                        onSelect(d.name, selectedRoot === "default" ? undefined : selectedRoot);
+                        onClose();
+                      }}
+                    >
+                      <span className="dir-row-main">
+                        <Folder size={16} />
+                        <strong>{d.name}</strong>
+                        {isCurrent && <span className="pill info">当前</span>}
+                        {blocked && <span className="pill warn">已被其他任务占用</span>}
+                      </span>
+                      <small>{d.file_count} 个项目</small>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

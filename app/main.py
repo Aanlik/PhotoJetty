@@ -27,7 +27,8 @@ from .retention import load_retention, save_retention
 from .run_logs import CATEGORIES as LOG_CATEGORIES
 from .discovery import DiscoveryCache, discover_account
 from .trial_cleanup import cleanup_trials, preview_trials
-from .authorized_mounts import ROOT_ID, list_roots, load_mounts, probe_permission, resolve_volume
+from .authorized_mounts import NoDefaultVolume, ROOT_ID, list_roots, load_mounts, probe_permission, resolve_volume
+from .update_check import check_latest_release
 from .proxy import Ingress
 from .import_preview import preview as import_preview
 from .runner import LaunchFailed, Runner
@@ -257,11 +258,15 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
         if not admin.valid(identity(req)):
             return dict(login=False, initialized=admin.file.is_file())
         with runner.lock:
-            try:
-                volume.check()
-                storage = True
-            except OSError:
-                storage = False
+            roots_list = list_roots(volume, runner.state, archive_label)
+            if getattr(volume, 'is_placeholder', False):
+                storage = any(r['permission']['ok'] for r in roots_list)
+            else:
+                try:
+                    volume.check()
+                    storage = True
+                except OSError:
+                    storage = False
             history=runner.history()
             def attach_discovery(desc, plan):
                 snap = plan.config.read()
@@ -284,9 +289,12 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     'total_bytes': int(r['permission'].get('total_bytes', 0)),
                     'reason': r['permission'].get('reason'),
                 }
-                for r in list_roots(volume, runner.state, archive_label)
+                for r in roots_list
             }
             return dict(login=True, isolatedPreview=isolated_preview, **preview_info,
+                        appVersion=getattr(deployment, 'APP_VERSION', '1.1.0'),
+                        nativeHost=bool(getattr(deployment, 'NATIVE_HOST', False)),
+                        noDefaultShare=bool(getattr(deployment, 'NO_DEFAULT_SHARE', False)),
                         boundedRetryAvailable=task_config.BOUNDED_RETRY_AVAILABLE,
                         jpegPatchAvailable=task_config.JPEG_PATCH_AVAILABLE,
                         archiveLabel=archive_label,
@@ -329,10 +337,24 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
             if op=='storage-check':
                 if data!={}:
                     raise ValueError
-                ok=runner.check_storage()
-                app.state.observer.check()
                 roots = list_roots(volume, runner.state, archive_label)
+                if getattr(volume, 'is_placeholder', False):
+                    ok = any(r['permission']['ok'] for r in roots)
+                else:
+                    ok = runner.check_storage()
+                    app.state.observer.check()
                 return dict(ok=ok, roots=roots)
+            if op == 'update-check':
+                if not isinstance(data, dict) or data.keys() - {'force'}:
+                    raise ValueError
+                force = data.get('force', False)
+                if not isinstance(force, bool):
+                    raise ValueError
+                return await asyncio.to_thread(
+                    check_latest_release,
+                    getattr(deployment, 'APP_VERSION', '1.1.0'),
+                    force=force,
+                )
             if op.startswith('smtp-'):
                 if not admin.valid(token):
                     raise HTTPException(401)
@@ -408,6 +430,26 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                 if not isinstance(req_root, str) or (req_root != 'default' and not ROOT_ID.fullmatch(req_root)):
                     raise ValueError
                 roots = list_roots(volume, runner.state, archive_label)
+                if req_root == 'default' and not any(r['id'] == 'default' for r in roots):
+                    if roots and 'create' not in data:
+                        req_root = roots[0]['id']
+                    elif not roots:
+                        if 'create' in data:
+                            raise ValueError
+                        return {
+                            'roots': [],
+                            'currentRoot': '',
+                            'rootLabel': '',
+                            'rootPath': '',
+                            'permission': {
+                                'ok': False,
+                                'writable': False,
+                                'free_bytes': 0,
+                                'total_bytes': 0,
+                                'reason': '尚未授权任何 NAS 目录。请先前往飞牛「应用中心 → PhotoJetty → 应用权限」添加至少一个可读写的照片文件夹。',
+                            },
+                            'dirs': [],
+                        }
                 selected_meta = next((r for r in roots if r['id'] == req_root), None)
                 if selected_meta is None:
                     if 'create' in data:
@@ -828,6 +870,9 @@ if __name__ == '__main__':
     if options.require_enrollment:
         from .enroll import registered_archive
         archive=registered_archive(state,archive_path)
+    elif archive_path is None:
+        key = state / 'volume.key'
+        archive = NoDefaultVolume(key.read_bytes() if key.is_file() else b'')
     else:
         key = state/'volume.key'
         archive = Volume(archive_path, key.read_bytes() if key.is_file() else b'',

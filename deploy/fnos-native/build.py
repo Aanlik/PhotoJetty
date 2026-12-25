@@ -81,7 +81,7 @@ def main() -> None:
             f"""appname               = {args.app_id}
 version               = {args.version}
 display_name          = PhotoJetty
-desc                  = iCloud 照片原生备份工具（免 Docker，依赖官方 python312 运行时，直连飞牛授权目录与统一网关）。
+desc                  = iCloud 照片原生备份工具（免 Docker，依赖官方 python312 运行时，按需授权任意 NAS 照片目录与内置版本更新检查）。
 platform              = x86
 os_min_version        = 1.2.1200
 source                = thirdparty
@@ -97,8 +97,9 @@ desktop_applaunchname = {args.app_id}.Application
         # Copy backend, vendored engine, UI, and requirements (ZERO Python binary bundled!)
         shutil.copytree(ROOT / 'app', app_dir / 'app', ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.DS_Store'))
         (app_dir / 'app' / 'deployment.py').write_text(
-            'INSTALL_BINDING = None\nARCHIVE_ENGINE = False\nSHARED_ARCHIVE = True\n'
-            f'NATIVE_HOST = True\nGATEWAY_PREFIX = {("/app/" + args.app_id)!r}\n',
+            'INSTALL_BINDING = None\nARCHIVE_ENGINE = False\nSHARED_ARCHIVE = False\n'
+            'NATIVE_HOST = True\nNO_DEFAULT_SHARE = True\n'
+            f'APP_VERSION = {args.version!r}\nGATEWAY_PREFIX = {("/app/" + args.app_id)!r}\n',
             encoding='utf-8',
         )
         shutil.copytree(ROOT / 'engine' / 'src', app_dir / 'engine' / 'src', ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.DS_Store'))
@@ -142,15 +143,8 @@ desktop_applaunchname = {args.app_id}.Application
             encoding='utf-8',
         )
 
-        # Resource config: default shared archive directory PhotoJetty-V1
-        (pkg / 'config' / 'resource').write_text(
-            json.dumps(
-                {'data-share': {'shares': [{'name': 'PhotoJetty-V1', 'permission': {'rw': [args.app_id]}}]}},
-                ensure_ascii=False,
-                indent=2,
-            ) + '\n',
-            encoding='utf-8',
-        )
+        # Resource config: no default shared folder created; users authorize NAS folders via fnOS App Permissions
+        (pkg / 'config' / 'resource').write_text('{}\n', encoding='utf-8')
         (pkg / 'config' / 'privilege').write_text(
             json.dumps({'defaults': {'run-as': 'package'}}, indent=2) + '\n',
             encoding='utf-8',

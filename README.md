@@ -51,6 +51,7 @@ PhotoJetty 为家庭与个人 NAS 提供开箱即用的 **iCloud 照片单向备
 ### 日志、邮件通知与保留策略
 - 结构化运行日志与明细分类筛选（支持按账号筛选、按记录或全部清理、文本 / JSONL 导出）。
 - 内置常用 SMTP 预设（Gmail / QQ / 163 / Hotmail / Outlook / iCloud / Foxmail），支持投递记录查看与已完结记录清理（保留发送中与未关闭告警）。
+- **内置更新检查**：在「系统设置 → 版本与更新」中直接检查 GitHub Releases 最新版本、预览更新内容并提供安装包直链与项目地址（不自动覆盖已安装文件）。
 - **可配置保留周期**：在「系统设置 → 存储与清理 → 日志与通知保留周期」中自定义 `1–365` 天（默认 `30` 天），后台每 30 分钟自动巡检清理。
 - **多根存储检查与试备份清理**：实时检测各授权目录的挂载状态、读写权限与剩余空间，支持安全扫描与清理残留试备份目录。
 
@@ -98,7 +99,7 @@ docker compose exec photojetty python -m app.admin
 
 ### 2. 飞牛纯原生 FPK 安装与构建
 
-可直接从 [GitHub Releases](https://github.com/Aanlik/PhotoJetty/releases) 下载已构建好的 `photojetty-native-x.y.z.fpk` 在飞牛应用中心手动安装（依赖官方 `python312` 运行时，安装时会自动创建独立虚拟环境并拉取依赖）。
+可直接从 [GitHub Releases](https://github.com/Aanlik/PhotoJetty/releases) 下载已构建好的 `photojetty-native-x.y.z.fpk` 在飞牛应用中心手动安装（依赖官方 `python312` 运行时，安装时会自动创建独立虚拟环境并拉取依赖）。新装版本不再自动创建默认共享文件夹，首次打开会引导前往飞牛「应用权限」授权任意照片目录。
 
 如需自行从源码构建，请准备 Node.js、Python 3.12 环境及飞牛打包工具 `.build/fnpack`：
 
@@ -146,3 +147,11 @@ python -B deploy/fnos-native/build.py --version 1.1.0
 - PhotoJetty 主项目基于 **[Apache License 2.0](LICENSE)** 开源。
 - `engine/` 目录内置的 `icloudpd` fork 保留其上游 **[MIT License](engine/LICENSE.md)**（详情见 [engine/UPSTREAM.md](engine/UPSTREAM.md)）。
 - PhotoJetty 与 Apple Inc. 无任何官方隶属关系。
+
+## 支持与赞赏
+
+如果 PhotoJetty 对你有帮助，欢迎请作者喝杯咖啡：
+
+<div align="center">
+  <img src="assets/sponsor.jpg" alt="赞赏码" width="240" />
+</div>

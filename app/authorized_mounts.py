@@ -169,8 +169,6 @@ class AuthorizedVolume:
                     except PermissionError:
                         raise TargetFault('target_readonly') from None
                     except FileNotFoundError:
-                        if not _dir_is_empty(child):
-                            raise TargetFault('target_not_empty') from None
                         try:
                             file = os.open('.owner', os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=child)
                         except PermissionError:
@@ -241,19 +239,36 @@ def probe_permission(volume) -> dict:
         os.close(fd)
 
 
+class NoDefaultVolume:
+    """Placeholder when deployment has no default shared archive folder (fnOS native mode)."""
+
+    is_placeholder = True
+    require_mount = False
+    private = False
+    root = None
+
+    def __init__(self, token: bytes):
+        self.token = token
+
+    def check(self):
+        raise RootFault('mount')
+
+
 def list_roots(default_volume, state: Path, default_label: str) -> list[dict]:
     from . import deployment
-    if getattr(deployment, 'NATIVE_HOST', False):
-        default_host_path = str(default_volume.root)
-    else:
-        default_host_path = '/vol1/@appshare/PhotoJetty-V1' if 'PhotoJetty-V1' in default_label else str(default_volume.root)
-    roots = [{
-        'id': 'default',
-        'label': default_label,
-        'host_path': default_host_path,
-        'container_path': str(default_volume.root),
-        'permission': probe_permission(default_volume),
-    }]
+    roots = []
+    if not getattr(default_volume, 'is_placeholder', False):
+        if getattr(deployment, 'NATIVE_HOST', False):
+            default_host_path = str(default_volume.root)
+        else:
+            default_host_path = '/vol1/@appshare/PhotoJetty-V1' if 'PhotoJetty-V1' in default_label else str(default_volume.root)
+        roots.append({
+            'id': 'default',
+            'label': default_label,
+            'host_path': default_host_path,
+            'container_path': str(default_volume.root),
+            'permission': probe_permission(default_volume),
+        })
     for m in load_mounts(state):
         vol = AuthorizedVolume(Path(m['container_path']), default_volume.token,
                                root_id=m['id'], label=m['label'], host_path=m['host_path'])
@@ -269,6 +284,8 @@ def list_roots(default_volume, state: Path, default_label: str) -> list[dict]:
 
 def resolve_volume(root_id: str | None, default_volume, state: Path):
     if not root_id or root_id == 'default':
+        if getattr(default_volume, 'is_placeholder', False):
+            raise RootFault('mount')
         return default_volume
     if not ROOT_ID.fullmatch(root_id):
         raise RootFault('mount')

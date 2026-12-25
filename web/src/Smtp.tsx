@@ -36,7 +36,7 @@ type Snapshot = {
 type Write = "smtp-save" | "smtp-password" | "smtp-replace";
 const credential: Record<string, string> = {
   ready: "已有可解密的 SMTP 凭据。修改通知设置不会更改密码。",
-  empty: "尚未设置 SMTP 密码。请单独保存密码后再启用通知。",
+  empty: "尚未设置 SMTP 密码。请在上方输入 SMTP 密码 / 授权码后直接保存。",
   key_unavailable: "邮件已停用。请挂载只读密钥；已有密码时请恢复原密钥。",
   unreadable:
     "无法解密。请先恢复原密钥；确实无法恢复时，挂载新密钥后再确认替换。",
@@ -86,6 +86,7 @@ export function Smtp({
   const [testMessage, report] = useState("");
   const [message, tell] = useState("");
   const [error, warn] = useState("");
+  const [password, setPassword] = useState("");
   const [approval, review] = useState<{ nonce: string; warning: string }>();
   const secret = useRef<HTMLInputElement>(null);
   async function perform(fn: () => Promise<void>) {
@@ -109,6 +110,7 @@ export function Smtp({
   }
   function reload() {
     if (!testId) report("");
+    setPassword("");
     if (secret.current) secret.current.value = "";
     review(undefined);
     void perform(async () => {
@@ -138,11 +140,23 @@ export function Smtp({
       value.username !== s.settings.username);
   const changingTarget = targetChanged(draft);
   const needsBinding = s.status === "target_changed";
-  const canEdit = ["empty", "ready"].includes(s.status) ||
-    (needsBinding && !s.settings.enabled) || !!approval;
+  const hasPasswordInput = password.length > 0;
+  const hasValidCred = (s.status === "ready" && !changingTarget) || hasPasswordInput;
+  const credBlocked = s.status === "key_unavailable" || s.status === "unreadable";
+  const canSave =
+    (dirty || hasPasswordInput) &&
+    (!draft.enabled ||
+      (Boolean(
+        draft.host.trim() &&
+          draft.port &&
+          draft.username.trim() &&
+          draft.sender.trim() &&
+          draft.recipient.trim(),
+      ) &&
+        hasValidCred));
   function update(fields: Partial<Settings>) {
     const next = { ...draft!, ...fields };
-    if (targetChanged(next)) next.enabled = false;
+    if (targetChanged(next) && !hasPasswordInput) next.enabled = false;
     edit(next);
     tell("");
   }
@@ -186,9 +200,18 @@ export function Smtp({
       return reconcile(op);
     }
     set(result);
-    if (op === "smtp-save") edit(result.settings);
+    if (op === "smtp-save") {
+      edit(result.settings);
+      setPassword("");
+    }
     changed();
-    tell(op === "smtp-save" ? "通知设置已保存。" : "密码已加密保存。");
+    tell(
+      op === "smtp-save"
+        ? "password" in fields
+          ? "通知设置与 SMTP 密码已保存。"
+          : "通知设置已保存。"
+        : "密码已加密保存。",
+    );
   }
   async function testDelivery(send: boolean) {
     const request_id = testId ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
@@ -400,20 +423,50 @@ export function Smtp({
               </option>
             </select>
           </label>
+          <label>
+            SMTP 密码 / 授权码
+            <input
+              type="password"
+              autoComplete="new-password"
+              maxLength={4096}
+              disabled={locked || !!approval || credBlocked}
+              placeholder={
+                credBlocked
+                  ? "当前密钥不可用，请先查看下方提示"
+                  : s.status === "ready"
+                    ? "已保存（留空则保持原密码不变）"
+                    : "请输入 SMTP 密码或授权码"
+              }
+              value={password}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                tell("");
+              }}
+            />
+          </label>
           {field("sender", "发件人（通常与邮箱账号一致）", "email")}
-          {field("recipient", "接收告警的邮箱", "email")}
+          <label>
+            接收告警的邮箱（多个用逗号分隔）
+            <input
+              type="text"
+              autoComplete="off"
+              placeholder="a@example.com, b@example.com"
+              value={draft.recipient}
+              onChange={(e) => update({ recipient: e.target.value })}
+            />
+          </label>
         </div>
-        {changingTarget && <p role="alert">更换服务器或用户名后，请先保存关闭状态，再为新服务器录入密码。</p>}
-        {needsBinding && !changingTarget && (
-          <p role="alert">凭据与当前服务器不匹配或缺少绑定记录，邮件已停用。
-            {s.settings.enabled ? "请恢复原配置，或取消启用并保存后重新录入密码。" : "请核对服务器和用户名，再重新录入密码。"}
-          </p>
+        {changingTarget && !hasPasswordInput && (
+          <p role="alert">更换服务器或用户名后，请同时在上方填入新的 SMTP 密码 / 授权码后再保存。</p>
+        )}
+        {needsBinding && !changingTarget && !hasPasswordInput && (
+          <p role="alert">凭据与当前服务器不匹配或缺少绑定记录，请重新在上方输入密码 / 授权码并保存。</p>
         )}
         <label className="row">
           <input
             type="checkbox"
             checked={draft.enabled}
-            disabled={!draft.enabled && (s.status !== "ready" || changingTarget)}
+            disabled={(!draft.enabled && !hasValidCred) || credBlocked}
             onChange={(e) => update({ enabled: e.target.checked })}
           />
           启用邮件通知
@@ -432,15 +485,20 @@ export function Smtp({
         </div>
         <div className="smtp-actions">
           <button
-            disabled={!dirty}
+            disabled={!canSave}
             onClick={() =>
-              perform(() => save("smtp-save", { settings: draft }))
+              perform(() =>
+                save(
+                  "smtp-save",
+                  password ? { settings: draft, password } : { settings: draft },
+                ),
+              )
             }
           >
             保存通知设置
           </button>
           {(s.simulator || transportEnabled) && (!testId || missing) && (
-            <button className="light" disabled={!s.active || dirty}
+            <button className="light" disabled={!s.active || dirty || hasPasswordInput}
               onClick={() => perform(() => testDelivery(true))}>
               {missing ? "用原编号重试" : s.simulator ? "本地投递测试" : "发送测试邮件"}
             </button>
@@ -467,74 +525,77 @@ export function Smtp({
           核对测试记录
         </button>
       )}
-      <hr />
-      <h2>
-        <KeyRound size={19} />
-        SMTP 密码
-      </h2>
-      <p>{pendingWrite && pendingWrite !== "smtp-save"
-        ? "凭据状态待核对。"
-        : needsBinding ? "原密文仍保留，保存新密码将替换原凭据。" : credential[s.status] || "凭据目录或文件权限异常，已停用邮件。"}</p>
-      {s.status === "unreadable" && !approval && (
-        <button
-          disabled={locked || dirty}
-          onClick={() =>
-            perform(async () => review(await api("smtp-review", revision)))
-          }
-        >
-          检查替换条件
-        </button>
-      )}
-      {approval && <p role="alert">{approval.warning}</p>}
-      {canEdit && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            const input = secret.current!;
-            const password = input.value;
-            input.value = "";
-            const grant = approval;
-            review(undefined);
-            void perform(() =>
-              save(grant ? "smtp-replace" : "smtp-password", {
-                password,
-                ...(grant ? { nonce: grant.nonce, confirmed: true } : {}),
-              }),
-            );
-          }}
-        >
-          <label>
-            新 SMTP 密码
-            <input
-              ref={secret}
-              type="password"
-              autoComplete="new-password"
-              required
-              maxLength={4096}
-              disabled={locked || changingTarget}
-            />
-          </label>
-          <div className="smtp-actions">
-            {approval && (
-              <button
-                type="button"
-                className="light"
-                onClick={() => {
-                  secret.current!.value = "";
+      {(credBlocked || approval) && (
+        <>
+          <hr />
+          <h2>
+            <KeyRound size={19} />
+            SMTP 密钥异常恢复
+          </h2>
+          <p>{credential[s.status] || "凭据目录或文件权限异常，已停用邮件。"}</p>
+          {s.status === "unreadable" && !approval && (
+            <button
+              disabled={locked || dirty}
+              onClick={() =>
+                perform(async () => review(await api("smtp-review", revision)))
+              }
+            >
+              检查替换条件
+            </button>
+          )}
+          {approval && (
+            <>
+              <p role="alert">{approval.warning}</p>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const input = secret.current!;
+                  const nextPw = input.value;
+                  input.value = "";
+                  const grant = approval;
                   review(undefined);
-                  void perform(async () => {
-                    await api("smtp-cancel", { ...revision, nonce: approval.nonce });
-                  });
+                  void perform(() =>
+                    save("smtp-replace", {
+                      password: nextPw,
+                      nonce: grant.nonce,
+                      confirmed: true,
+                    }),
+                  );
                 }}
               >
-                取消
-              </button>
-            )}
-            <button disabled={locked || changingTarget}>
-              {approval ? "确认弃用旧凭据并替换" : "保存密码"}
-            </button>
-          </div>
-        </form>
+                <label>
+                  新 SMTP 密码
+                  <input
+                    ref={secret}
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    maxLength={4096}
+                    disabled={locked || changingTarget}
+                  />
+                </label>
+                <div className="smtp-actions">
+                  <button
+                    type="button"
+                    className="light"
+                    onClick={() => {
+                      secret.current!.value = "";
+                      review(undefined);
+                      void perform(async () => {
+                        await api("smtp-cancel", { ...revision, nonce: approval.nonce });
+                      });
+                    }}
+                  >
+                    取消
+                  </button>
+                  <button disabled={locked || changingTarget}>
+                    确认弃用旧凭据并替换
+                  </button>
+                </div>
+              </form>
+            </>
+          )}
+        </>
       )}
       {pendingWrite && !error && (
         <>

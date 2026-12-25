@@ -372,21 +372,21 @@ class Notices:
         return deleted
 
     def clear(self) -> int:
-        """Delete all closed, settled notices (never touching sending or open records)."""
+        """Delete all closed, settled notices and test emails (never touching sending or open alert records)."""
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             ids = [r[0] for r in self.db.execute(
-                "SELECT id FROM notice WHERE delivery!='sending' AND closed IS NOT NULL"
+                "SELECT id FROM notice WHERE delivery!='sending' AND (closed IS NOT NULL OR kind='test')"
             ).fetchall()]
             return self._delete_ids(ids)
 
     def prune_old(self, max_age_days: int = 30) -> int:
-        """Delete closed, settled notices older than max_age_days (never touching sending or open records)."""
+        """Delete closed, settled notices and test emails older than max_age_days."""
         cutoff = self.clock.now - int(max_age_days) * DAY
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             ids = [r[0] for r in self.db.execute(
-                "SELECT id FROM notice WHERE delivery!='sending' AND closed IS NOT NULL AND occurred < ?",
+                "SELECT id FROM notice WHERE delivery!='sending' AND (closed IS NOT NULL OR kind='test') AND occurred < ?",
                 (cutoff,),
             ).fetchall()]
             return self._delete_ids(ids)

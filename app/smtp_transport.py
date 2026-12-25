@@ -5,6 +5,9 @@ import smtplib
 import ssl
 
 
+from .smtp_settings import parse_recipients
+
+
 class _Relay:
     def __init__(self, client, cfg):
         self.client = client
@@ -13,7 +16,7 @@ class _Relay:
     def submit(self, message):
         mail = EmailMessage(policy=SMTP)
         mail['From'] = self.cfg.sender
-        mail['To'] = self.cfg.recipient
+        mail['To'] = ', '.join(parse_recipients(self.cfg.recipient))
         mail['Subject'] = message.subject
         mail.set_content(message.body, cte='quoted-printable')
         payload = mail.as_bytes()
@@ -31,6 +34,9 @@ def prepare_starttls(cfg, raw, *, context=None):
     context = context or ssl.create_default_context()
     if not cfg.tls or not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
         raise ValueError('tls_required')
+    recipients = parse_recipients(cfg.recipient)
+    if not recipients:
+        raise ValueError('envelope_rejected')
     if cfg.port == 465:
         client = smtplib.SMTP_SSL(
             cfg.host, cfg.port, local_hostname='photojetty.local', timeout=15, context=context
@@ -44,8 +50,11 @@ def prepare_starttls(cfg, raw, *, context=None):
             client.starttls(context=context)
         client.login(cfg.username, raw.decode())
         # No message body has been submitted during envelope negotiation.
-        if client.mail(cfg.sender)[0] != 250 or client.rcpt(cfg.recipient)[0] not in (250, 251):
+        if client.mail(cfg.sender)[0] != 250:
             raise ValueError('envelope_rejected')
+        for rcpt in recipients:
+            if client.rcpt(rcpt)[0] not in (250, 251):
+                raise ValueError('envelope_rejected')
         return _Relay(client, cfg)
     except Exception:
         client.close()

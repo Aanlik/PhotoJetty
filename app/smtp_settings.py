@@ -12,13 +12,31 @@ from .notices import Message
 from .smtp_vault import SMTPVault, VaultError, Snapshot
 
 
+EMAIL_RE = re.compile(r'[a-zA-Z0-9_+.%-]+@[a-zA-Z0-9.-]+')
+
+
+def parse_recipients(raw: str) -> list[str]:
+    """Split comma-separated recipients (ASCII or Chinese comma), dedupe preserving order."""
+    seen = set()
+    result = []
+    for part in re.split(r'[,，]', raw or ''):
+        addr = part.strip()
+        if not addr:
+            continue
+        key = addr.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(addr)
+    return result
+
+
 class MailConfig(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True, frozen=True)
     host: str = Field(default='', max_length=253)
     port: int = Field(default=587, ge=1, le=65535)
     username: str = Field(default='', max_length=254)
     sender: str = Field(default='', max_length=254)
-    recipient: str = Field(default='', max_length=254)
+    recipient: str = Field(default='', max_length=1024)
     enabled: bool = False
     tls: bool = True
     renew: bool = False
@@ -35,11 +53,15 @@ class MailConfig(BaseModel):
         if cfg.host and not all(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', part)
                                 for part in cfg.host.split('.')):
             raise Invalid
-        for address in (cfg.sender,cfg.recipient):
-            if address and not re.fullmatch(r'[a-zA-Z0-9_+.%-]+@[a-zA-Z0-9.-]+',address):
-                raise Invalid
+        if cfg.sender and not EMAIL_RE.fullmatch(cfg.sender):
+            raise Invalid
+        recipients = parse_recipients(cfg.recipient) if cfg.recipient else []
+        if cfg.recipient and not recipients:
+            raise Invalid
+        if len(recipients) > 20 or any(not EMAIL_RE.fullmatch(addr) for addr in recipients):
+            raise Invalid
         if (not cfg.tls or (cfg.username and not cfg.username.isprintable())
-                or cfg.enabled and not all((cfg.host,cfg.sender,cfg.recipient,cfg.username.strip()))):
+                or cfg.enabled and not all((cfg.host,cfg.sender,recipients,cfg.username.strip()))):
             raise Invalid
         return cfg
 
@@ -151,7 +173,12 @@ class SMTPSettings:
                     raise Conflict
                 return dict(delivery=self.notices.test_delivery(request_id))
             fields = {'request_id'}
-        if fields is None or set(data) != fields | {'version','revision'}:
+        if op == 'smtp-save':
+            allowed_keys = {'settings', 'version', 'revision'}
+            if set(data) not in (allowed_keys, allowed_keys | {'password'}):
+                raise ValueError
+            fields = {'settings'} | ({'password'} if 'password' in data else set())
+        elif fields is None or set(data) != fields | {'version','revision'}:
             raise ValueError
         with self.config.lock:
             state = self.refresh()
@@ -161,11 +188,27 @@ class SMTPSettings:
                 fields = data['settings']
                 if not isinstance(fields,dict) or fields.keys()!=state['settings'].keys():
                     raise Invalid
+                raw_password = data.get('password')
+                if raw_password is not None:
+                    if not isinstance(raw_password, str) or len(raw_password) > 4096:
+                        raise ValueError
+                    if raw_password == '':
+                        raw_password = None
                 cfg = MailConfig.parse(fields)
                 previous = self._target(state['settings'])
                 target = self._target(fields)
-                # First explicit setup may follow password entry. Only an admin
-                # save can move the same account to a different port.
+                if raw_password is not None:
+                    if not self.vault or not state['revision'] or state['status'] not in ('empty', 'ready', 'target_changed'):
+                        raise Conflict
+                    try:
+                        saved = self.vault.save(token, raw_password, state['revision'])
+                    except (VaultError, PermissionError):
+                        raise HTTPException(409) from None
+                    self.config.save(fields, state['version'])
+                    self._remember(saved.revision, fields)
+                    self.review_version = None
+                    return self.refresh()
+                # Without a new password, enabling requires an existing valid credential for the same account.
                 if cfg.enabled and (state['status']!='ready' or
                         (previous[:2] != ('','') and previous[:2] != target[:2])):
                     raise Conflict
