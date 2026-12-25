@@ -128,8 +128,6 @@ def preview_options(task, action='backup'):
         opts.append('--xmp-sidecar-only')
     elif action == 'list_names':
         opts.append('--only-print-filenames')
-    elif action == 'dry_run':
-        opts.extend(['--dry-run', '--recent', '3'])
     return scope, opts
 
 
@@ -145,7 +143,7 @@ def command(task, action, session):
         args.append('--auth-only')
         args.extend(_advanced_args(task, action))
         return cli_policy.validate_argv(action, args)
-    if action not in ('backup','sample','dry_run','xmp_only','list_names'):
+    if action not in ('backup','sample','xmp_only','list_names'):
         raise ValueError
     adv = task.advanced
     file_match = (adv.file_match_policy if adv and adv.file_match_policy else 'name-size-dedup-with-suffix')
@@ -158,8 +156,6 @@ def command(task, action, session):
     args.extend(_advanced_args(task, action))
     if action == 'sample':
         args.extend(['--recent', '3'])
-    elif action == 'dry_run':
-        args.extend(['--dry-run', '--recent', '3'])
     elif action == 'xmp_only':
         args.append('--xmp-sidecar-only')
     elif action == 'list_names':
@@ -217,7 +213,7 @@ def exchange(proc, task, action, job, report=None, *, timeout=None):
         streams[report] = b''
     evidence = b''
     limit = {'verify':60,'auth':360,'sample':600,'backup':86400,
-             'dry_run':300,'xmp_only':3600,'list_names':600}[action]
+             'xmp_only':3600,'list_names':600}[action]
     deadline = time.monotonic() + (limit if timeout is None else min(limit, timeout))
     asked = set()
     result = bytearray()

@@ -30,7 +30,6 @@ from .trial_cleanup import cleanup_trials, preview_trials
 from .authorized_mounts import NoDefaultVolume, ROOT_ID, list_roots, load_mounts, probe_permission, resolve_volume
 from .update_check import check_latest_release
 from .proxy import Ingress
-from .import_preview import preview as import_preview
 from .runner import LaunchFailed, Runner
 from .task_catalog import Catalog
 from .schedule_admin import ScheduleSyncFailed
@@ -656,11 +655,11 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                 notice_id=data.pop('notice_id')
                 if data.get('action')!='auth' or type(notice_id) is not int or not 0<notice_id<2**53:
                     raise ValueError
-            fields = {'schedule-sync':{'task_id','version'},'task-add':{'task','version','schedule'},'import-save':{'task','version','schedule','intent'},
-                      'import-preview':{'text'},'login':{'password'}, 'logout':set(), 'preview':{'task'},
+            fields = {'schedule-sync':{'task_id','version'},'task-add':{'task','version','schedule'},
+                      'login':{'password'}, 'logout':set(), 'preview':{'task'},
                       'manual':{'version','folder'}, 'save':{'task','version'}, 'start':{'action','version'},
                       'answer':{'id','stage','value'}, 'cancel':{'id'}}
-            if op in ('task-add','import-save','import-preview','preview','save','start','manual') and isinstance(data,dict) and 'task_id' in data:
+            if op in ('task-add','preview','save','start','manual') and isinstance(data,dict) and 'task_id' in data:
                 fields[op].add('task_id')
             if op in ('preview','save') and isinstance(data,dict) and 'schedule' in data:
                 fields[op].add('schedule')
@@ -671,19 +670,6 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                 raise ValueError
             plans=catalog.lookup(data.get('task_id','primary'))
             config=plans.config
-            if op == 'import-preview':
-                snap=config.read()
-                if snap.repair:
-                    raise Conflict
-                with runner.lock:
-                    existing=[task.model_dump() for task in catalog.tasks()]
-                result=import_preview(data['text'],existing=existing,reject_secrets=True)
-                if result.error:
-                    return JSONResponse({'error':result.error},422)
-                draft=None
-                if result.candidate:
-                    draft=dict(task=result.candidate,version=snap.version,schedule={'mode':'manual'})
-                return dict(rows=result.rows,draft=draft,version=snap.version)
             if op == 'login':
                 try:
                     key = await asyncio.to_thread(admin.login, data['password'])
@@ -734,7 +720,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     raise Conflict
                 elif op=='schedule-sync':
                     plans.retry_sync(data['version'])
-                elif op in ('save','import-save','task-add'):
+                elif op in ('save','task-add'):
                     key=catalog.save(plans,data,add=op=='task-add')
                     return dict(id=key) if op=='task-add' else {}
                 elif op in ('start','manual'):
@@ -751,7 +737,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         action = 'backup'
                     else:
                         action = data['action']
-                        if action not in ('auth','sample','dry_run','xmp_only','list_names'):
+                        if action not in ('auth','sample','xmp_only','list_names'):
                             raise HTTPException(403)
                     # A replaced session can invalidate the link without changing the TOML.
                     if notice_id is not None:

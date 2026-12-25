@@ -22,7 +22,6 @@ const action: Record<string, string> = {
   sample: "小批试备份",
   backup: "备份",
   auth: "账号验证",
-  dry_run: "远程演练",
   xmp_only: "仅写入 XMP",
   list_names: "列出预计下载文件名",
 };
@@ -32,7 +31,6 @@ const phases: Record<string, string> = {
   session_valid: "会话有效",
   sample_exited: "试备份进程结束",
   backup_exited: "备份进程结束",
-  dry_run_exited: "远程演练结束",
   xmp_only_exited: "仅写 XMP 结束",
   list_names_exited: "文件名列表结束",
   stream_exhausted: "引擎流传输重试耗尽",

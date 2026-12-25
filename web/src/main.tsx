@@ -1,6 +1,11 @@
 import { gatewaySignal, rejectGatewayAccess } from "./gatewayAccess";
 import { NoticeNotFound, RequestRejected } from "./apiErrors";
-import { ImportPreview, type ImportDraft } from "./ImportPreview";
+type NewTaskDraft = {
+  blank: true;
+  version: string;
+  task: Omit<Task, "videos"> & { videos: boolean | null };
+  schedule: Rule;
+};
 import {
   AdvancedSettingsPanel,
   cleanAdvanced,
@@ -213,7 +218,7 @@ class SavedWithoutSchedule extends Error {
     super();
   }
 }
-const taskWrites = ["save", "import-save", "task-add"];
+const taskWrites = ["save", "task-add"];
 let pendingSaves = 0;
 async function api(op: string, data?: object) {
   const saving = gateway && (taskWrites.includes(op) ||
@@ -270,15 +275,6 @@ async function request(op: string, data?: object) {
       throw new RequestRejected("任务未启动，引擎未执行。请稍后重试。");
   }
   if (op === "cancel" && res.status === 409) throw new AlreadyEnded();
-  if (!res.ok && op === "import-preview") {
-    if (res.status === 413) throw Error("请求超过 8 KiB，请拆分后再试。");
-    if (res.status === 422)
-      throw Error(
-        (await res.json()).error === "credentials"
-          ? "请先移除密码、验证码和会话字段。"
-          : "无法识别此 TOML，请检查语法和任务字段。",
-      );
-  }
   if (!res.ok) {
     const Failure = res.status >= 500 ? Error : RequestRejected;
     throw new Failure(
@@ -301,21 +297,19 @@ function Draft({
   refresh,
   rechecking,
   save,
-  add,
   imported,
   cancel,
   busy,
 }: {
   refresh: () => Promise<boolean>;
   rechecking: boolean;
-  add?: (task: Task, v: string, schedule: Rule) => void;
-  imported?: ImportDraft;
+  imported?: NewTaskDraft;
   cancel?: () => void;
   busy?: boolean;
   s: State;
   save: (task: Task, v: string, schedule: Rule) => void;
 }) {
-  const [task, set] = useState<ImportDraft["task"]>(
+  const [task, set] = useState<NewTaskDraft["task"]>(
     imported?.task ||
       s.task || { display_name: "", email: "", folder: "", region: "com", videos: false },
   );
@@ -350,19 +344,11 @@ function Draft({
     void checkLocalPerm(task.archive_root || "default");
   }, [task.archive_root]);
   const [v, updateVersion] = useState(imported?.version ?? s.version);
-  const [confirmed, confirm] = useState(false);
   const stale = v !== s.version;
-  const replacing = !!imported && !!s.task && !imported.blank;
   const sourcePending = !!s.schedule?.pending;
-  const adding =
-    !!imported?.blank || (replacing && (!confirmed || sourcePending));
+  const adding = !!imported?.blank;
   const incomplete = task.videos === null || !task.region || !task.folder;
-  const blocked =
-    incomplete ||
-    stale ||
-    !!busy ||
-    !!s.active ||
-    (replacing && (!confirmed || sourcePending));
+  const blocked = incomplete || stale || !!busy || !!s.active;
   const [schedule, change] = useState<Rule>(
     imported?.schedule ?? s.schedule?.rule ?? { mode: "manual" },
   );
@@ -389,7 +375,7 @@ function Draft({
     } = adv;
     return rest;
   }
-  function outgoingTask(raw: ImportDraft["task"]) {
+  function outgoingTask(raw: NewTaskDraft["task"]) {
     const cleaned = cleanAdvanced(raw.advanced);
     const hasExisting = !!s.task?.advanced;
     const hasNext = Object.keys(cleaned).length > 0;
@@ -463,7 +449,6 @@ function Draft({
       set(s.task);
       change(s.schedule?.rule ?? { mode: "manual" });
     }
-    confirm(false);
     preview(undefined);
     updateVersion(s.version);
   }
@@ -496,12 +481,8 @@ function Draft({
           <div className="step-head">
             <span className="step-badge">1</span>
             <div>
-              <h2>{imported?.blank ? "新增 Apple 账号与任务" : imported ? "导入配置草稿" : "基本信息与 Apple 账号"}</h2>
-              <small>
-                {imported?.policy
-                  ? `来自 ${imported.policy}，请补充新目录与媒体范围`
-                  : "给任务起一个清晰的名字，方便管理多个账号或相册"}
-              </small>
+              <h2>{imported?.blank ? "新增 Apple 账号与任务" : "基本信息与 Apple 账号"}</h2>
+              <small>给任务起一个清晰的名字，方便管理多个账号或相册</small>
             </div>
           </div>
           <div className="form-grid-2">
@@ -522,7 +503,7 @@ function Draft({
                 value={task.region}
                 onChange={(e) => set({ ...task, region: e.target.value })}
               >
-                {(imported?.policy || imported?.blank) && (
+                {imported?.blank && (
                   <option value="">请选择区域</option>
                 )}
                 <option value="com">国际区 · iCloud.com</option>
@@ -787,49 +768,17 @@ function Draft({
             </div>
           )}
 
-          {replacing && !stale && (
-            sourcePending ? (
-              <p className="inline-error">原任务计划待核对，仅可另存为新任务。</p>
-            ) : (
-              <label className="row" style={{ marginBottom: 10, fontSize: 12.5 }}>
-                <input
-                  type="checkbox"
-                  checked={confirmed}
-                  onChange={(e) => confirm(e.target.checked)}
-                />
-                确认替换原任务（不改动已有文件）
-              </label>
-            )
-          )}
-
           <div className="editor-submit">
-            {!(replacing && sourcePending) && (
-              <button
-                style={{ width: "100%" }}
-                disabled={!result?.path || blocked || directoryConflict || result.schedule?.pending}
-              >
-                {replacing ? "替换并保存" : "保存任务设置"}
-                <ArrowRight size={15} />
-              </button>
-            )}
-            {replacing && add && adding && (
-              <button
-                type="button"
-                className="light"
-                style={{ width: "100%" }}
-                disabled={!result?.path || busy || !!s.active || stale || !!directoryConflict || result?.current_folder || incomplete}
-                onClick={() => {
-                  if (task.videos !== null && confirmDestructiveSave()) {
-                    add({ ...outgoingTask(task), videos: task.videos }, v, schedule);
-                  }
-                }}
-              >
-                另存为新任务
-              </button>
-            )}
+            <button
+              style={{ width: "100%" }}
+              disabled={!result?.path || blocked || directoryConflict || result.schedule?.pending}
+            >
+              {adding ? "创建并保存任务" : "保存任务设置"}
+              <ArrowRight size={15} />
+            </button>
             {cancel && (
               <button className="light" type="button" style={{ width: "100%" }} disabled={busy} onClick={cancel}>
-                {imported?.blank ? "取消新建" : "取消导入"}
+                取消新建
               </button>
             )}
           </div>
@@ -868,7 +817,7 @@ function currentNoticeTarget(state: State, target: { id: string; version: string
 type AccountNotice = { version: string; event: number; expired?: boolean };
 
 function App() {
-  const [imported, select] = useState<ImportDraft>();
+  const [imported, select] = useState<NewTaskDraft>();
 
   const [storageResult, reportStorage] = useState("");
   const [noticeKey, bump] = useState(0);
@@ -1218,7 +1167,6 @@ function App() {
         "manual",
         "save",
         "task-add",
-        "import-save",
       ].includes(op);
       const response = await api(
         op,
@@ -1544,20 +1492,6 @@ function App() {
   const runs = s.active && !runsBase.some((r) => r.id === s.active!.id)
     ? [s.active, ...runsBase]
     : runsBase;
-  const importer = (
-    <ImportPreview
-      archiveLabel={installedVolume}
-      key={selected}
-      api={(op, data) => api(op, { ...data, task_id: s.id })}
-      edit={(draft) => {
-        select(draft);
-        setAccountEditor(true);
-        go(1);
-        error("");
-        window.scrollTo(0, 0);
-      }}
-    />
-  );
   const start = (action: string) =>
     act("start", {
       action, version: s.version,
@@ -1767,13 +1701,11 @@ function App() {
                   ? "验证账号"
                   : job.action === "backup"
                     ? "手动备份"
-                    : job.action === "dry_run"
-                      ? "远程演练"
-                      : job.action === "list_names"
-                        ? "列出预计下载文件名"
-                        : job.action === "xmp_only"
-                          ? "仅写入 XMP"
-                          : "小批试备份"}
+                    : job.action === "list_names"
+                      ? "列出预计下载文件名"
+                      : job.action === "xmp_only"
+                        ? "仅写入 XMP"
+                        : "小批试备份"}
                 …{" "}
                 <button
                   className="light"
@@ -1870,19 +1802,23 @@ function App() {
               });
             }
             const topTodo = todoItems[0];
-            const recentRuns = (raw?.history ?? []).slice(0, 5);
+            const recentRuns = (raw?.history ?? []).slice(0, 6);
             const runTitle = (action: string, scheduled?: boolean) =>
               action === "auth"
                 ? "账号验证"
                 : action === "backup"
                   ? (scheduled ? "计划备份" : "手动备份")
-                  : action === "dry_run"
-                    ? "远程演练"
-                    : action === "list_names"
-                      ? "列出文件名"
-                      : action === "xmp_only"
-                        ? "仅写 XMP"
-                        : "试备份";
+                  : action === "list_names"
+                    ? "列出文件名"
+                    : action === "xmp_only"
+                      ? "仅写 XMP"
+                      : "试备份";
+            const planLabel = (plan?: Plan | null) => {
+              const r = plan?.rule;
+              if (!r || r.mode === "manual") return "仅手动触发";
+              if (r.mode === "fixed") return `每天 ${r.time}（${r.timezone || "Asia/Shanghai"}）`;
+              return `每隔 ${r.hours} 小时`;
+            };
             return (
               <>
                 {topTodo && (
@@ -2010,6 +1946,13 @@ function App() {
                                 ) : null}
                               </div>
                               <div className="task-hero-sub">{t.email} · {storeInfo.fullPath}</div>
+                              <div className="task-hero-plan">
+                                <Clock size={12} />
+                                <span>运行计划：{planLabel(item.schedule)}</span>
+                                {item.schedule?.next && item.schedule.rule.mode !== "manual" && (
+                                  <span className="task-hero-next"> · 下次 {item.schedule.next}</span>
+                                )}
+                              </div>
                               <div className="task-hero-meta">{metaText}</div>
                               {taskActive && job && !job.cancelling && (
                                 <div className="task-progress-bar">
@@ -2255,6 +2198,49 @@ function App() {
                     </div>
                   </section>
                 </div>
+
+                <div className="overview-footer-strip">
+                  <button
+                    type="button"
+                    className="footer-info-card"
+                    onClick={() => { setSettingsTab("smtp"); go(3); }}
+                  >
+                    <div className="footer-info-top">
+                      <span>邮件告警</span>
+                      <span className={`pill ${s.smtpTransportEnabled ? "ok" : "muted"}`}>
+                        {s.smtpTransportEnabled ? "已启用" : "未启用"}
+                      </span>
+                    </div>
+                    <strong>{s.smtpTransportEnabled ? "SMTP 通道已就绪" : "前往配置 SMTP 告警"}</strong>
+                  </button>
+                  <button
+                    type="button"
+                    className="footer-info-card"
+                    onClick={() => go(1)}
+                  >
+                    <div className="footer-info-top">
+                      <span>引擎保护能力</span>
+                      <span className="pill info">内置补丁</span>
+                    </div>
+                    <strong>
+                      {[
+                        s.jpegPatchAvailable ? "JPEG 原始扩展名" : "",
+                        s.boundedRetryAvailable ? "有限流传输重试" : "",
+                      ].filter(Boolean).join(" · ") || "标准引擎基线"}
+                    </strong>
+                  </button>
+                  <button
+                    type="button"
+                    className="footer-info-card"
+                    onClick={() => { setSettingsTab("update"); go(3); }}
+                  >
+                    <div className="footer-info-top">
+                      <span>应用版本</span>
+                      <span className="footer-info-link">检查更新 →</span>
+                    </div>
+                    <strong>PhotoJetty v{s.appVersion || "1.2.1"}</strong>
+                  </button>
+                </div>
               </>
             );
           })()}
@@ -2361,10 +2347,17 @@ function App() {
                                   <button
                                     type="button"
                                     className="btn-ghost btn-sm"
+                                    title="临时测试下载，会新建 trial- 临时目录，测试后需手动清除"
                                     disabled={s.writeBlocked || !taskStorageInfo(s, t).ok || busy || !!job}
                                     onClick={() => {
-                                      choose(id);
-                                      act("start", { action: "sample", version: item.version, task_id: id });
+                                      if (
+                                        window.confirm(
+                                          "「试备份」是临时测试下载（仅拉取最近 3 项），会在目标 NAS 目录下新建临时目录（trial-xxxx）。\n测试完成后需前往「系统设置 → 存储与清理」手动清除该目录，不会影响正式备份目录。\n\n确定开始试备份吗？",
+                                        )
+                                      ) {
+                                        choose(id);
+                                        act("start", { action: "sample", version: item.version, task_id: id });
+                                      }
                                     }}
                                   >
                                     试备份
@@ -2403,7 +2396,6 @@ function App() {
                         })}
                     </div>
                   </section>
-                  {importer}
                 </>
               ) : (
                 <>
@@ -2421,13 +2413,10 @@ function App() {
                   </button>
                   {imported && (
                     <Draft
-                      s={imported.blank ? raw! : s}
+                      s={raw!}
                       refresh={refreshDraft}
                       rechecking={!!readback}
                       imported={imported}
-                      add={(task, version, schedule) =>
-                        act("task-add", { task, version, schedule })
-                      }
                       busy={busy}
                       cancel={() => {
                         select(undefined);
@@ -2435,14 +2424,7 @@ function App() {
                         error("");
                       }}
                       save={(task, version, schedule) =>
-                        imported.blank
-                          ? act("task-add", { task, version, schedule })
-                          : act("import-save", {
-                              task,
-                              version,
-                              schedule,
-                              intent: s.task ? "replace" : "create",
-                            })
+                        act("task-add", { task, version, schedule })
                       }
                     />
                   )}
@@ -2467,14 +2449,6 @@ function App() {
                             {auth}
                             {s.linked && (
                               <>
-                                <button
-                                  type="button"
-                                  className="light"
-                                  disabled={s.writeBlocked || !taskStorageInfo(s, task).ok || busy || !!job}
-                                  onClick={() => start("dry_run")}
-                                >
-                                  远程演练
-                                </button>
                                 <button
                                   type="button"
                                   className="light"
@@ -2577,13 +2551,11 @@ function App() {
                 ? "账号验证"
                 : action === "backup"
                   ? scheduled ? "计划备份" : "手动备份"
-                  : action === "dry_run"
-                    ? "远程演练"
-                    : action === "list_names"
-                      ? "列出文件名"
-                      : action === "xmp_only"
-                        ? "仅写 XMP"
-                        : "小批试备份";
+                  : action === "list_names"
+                    ? "列出文件名"
+                    : action === "xmp_only"
+                      ? "仅写 XMP"
+                      : "小批试备份";
             async function clearOneRun(rid: string) {
               if (!window.confirm("删除这条运行记录及其明细日志？不会删除已备份照片。")) return;
               setClearingLogs(true);

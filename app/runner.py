@@ -61,8 +61,6 @@ def build_run_summary(task, action: str, status: str, stats: dict, started: int,
     reasons: list[str] = []
     if action == 'sample':
         reasons.append('试备份（最近 3 项）')
-    elif action == 'dry_run':
-        reasons.append('远程演练（最近 3 项）')
     elif action == 'xmp_only':
         reasons.append('仅写入 XMP')
     elif action == 'list_names':
@@ -400,7 +398,7 @@ class Runner:
             self.lock.release()
 
     def _start(self, task, action, claim, task_id=None):
-        if action not in ('auth', 'sample', 'backup', 'dry_run', 'xmp_only', 'list_names'):
+        if action not in ('auth', 'sample', 'backup', 'xmp_only', 'list_names'):
             raise ValueError
         with self.lock:
             if self.write_blocked:
@@ -643,7 +641,7 @@ class Runner:
         active_volume = resolve_volume(getattr(task, 'archive_root', None), self.volume, self.state)
         active_volume.check()
         self.engine(task, 'verify', session, job, None)
-        if job.action in ('dry_run', 'list_names'):
+        if job.action == 'list_names':
             candidate = active_volume.root/task.folder
             dest = candidate if (candidate.is_dir() and not candidate.is_symlink()) else active_volume.root
             self.engine(task, job.action, session, job, dest)

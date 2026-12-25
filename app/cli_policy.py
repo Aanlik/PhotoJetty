@@ -55,7 +55,6 @@ BACKEND_OPTIONS: frozenset[str] = frozenset({
     '--recent',
     '--list-albums',
     '--list-libraries',
-    '--dry-run',
     '--help',
     '--version',
     '--log-level',
@@ -93,7 +92,6 @@ FLAG_OPTIONS: frozenset[str] = frozenset({
     '--auto-delete',
     '--delete-after-download',
     '--delete-list-allow-undated',
-    '--dry-run',
     '--force-size',
     '--help',
     '--ignore-indexing-state',
@@ -164,12 +162,6 @@ _ACTION_SPECS: dict[str, dict[str, frozenset[str] | bool | str]] = {
         'allow_scheduled': True,
         'required': frozenset(),
         'allowed': _COMMON_BACKEND | _MEDIA_USER | frozenset({'--recent'}),
-    },
-    'dry_run': {
-        'module': 'starters.icloudpd',
-        'allow_scheduled': False,
-        'required': frozenset({'--dry-run', '--recent'}),
-        'allowed': _COMMON_BACKEND | _MEDIA_USER | frozenset({'--dry-run', '--recent'}),
     },
     'xmp_only': {
         'module': 'starters.icloudpd',

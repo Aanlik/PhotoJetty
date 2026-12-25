@@ -8,7 +8,7 @@ TERMINAL = frozenset({
 })
 PHASES = frozenset({
     'auth_exited','session_valid','sample_exited','backup_exited',
-    'dry_run_exited','xmp_only_exited','list_names_exited',
+    'xmp_only_exited','list_names_exited',
     'engine_nonzero','stream_exhausted',
     'await_password','await_code',
 })
