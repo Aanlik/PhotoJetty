@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowUpCircle, CheckCircle2, Download, ExternalLink, RefreshCw, AlertTriangle } from "lucide-react";
 
-type UpdateInfo = {
+export type UpdateInfo = {
   current_version: string;
   latest_version: string;
   has_update: boolean;

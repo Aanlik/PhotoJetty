@@ -10,7 +10,7 @@ import {
 } from "./AdvancedSettings";
 import { RunLogsPanel, type RunSummary } from "./RunLogsPanel";
 import { RetentionCard } from "./RetentionCard";
-import { UpdateCard } from "./UpdateCard";
+import { UpdateCard, type UpdateInfo } from "./UpdateCard";
 import { TrialCleanupPanel } from "./TrialCleanupPanel";
 import { OtpInput } from "./OtpInput";
 import { DirectoryPicker, fmtGB, type ArchivePermission } from "./DirectoryPicker";
@@ -39,6 +39,12 @@ import {
   CheckCircle2,
   Clock,
   Trash2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Sparkles,
+  Download,
+  ExternalLink,
+  X,
 } from "lucide-react";
 import "./style.css";
 
@@ -879,6 +885,26 @@ function App() {
   const [logRefreshKey, setLogRefreshKey] = useState(0);
   const [logAccountFilter, setLogAccountFilter] = useState<string>("all");
   const [clearingLogs, setClearingLogs] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("pj_sidebar_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  function toggleSidebar() {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("pj_sidebar_collapsed", next ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }
+  const [updateModal, setUpdateModal] = useState<UpdateInfo | null>(null);
+  const autoUpdateCheckedRef = useRef(false);
   const [dismissedRuns, setDismissedRuns] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem("photojetty.dismissedRuns");
@@ -1018,6 +1044,31 @@ function App() {
     };
   }, [fragment, raw?.login, busy, readback, linkError]);
   useEffect(() => reportStorage(""), [page, raw?.login]);
+  useEffect(() => {
+    if (!raw?.login || autoUpdateCheckedRef.current) return;
+    autoUpdateCheckedRef.current = true;
+    let alive = true;
+    api("update-check", {})
+      .then((res: UpdateInfo) => {
+        if (!alive || !res || res.error || res.has_update !== true || !res.latest_version) {
+          return;
+        }
+        try {
+          if (sessionStorage.getItem("pj_dismissed_update") === res.latest_version) {
+            return;
+          }
+        } catch {
+          // ignore storage errors
+        }
+        setUpdateModal(res);
+      })
+      .catch(() => {
+        // Silent on network or API errors; only prompt when a newer version is confirmed.
+      });
+    return () => {
+      alive = false;
+    };
+  }, [raw?.login]);
   const other = raw?.others?.[selected];
   const s =
     raw?.login && selected !== "primary"
@@ -1367,21 +1418,8 @@ function App() {
       email: item.task!.email,
     };
   }
-  const uniqueTargetPaths = Array.from(
-    new Set(allTaskEntries.map(([, item]) => taskStorageInfo(s, item.task!).fullPath)),
-  );
-  const allTargetsOk = allTaskEntries.length
-    ? allTaskEntries.every(([, item]) => taskStorageInfo(s, item.task!).ok)
-    : s.storage;
   const rootEntries = Object.entries(s.archiveRoots ?? {});
   const needsFolderAuth = Boolean(s.noDefaultShare) && rootEntries.length === 0;
-  const headerStorageText = needsFolderAuth
-    ? "尚未授权 NAS 目录 · 请先授权"
-    : allTaskEntries.length === 1
-      ? `${uniqueTargetPaths[0]} · ${allTargetsOk ? "存储就绪" : "目录异常"}`
-      : allTaskEntries.length > 1
-        ? `${uniqueTargetPaths[0]} 等 ${uniqueTargetPaths.length} 个目录 · ${allTargetsOk ? "全部就绪" : "存在异常"}`
-        : `${installedVolume ? installedVolume + " · " : ""}${s.storage ? "存储就绪" : "存储未就绪"}`;
 
   function dismissRun(rid: string) {
     if (!window.confirm("放弃本次中止状态并将任务恢复为「立即备份」？（运行记录与已下载照片均会保留）")) return;
@@ -1506,87 +1544,6 @@ function App() {
   const runs = s.active && !runsBase.some((r) => r.id === s.active!.id)
     ? [s.active, ...runsBase]
     : runsBase;
-  const history = (
-    <section className="card">
-      <div className="card-head">
-        <h2>{page === 2 ? "全部运行记录" : "最近运行与异常"}</h2>
-        <small>点击任意记录查看完整脱敏明细日志</small>
-      </div>
-      {!runs.length && <p className="empty-note">还没有运行记录</p>}
-      <div className="run-list">
-        {runs.slice(0, page === 2 ? 20 : 5).map((r) => {
-          const ok = r.stage === "completed";
-          const bad = ["failed", "launch_failed", "event_write_failed", "storage_lost", "timeout", "incomplete", "network", "service", "limited"].includes(r.stage);
-          const isRunning = r.stage === "running" || (s.active?.id === r.id);
-          const tone = isRunning ? "info" : ok ? "ok" : bad ? "bad" : "warn";
-          const rTask = r.task_id ? taskLookup[r.task_id] : undefined;
-          const acctLabel = rTask
-            ? `${rTask.label} · ${rTask.email}`
-            : r.account || "";
-          return (
-            <article
-              key={r.id}
-              className={`run-row clickable ${selectedRunLog === r.id ? "active" : ""}`}
-              onClick={() => {
-                setLogAccountFilter("all");
-                setSelectedRunLog(r.id);
-                if (page !== 2) go(2);
-              }}
-            >
-              <div>
-                <div className="run-name">
-                  <b>
-                    {r.action === "auth"
-                      ? "账号验证"
-                      : r.action === "backup"
-                        ? (r.scheduled ? "计划备份" : "手动备份")
-                        : r.action === "dry_run"
-                          ? "远程演练"
-                          : r.action === "list_names"
-                            ? "列出预计下载文件名"
-                            : r.action === "xmp_only"
-                              ? "仅写入 XMP"
-                              : "小批试备份"}
-                  </b>
-                  <span className={`pill ${tone}`}>
-                    {isRunning && s.active?.cancelling
-                      ? "正在中止…"
-                      : s.writeBlocked && r.stage === "running"
-                        ? "结果未写入"
-                        : r.needs_review ? "结果待核实" : stages[r.stage] || "未知"}
-                  </span>
-                </div>
-                <small>
-                  {acctLabel ? `${acctLabel} · ` : ""}
-                  {new Date((r.started || Date.now() / 1000) * 1000).toLocaleString("zh-CN", { hour12: false })} · {r.id.slice(0, 8)}
-                </small>
-              </div>
-              <div className="run-meta">
-                {isRunning && s.active && !s.active.cancelling ? (
-                  <button
-                    type="button"
-                    className="btn-danger btn-sm"
-                    disabled={busy}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      act("cancel", { id: s.active!.id });
-                    }}
-                  >
-                    中止备份
-                  </button>
-                ) : r.files != null && r.files > 0 ? (
-                  <small>新增 {r.files} 个文件</small>
-                ) : r.action !== "auth" && r.stage !== "running" && r.stage !== "launch_failed" ? (
-                  <small>查看明细</small>
-                ) : null}
-                <ArrowRight size={14} />
-              </div>
-            </article>
-          );
-        })}
-      </div>
-    </section>
-  );
   const importer = (
     <ImportPreview
       archiveLabel={installedVolume}
@@ -1667,13 +1624,34 @@ function App() {
           </section>
         </main>
       )}
-      <div className="shell" style={readback ? { display: "none" } : undefined}>
+      <div
+        className={`shell ${sidebarCollapsed ? "collapsed" : ""}`}
+        style={readback ? { display: "none" } : undefined}
+      >
         <aside>
-          {brand}
+          <div className="sidebar-head">
+            <div className="brand-wrap">
+              <BrandLogo size={28} />
+              <div className="brand-text">
+                <strong>PhotoJetty</strong>
+                <span>v{s.appVersion || "1.2.0"}</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="sidebar-toggle"
+              onClick={toggleSidebar}
+              title={sidebarCollapsed ? "展开侧边栏" : "折叠侧边栏"}
+              aria-label={sidebarCollapsed ? "展开侧边栏" : "折叠侧边栏"}
+            >
+              {sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
+            </button>
+          </div>
           <nav>
             {icons.map((Icon, i) => (
               <button
                 key={i}
+                title={pages[i]}
                 className={page === i ? "selected" : ""}
                 onClick={() => {
                   if (imported && i === 1) return;
@@ -1682,35 +1660,33 @@ function App() {
                   error("");
                 }}
               >
-                <Icon size={19} />
-                {pages[i]}
+                <Icon size={18} />
+                <span className="nav-label">{pages[i]}</span>
               </button>
             ))}
           </nav>
-          {!gateway && <button onClick={() => act("logout")}>
-            <LogOut size={18} />
-            退出
+          {!gateway && <button title="退出" onClick={() => act("logout")}>
+            <LogOut size={16} />
+            <span className="nav-label">退出</span>
           </button>}
         </aside>
         <main>
           <header className="top-header">
-            <div>
+            <div className="header-title-row">
               <h1>{pages[page]}</h1>
-              <div className="status-chips">
+              <span className={`chip ${s.schedulerEnabled ? "ok" : "muted"}`}>
+                <span className={`header-status-dot ${s.schedulerEnabled ? "" : "muted"}`} />
+                {s.schedulerEnabled ? "自动调度运行中" : "手动调度"}
+              </span>
+              {needsFolderAuth && (
                 <span
-                  className={`chip ${needsFolderAuth ? "warn clickable" : allTargetsOk ? "ok" : "bad"}`}
-                  onClick={needsFolderAuth ? () => { setSettingsTab("storage"); go(3); } : undefined}
+                  className="chip warn clickable"
+                  onClick={() => { setSettingsTab("storage"); go(3); }}
                 >
                   <HardDrive size={13} />
-                  {headerStorageText}
+                  尚未授权目录 · 点击前往
                 </span>
-                <span className={`chip ${s.schedulerEnabled ? "ok" : "muted"}`}>
-                  {s.schedulerEnabled ? "自动调度运行中" : "手动调度"}
-                </span>
-                {s.jpegPatchAvailable && (
-                  <span className="chip info">JPEG 扩展名补丁已内置</span>
-                )}
-              </div>
+              )}
             </div>
           </header>
           {raw && !staleAccount &&
@@ -1812,232 +1788,150 @@ function App() {
             const allEntries = Object.entries({ primary: raw!, ...(raw?.others ?? {}) });
             const configured = allEntries.filter(([, item]) => Boolean(item?.task));
             const linkedCount = configured.filter(([, item]) => item.linked).length;
-            const failedRuns = (raw?.history ?? []).filter((r) =>
-              ["failed", "launch_failed", "event_write_failed", "storage_lost", "timeout", "incomplete", "network", "service", "limited"].includes(r.stage)
-            ).length;
-            const reminderRank: Record<string, number> = {
-              expired: 4, late: 3, renew: 2, no_baseline: 1, normal: 0,
+            const failedStages = ["failed", "launch_failed", "event_write_failed", "storage_lost", "timeout", "incomplete", "network", "service", "limited"];
+            const failedRuns = (raw?.history ?? []).filter((r) => failedStages.includes(r.stage)).length;
+            const openAddAccount = () => {
+              if (raw?.task) {
+                choose("primary");
+                select({
+                  blank: true,
+                  version: raw.version,
+                  task: { display_name: "", email: "", folder: "", region: "com", videos: false },
+                  schedule: { mode: "manual" },
+                });
+                setAccountEditor(true);
+                setPage(1);
+                window.scrollTo(0, 0);
+              } else {
+                openAccountSettings("primary");
+              }
             };
-            const reminderText: Record<string, string> = {
-              expired: "需要重新认证",
-              late: "建议立即续验",
-              renew: "即将到期",
-              no_baseline: "待确认有效期",
-              normal: "会话正常",
-            };
-            const worstRem = configured.reduce<string | null>((best, [, item]) => {
-              if (!item.linked) return "expired";
-              const r = item.reminder ?? "no_baseline";
-              if (!best) return r;
-              return (reminderRank[r] ?? 0) > (reminderRank[best] ?? 0) ? r : best;
-            }, null);
-            const latestRun = s.active || raw?.history?.[0];
-            const expiryTone = worstRem === "expired" ? "bad" : worstRem === "late" || worstRem === "renew" ? "warn" : worstRem === "normal" ? "ok" : "";
+            const todoItems: { key: string; tone: "warn" | "bad"; text: string; actionLabel: string; onAction: () => void }[] = [];
+            if (needsFolderAuth) {
+              todoItems.push({
+                key: "auth-dir",
+                tone: "warn",
+                text: "尚未授权任何 NAS 照片存放目录",
+                actionLabel: "去授权",
+                onAction: () => { setSettingsTab("storage"); go(3); },
+              });
+            }
+            for (const [id, item] of configured) {
+              const t = item.task!;
+              const title = item.taskName || item.taskAlias || t.folder;
+              if (!item.linked || item.reminder === "expired" || item.reminder === "late" || item.reminder === "renew") {
+                const msg = !item.linked
+                  ? "待完成 Apple 账号认证"
+                  : item.reminder === "expired"
+                    ? "Apple 会话已过期，需重新认证"
+                    : item.reminder === "late"
+                      ? "会话建议立即续验"
+                      : "会话即将到期";
+                todoItems.push({
+                  key: `auth-${id}`,
+                  tone: !item.linked || item.reminder === "expired" ? "bad" : "warn",
+                  text: `${title}：${msg}`,
+                  actionLabel: "去认证",
+                  onAction: () => { choose(id); go(1); },
+                });
+              }
+              if (!taskStorageInfo(s, t).ok) {
+                todoItems.push({
+                  key: `storage-${id}`,
+                  tone: "bad",
+                  text: `${title}：目标目录权限或挂载异常`,
+                  actionLabel: "查存储",
+                  onAction: () => { setSettingsTab("storage"); go(3); },
+                });
+              }
+              if (item.repair) {
+                todoItems.push({
+                  key: `repair-${id}`,
+                  tone: "warn",
+                  text: `${title}：配置文件需要检查修复`,
+                  actionLabel: "去检查",
+                  onAction: () => openAccountSettings(id),
+                });
+              }
+            }
+            const recentFailed = (raw?.history ?? []).slice(0, 3).find((r) => failedStages.includes(r.stage));
+            if (recentFailed) {
+              todoItems.push({
+                key: `run-${recentFailed.id}`,
+                tone: "bad",
+                text: `最近存在异常运行记录（${stages[recentFailed.stage] || recentFailed.stage}）`,
+                actionLabel: "看日志",
+                onAction: () => {
+                  setLogAccountFilter("all");
+                  setSelectedRunLog(recentFailed.id);
+                  setLogsTab("detail");
+                  go(2);
+                },
+              });
+            }
+            const topTodo = todoItems[0];
+            const recentRuns = (raw?.history ?? []).slice(0, 5);
+            const runTitle = (action: string, scheduled?: boolean) =>
+              action === "auth"
+                ? "账号验证"
+                : action === "backup"
+                  ? (scheduled ? "计划备份" : "手动备份")
+                  : action === "dry_run"
+                    ? "远程演练"
+                    : action === "list_names"
+                      ? "列出文件名"
+                      : action === "xmp_only"
+                        ? "仅写 XMP"
+                        : "试备份";
             return (
               <>
-                <div className="kpi-grid">
-                  <div className="kpi-card clickable" onClick={() => go(1)}>
-                    <span className="kpi-label"><UserRound size={14} /> Apple 账号</span>
-                    <div className="kpi-value">{linkedCount} / {configured.length}</div>
-                    <span className="kpi-sub">已认证 / 已配置任务</span>
-                  </div>
-                  <div className="kpi-card clickable" onClick={() => go(1)}>
-                    <span className="kpi-label"><ShieldCheck size={14} /> 账号有效期</span>
-                    <div className={`kpi-value ${expiryTone}`}>
-                      {configured.length === 0 ? "尚未添加" : reminderText[worstRem ?? "no_baseline"] ?? "待确认"}
+                {topTodo && (
+                  <div className={`alert-strip ${topTodo.tone}`} role="status">
+                    <div className="alert-strip-text">
+                      <AlertTriangle size={15} />
+                      <span className="alert-strip-msg">
+                        <strong>{todoItems.length} 项待处理：</strong>
+                        {topTodo.text}
+                        {todoItems.length > 1 ? `（另有 ${todoItems.length - 1} 项）` : ""}
+                      </span>
                     </div>
-                    <span className="kpi-sub">点击前往账号页续验</span>
+                    <button type="button" className="btn-ghost btn-sm" onClick={topTodo.onAction}>
+                      {topTodo.actionLabel}
+                    </button>
                   </div>
-                  <div className="kpi-card clickable" onClick={() => go(2)}>
-                    <span className="kpi-label"><Clock size={14} /> 最近进度</span>
-                    <div className="kpi-value">
-                      {s.active ? (stages[s.active.stage] || "进行中") : latestRun ? (stages[latestRun.stage] || "已完成") : "暂无运行"}
-                    </div>
-                    <span className="kpi-sub">
-                      {latestRun
-                        ? typeof latestRun.started === "number" && Number.isFinite(latestRun.started)
-                          ? `${new Date(latestRun.started * 1000).toLocaleString("zh-CN", { hour12: false })}`
-                          : "正在运行…"
-                        : "尚未执行备份"}
-                    </span>
-                  </div>
-                  <div className="kpi-card clickable" onClick={() => { setSettingsTab("notices"); go(failedRuns > 0 ? 2 : 3); }}>
-                    <span className="kpi-label"><AlertTriangle size={14} /> 失败与通知</span>
-                    <div className={`kpi-value ${failedRuns > 0 ? "bad" : "ok"}`}>
-                      {failedRuns > 0 ? `${failedRuns} 次异常` : "无异常"}
-                    </div>
-                    <span className="kpi-sub">
-                      {failedRuns > 0 ? "点击查看错误日志" : "查看系统通知与 SMTP"}
-                    </span>
-                  </div>
-                </div>
+                )}
 
                 {needsFolderAuth && authGuideCard}
 
-                {(() => {
-                  const todoItems: { key: string; tone: "warn" | "bad"; text: string; actionLabel: string; onAction: () => void }[] = [];
-                  if (needsFolderAuth) {
-                    todoItems.push({
-                      key: "auth-dir",
-                      tone: "warn",
-                      text: "尚未授权任何 NAS 照片存放目录",
-                      actionLabel: "去授权",
-                      onAction: () => { setSettingsTab("storage"); go(3); },
-                    });
-                  }
-                  for (const [id, item] of configured) {
-                    const t = item.task!;
-                    const title = item.taskName || item.taskAlias || t.folder;
-                    if (!item.linked || item.reminder === "expired" || item.reminder === "late" || item.reminder === "renew") {
-                      const msg = !item.linked
-                        ? "待完成 Apple 账号认证"
-                        : item.reminder === "expired"
-                          ? "Apple 会话已过期，需重新认证"
-                          : item.reminder === "late"
-                            ? "会话建议立即续验"
-                            : "会话即将到期";
-                      todoItems.push({
-                        key: `auth-${id}`,
-                        tone: !item.linked || item.reminder === "expired" ? "bad" : "warn",
-                        text: `${title}：${msg}`,
-                        actionLabel: "去认证",
-                        onAction: () => { choose(id); go(1); },
-                      });
-                    }
-                    if (!taskStorageInfo(s, t).ok) {
-                      todoItems.push({
-                        key: `storage-${id}`,
-                        tone: "bad",
-                        text: `${title}：目标目录权限或挂载异常`,
-                        actionLabel: "查存储",
-                        onAction: () => { setSettingsTab("storage"); go(3); },
-                      });
-                    }
-                    if (item.repair) {
-                      todoItems.push({
-                        key: `repair-${id}`,
-                        tone: "warn",
-                        text: `${title}：配置文件需要检查修复`,
-                        actionLabel: "去检查",
-                        onAction: () => openAccountSettings(id),
-                      });
-                    }
-                  }
-                  const recentFailed = (raw?.history ?? []).slice(0, 3).find((r) =>
-                    ["failed", "launch_failed", "event_write_failed", "storage_lost", "timeout", "incomplete", "network", "service", "limited"].includes(r.stage)
-                  );
-                  if (recentFailed) {
-                    todoItems.push({
-                      key: `run-${recentFailed.id}`,
-                      tone: "bad",
-                      text: `最近存在异常运行记录（${stages[recentFailed.stage] || recentFailed.stage}）`,
-                      actionLabel: "看日志",
-                      onAction: () => {
-                        setLogAccountFilter("all");
-                        setSelectedRunLog(recentFailed.id);
-                        setLogsTab("detail");
-                        go(2);
-                      },
-                    });
-                  }
-                  if (todoItems.length === 0) return null;
-                  return (
-                    <section className="card todo-card">
-                      <div className="card-head" style={{ marginBottom: 10 }}>
-                        <h2>待处理事项（{todoItems.length}）</h2>
-                      </div>
-                      <div className="todo-list">
-                        {todoItems.map((todo) => (
-                          <div key={todo.key} className={`todo-item ${todo.tone}`}>
-                            <div className="todo-text">
-                              <AlertTriangle size={15} />
-                              <span>{todo.text}</span>
-                            </div>
-                            <button type="button" className="btn-ghost btn-sm" onClick={todo.onAction}>
-                              {todo.actionLabel}
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    </section>
-                  );
-                })()}
+                <section className="card">
+                  <div className="card-head">
+                    <div>
+                      <h2>我的备份任务</h2>
+                      <small style={{ marginTop: 2 }}>
+                        {configured.length > 0
+                          ? "点击「立即备份」即可开始同步，本地已有文件会自动跳过"
+                          : "添加 Apple 账号并选择 NAS 目录后即可开始备份"}
+                      </small>
+                    </div>
+                    <button type="button" className="btn-ghost btn-sm" disabled={!!job || busy} onClick={openAddAccount}>
+                      <Plus size={14} /> 添加账号
+                    </button>
+                  </div>
 
-                {rootEntries.length > 0 && (
-                  <section className="card">
-                    <div className="card-head" style={{ marginBottom: 10 }}>
-                      <h2><HardDrive size={16} style={{ display: "inline", verticalAlign: "-3px", marginRight: 6 }} />存储空间</h2>
-                      <button className="btn-ghost btn-sm" onClick={() => { setSettingsTab("storage"); go(3); }}>
-                        存储检查 <ArrowRight size={13} />
+                  {configured.length === 0 ? (
+                    <div style={{ padding: "12px 0 4px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                      <p className="hint" style={{ margin: 0 }}>尚未配置任何备份任务。</p>
+                      <button type="button" onClick={openAddAccount}>
+                        <Plus size={15} /> 添加第一个 Apple 账号
                       </button>
                     </div>
-                    <div className="storage-overview-list">
-                      {rootEntries.map(([rootId, meta]) => {
-                        const ok = meta.ok !== false && meta.writable !== false;
-                        const total = meta.total_bytes ?? 0;
-                        const free = meta.free_bytes ?? 0;
-                        const used = total > 0 ? Math.max(0, total - free) : 0;
-                        const usedPct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
-                        const lowSpace = ok && total > 0 && (free / total < 0.1 || free < 10 * 1024 * 1024 * 1024);
-                        const barTone = !ok ? "bad" : lowSpace ? "warn" : "ok";
-                        return (
-                          <div key={rootId} className="storage-overview-item">
-                            <div className="storage-overview-top">
-                              <div>
-                                <strong>{meta.label}</strong>
-                                <small>{meta.host_path}</small>
-                              </div>
-                              <span className={`pill ${barTone}`}>
-                                {!ok ? "异常" : lowSpace ? "空间偏低" : "可读写"}
-                              </span>
-                            </div>
-                            {total > 0 ? (
-                              <>
-                                <div className="usage-bar" aria-label={`已用 ${usedPct}%`}>
-                                  <div className={`usage-bar-fill ${barTone}`} style={{ width: `${usedPct}%` }} />
-                                </div>
-                                <div className="storage-overview-meta">
-                                  <span>可用 {fmtGB(free)}</span>
-                                  <span>总计 {fmtGB(total)}（已用 {usedPct}%）</span>
-                                </div>
-                              </>
-                            ) : (
-                              <small className="hint" style={{ margin: "4px 0 0" }}>
-                                {meta.reason || "暂无法读取容量信息"}
-                              </small>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </section>
-                )}
-
-                {configured.length === 0 ? (
-                  <section className="card">
-                    <div className="card-head">
-                      <div>
-                        <h2>开始使用 PhotoJetty</h2>
-                        <p className="hint">添加你的 Apple 账号，并选择备份到的 NAS 本地目录即可开始。</p>
-                      </div>
-                      <button onClick={() => openAccountSettings("primary")}>
-                        <Plus size={15} /> 添加 Apple 账号
-                      </button>
-                    </div>
-                  </section>
-                ) : (
-                  <section className="card">
-                    <div className="card-head">
-                      <h2>账号与任务状态</h2>
-                      <button className="btn-ghost btn-sm" onClick={() => go(1)}>
-                        管理全部账号 <ArrowRight size={13} />
-                      </button>
-                    </div>
-                    <div className="run-list">
+                  ) : (
+                    <div className="task-hero-list">
                       {configured.map(([id, item]) => {
                         const t = item.task!;
                         const title = item.taskName || item.taskAlias || t.folder;
                         const last = item.recent?.[0];
+                        const storeInfo = taskStorageInfo(s, t);
                         const taskActive = Boolean(
                           job &&
                             (job.task_id
@@ -2050,14 +1944,49 @@ function App() {
                             !dismissedRuns.includes(last.id) &&
                             ["cancelled", "interrupted", "incomplete", "timeout"].includes(last.stage),
                         );
+                        const authTone = !item.linked
+                          ? "warn"
+                          : item.reminder === "expired"
+                            ? "bad"
+                            : item.reminder === "renew" || item.reminder === "late"
+                              ? "warn"
+                              : "ok";
+                        const authText = !item.linked
+                          ? "待认证"
+                          : item.reminder === "expired"
+                            ? "已过期"
+                            : item.reminder === "renew" || item.reminder === "late"
+                              ? "即将到期"
+                              : "已认证";
+                        let metaText = "尚未执行过备份";
+                        if (taskActive && job) {
+                          const elapsed = Math.max(0, Math.round(Date.now() / 1000 - job.started));
+                          metaText = job.cancelling
+                            ? "正在中止，等待进程退出…"
+                            : `已启动 ${elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒`} · 正在同步并跳过已有文件`;
+                        } else if (last?.summary) {
+                          const parts = [
+                            `上次新下载 ${last.summary.downloaded}`,
+                            `跳过 ${last.summary.skipped}`,
+                          ];
+                          if (last.summary.duration_sec > 0) {
+                            parts.push(
+                              last.summary.duration_sec < 60
+                                ? `耗时 ${last.summary.duration_sec} 秒`
+                                : `耗时 ${Math.floor(last.summary.duration_sec / 60)} 分`,
+                            );
+                          }
+                          metaText = parts.join(" · ");
+                        } else if (last) {
+                          metaText = `上次运行：${stages[last.stage] || last.stage} · ${new Date(last.started * 1000).toLocaleString("zh-CN", { hour12: false })}`;
+                        }
                         return (
-                          <article key={id} className="run-row">
-                            <div>
-                              <div className="run-name">
-                                <b>{title}</b>
-                                <span className={`pill ${item.linked ? "ok" : "warn"}`}>
-                                  {item.linked ? (item.reminder === "renew" || item.reminder === "late" ? "建议续验" : "已认证") : "待认证"}
-                                </span>
+                          <div key={id} className="task-hero-row">
+                            <div className="task-hero-info">
+                              <div className="task-hero-title">
+                                <strong>{title}</strong>
+                                <span className={`pill ${authTone}`}>{authText}</span>
+                                {!storeInfo.ok && <span className="pill bad">目录异常</span>}
                                 {taskActive && job ? (
                                   <span className="pill info">
                                     {job.cancelling
@@ -2066,7 +1995,13 @@ function App() {
                                         ? "验证中"
                                         : job.action === "sample"
                                           ? "试备份中"
-                                          : "备份中"}
+                                          : "正在备份…"}
+                                  </span>
+                                ) : resumable ? (
+                                  <span className="pill warn">可继续备份</span>
+                                ) : last?.summary ? (
+                                  <span className={`pill ${last.summary.scope === "full" ? "ok" : last.summary.scope === "partial" ? "warn" : "bad"}`}>
+                                    {last.summary.scope_label}
                                   </span>
                                 ) : last ? (
                                   <span className={`pill ${last.stage === "completed" ? "ok" : last.stage === "running" ? "info" : "bad"}`}>
@@ -2074,12 +2009,15 @@ function App() {
                                   </span>
                                 ) : null}
                               </div>
-                              <small>{t.email} · {taskStorageInfo(s, t).fullPath}</small>
-                            </div>
-                            <div className="btn-group">
-                              {!taskStorageInfo(s, t).ok && (
-                                <span className="pill bad">目录异常</span>
+                              <div className="task-hero-sub">{t.email} · {storeInfo.fullPath}</div>
+                              <div className="task-hero-meta">{metaText}</div>
+                              {taskActive && job && !job.cancelling && (
+                                <div className="task-progress-bar">
+                                  <div className="task-progress-bar-fill" />
+                                </div>
                               )}
+                            </div>
+                            <div className="task-hero-actions">
                               {taskActive && job ? (
                                 <>
                                   <button
@@ -2088,6 +2026,7 @@ function App() {
                                     onClick={() => {
                                       setLogAccountFilter("all");
                                       setSelectedRunLog(job.id);
+                                      setLogsTab("detail");
                                       go(2);
                                     }}
                                   >
@@ -2100,16 +2039,16 @@ function App() {
                                       disabled={busy}
                                       onClick={() => act("cancel", { id: job.id })}
                                     >
-                                      中止备份
+                                      中止
                                     </button>
                                   )}
                                 </>
                               ) : (
                                 <>
-                                  {item.linked && s.manual && (
+                                  {item.linked && s.manual ? (
                                     <button
-                                      className="btn-ghost btn-sm"
-                                      disabled={s.writeBlocked || item.schedule?.pending || busy || !!job || !taskStorageInfo(s, t).ok}
+                                      type="button"
+                                      disabled={s.writeBlocked || item.schedule?.pending || busy || !!job || !storeInfo.ok}
                                       onClick={() => {
                                         const prompt = resumable
                                           ? `继续备份「${title}」（${t.email}）到 ${t.folder}？（将自动跳过已下载文件，仅补下剩余部分）`
@@ -2121,20 +2060,33 @@ function App() {
                                     >
                                       {resumable ? "继续备份" : "立即备份"}
                                     </button>
-                                  )}
+                                  ) : !item.linked ? (
+                                    <button
+                                      type="button"
+                                      className="btn-ghost btn-sm"
+                                      disabled={s.writeBlocked || busy || !!job}
+                                      onClick={() => {
+                                        choose(id);
+                                        act("start", { action: "auth", version: item.version, task_id: id });
+                                      }}
+                                    >
+                                      验证登录
+                                    </button>
+                                  ) : null}
                                   {resumable && last && (
                                     <button
                                       type="button"
-                                      className="btn-ghost btn-sm log-clear-btn"
+                                      className="btn-ghost btn-sm"
                                       disabled={clearingLogs || busy || !!job}
                                       onClick={() => void dismissRun(last.id)}
                                     >
-                                      取消备份
+                                      取消
                                     </button>
                                   )}
                                 </>
                               )}
                               <button
+                                type="button"
                                 className="icon-btn"
                                 title="账号与备份设置"
                                 aria-label={`设置 ${title}`}
@@ -2143,20 +2095,166 @@ function App() {
                                 <Settings size={15} />
                               </button>
                             </div>
-                          </article>
+                          </div>
                         );
                       })}
                     </div>
-                  </section>
-                )}
+                  )}
+                </section>
 
-                {!s.storage && (
+                <div className="overview-split">
                   <section className="card">
-                    <p className="inline-error">存储挂载不可用，请前往系统设置检查。</p>
-                    <button onClick={() => { setSettingsTab("storage"); go(3); }}>前往系统设置</button>
+                    <div className="card-head" style={{ marginBottom: 8 }}>
+                      <h2>最近运行</h2>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => { setLogsTab("detail"); go(2); }}
+                      >
+                        查看全部 →
+                      </button>
+                    </div>
+                    {recentRuns.length === 0 ? (
+                      <p className="empty-note">暂无运行记录，开始备份后将在此展示。</p>
+                    ) : (
+                      <div className="recent-compact-list">
+                        {recentRuns.map((r) => {
+                          const ok = r.stage === "completed";
+                          const bad = failedStages.includes(r.stage);
+                          const tone = r.stage === "running" ? "info" : ok ? "ok" : bad ? "bad" : "warn";
+                          const tInfo = r.task_id ? taskLookup[r.task_id] : undefined;
+                          const downloaded = r.summary?.downloaded ?? 0;
+                          return (
+                            <div
+                              key={r.id}
+                              className="recent-compact-row"
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => {
+                                setLogAccountFilter("all");
+                                setSelectedRunLog(r.id);
+                                setLogsTab("detail");
+                                go(2);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  setLogAccountFilter("all");
+                                  setSelectedRunLog(r.id);
+                                  setLogsTab("detail");
+                                  go(2);
+                                }
+                              }}
+                            >
+                              <div className="recent-compact-left">
+                                <strong>{runTitle(r.action, r.scheduled)}</strong>
+                                <span className="recent-compact-task">{tInfo?.label || r.account || ""}</span>
+                                {r.summary && (
+                                  <span className={`pill ${r.summary.scope === "full" ? "ok" : r.summary.scope === "partial" ? "warn" : "bad"}`}>
+                                    {r.summary.scope === "full" ? "全量" : r.summary.scope === "partial" ? "局部" : "未完成"}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="recent-compact-right">
+                                {downloaded > 0 && <span className="recent-delta">+{downloaded}</span>}
+                                <span className={`pill ${tone}`}>{stages[r.stage] || r.stage}</span>
+                                <span className="recent-time">
+                                  {new Date(r.started * 1000).toLocaleString("zh-CN", {
+                                    month: "2-digit",
+                                    day: "2-digit",
+                                    hour: "2-digit",
+                                    minute: "2-digit",
+                                    hour12: false,
+                                  })}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </section>
-                )}
-                {history}
+
+                  <section className="card">
+                    <div className="card-head" style={{ marginBottom: 10 }}>
+                      <h2>存储与状态</h2>
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => { setSettingsTab("storage"); go(3); }}
+                      >
+                        存储检查 →
+                      </button>
+                    </div>
+                    <div className="storage-compact-list">
+                      {rootEntries.length === 0 ? (
+                        <p className="empty-note" style={{ padding: "4px 0" }}>
+                          {s.storage ? "当前使用默认存储路径。" : "尚未授权可用 NAS 目录，请先完成授权。"}
+                        </p>
+                      ) : (
+                        rootEntries.slice(0, 3).map(([rootId, meta]) => {
+                          const ok = meta.ok !== false && meta.writable !== false;
+                          const total = meta.total_bytes ?? 0;
+                          const free = meta.free_bytes ?? 0;
+                          const used = total > 0 ? Math.max(0, total - free) : 0;
+                          const usedPct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+                          const lowSpace = ok && total > 0 && (free / total < 0.1 || free < 10 * 1024 * 1024 * 1024);
+                          const barTone = !ok ? "bad" : lowSpace ? "warn" : "ok";
+                          return (
+                            <div key={rootId} className="storage-compact-item">
+                              <div className="storage-compact-head">
+                                <strong title={meta.host_path}>{meta.label}</strong>
+                                <span className={`pill ${barTone}`}>
+                                  {!ok ? "异常" : lowSpace ? "空间偏低" : "可读写"}
+                                </span>
+                              </div>
+                              {total > 0 ? (
+                                <>
+                                  <div className="usage-bar">
+                                    <div className={`usage-bar-fill ${barTone}`} style={{ width: `${usedPct}%` }} />
+                                  </div>
+                                  <div className="storage-compact-nums">
+                                    <span>可用 {fmtGB(free)}</span>
+                                    <span>总计 {fmtGB(total)}</span>
+                                  </div>
+                                </>
+                              ) : (
+                                <small>{meta.reason || "暂无法读取容量"}</small>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                    <div className="stat-strip-3">
+                      <button type="button" className="stat-tile" onClick={() => go(1)}>
+                        <strong>{linkedCount} / {configured.length}</strong>
+                        <span>已认证</span>
+                      </button>
+                      <button type="button" className="stat-tile" onClick={() => go(1)}>
+                        <strong className={s.schedulerEnabled ? "tone-ok" : ""}>
+                          {s.schedulerEnabled ? "运行中" : "手动"}
+                        </strong>
+                        <span>自动调度</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="stat-tile"
+                        onClick={() => {
+                          if (failedRuns > 0) {
+                            setLogsTab("detail");
+                            go(2);
+                          } else {
+                            setSettingsTab("notices");
+                            go(3);
+                          }
+                        }}
+                      >
+                        <strong className={failedRuns > 0 ? "tone-bad" : "tone-ok"}>{failedRuns}</strong>
+                        <span>异常</span>
+                      </button>
+                    </div>
+                  </section>
+                </div>
               </>
             );
           })()}
@@ -2764,6 +2862,101 @@ function App() {
         {challenge && !readback && (
           <div className="modal" role="dialog">
             {appleChallenge}
+          </div>
+        )}
+        {updateModal && (
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pj-update-title"
+          >
+            <div className="update-modal">
+              <div className="update-modal-head">
+                <div className="update-modal-title">
+                  <span className="update-modal-icon">
+                    <Sparkles size={18} />
+                  </span>
+                  <div>
+                    <h2 id="pj-update-title">发现新版本 v{updateModal.latest_version}</h2>
+                    <small>
+                      当前版本 v{updateModal.current_version} → 最新版本 v{updateModal.latest_version}
+                    </small>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="关闭更新提示"
+                  onClick={() => {
+                    try {
+                      sessionStorage.setItem("pj_dismissed_update", updateModal.latest_version);
+                    } catch {
+                      // ignore storage errors
+                    }
+                    setUpdateModal(null);
+                  }}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              {updateModal.notes && (
+                <pre className="update-modal-notes">{updateModal.notes}</pre>
+              )}
+              <div className="update-modal-actions">
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={() => {
+                    try {
+                      sessionStorage.setItem("pj_dismissed_update", updateModal.latest_version);
+                    } catch {
+                      // ignore storage errors
+                    }
+                    setUpdateModal(null);
+                  }}
+                >
+                  稍后再说
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={() => {
+                    try {
+                      sessionStorage.setItem("pj_dismissed_update", updateModal.latest_version);
+                    } catch {
+                      // ignore storage errors
+                    }
+                    setUpdateModal(null);
+                    setSettingsTab("update");
+                    go(3);
+                  }}
+                >
+                  <ExternalLink size={14} /> 查看详情
+                </button>
+                {updateModal.download_url ? (
+                  <a
+                    className="btn-link"
+                    href={updateModal.download_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ fontSize: 12.5, padding: "6px 12px" }}
+                  >
+                    <Download size={14} /> 下载更新包
+                  </a>
+                ) : (
+                  <a
+                    className="btn-link"
+                    href={updateModal.release_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ fontSize: 12.5, padding: "6px 12px" }}
+                  >
+                    <ExternalLink size={14} /> 前往发布页
+                  </a>
+                )}
+              </div>
+            </div>
           </div>
         )}
       </div>
