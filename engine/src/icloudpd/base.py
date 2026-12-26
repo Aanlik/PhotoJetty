@@ -2141,12 +2141,19 @@ def core_single_run(
                                                 "invalid, duplicate or skipped iCloud asset"
                                             )
                                         auto_delete_seen[record_id] = asset_id
+                                        created_set = set(download_result.created_paths)
                                         auto_delete_manifest.record_active(
                                             asset_id,
                                             [
                                                 path
                                                 for path in download_result.expected_paths
                                                 if os.path.isfile(path)
+                                                and (
+                                                    path in created_set
+                                                    or auto_delete_manifest.is_tracked_path(
+                                                        asset_id, path
+                                                    )
+                                                )
                                             ],
                                         )
                                     except (OSError, ValueError, KeyError) as error:
@@ -2546,6 +2553,12 @@ def core_single_run(
                     delay,
                 )
                 time.sleep(delay)
+            elif global_config.watch_with_interval is None:
+                logger.error(
+                    "Stream error (%s); stopping run because bounded retry is not active",
+                    type(error).__name__,
+                )
+                return 1
             logger.debug("Retrying...")
             # these errors we can safely retry
             continue

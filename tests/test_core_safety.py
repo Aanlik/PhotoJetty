@@ -845,6 +845,149 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
         )
         self.assertEqual(summary['deleted'], 2)
 
+    def test_autodelete_manifest_is_tracked_path_and_base_guard(self):
+        base_src = (Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'base.py').read_text(encoding='utf-8')
+        self.assertIn('created_set = set(download_result.created_paths)', base_src)
+        self.assertIn('auto_delete_manifest.is_tracked_path(', base_src)
+
+        manifest_src = (Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'autodelete_manifest.py').read_text(encoding='utf-8')
+        self.assertIn('def is_tracked_path(self, asset_id: str, path: str) -> bool:', manifest_src)
+
+    def test_validate_or_discard_partial_rejects_symlink_and_discards_full_size(self):
+        import logging
+        import stat as stat_mod
+
+        dl_py = Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'download.py'
+        source = dl_py.read_text(encoding='utf-8')
+        start = source.index('def _validate_or_discard_partial(')
+        end = source.index('\n\ndef update_mtime(')
+        ns = {'os': os, 'stat': stat_mod, 'logging': logging}
+        exec(source[start:end], ns)
+        validate = ns['_validate_or_discard_partial']
+        log = logging.getLogger('test-partial')
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dst = root / 'IMG_0001.JPG'
+            part = root / 'abc.part'
+
+            # Unverified .part with size == expected_size must be discarded, not promoted.
+            part.write_bytes(b'12345')
+            self.assertEqual(validate(log, str(part), str(dst), 5, False), (False, 0))
+            self.assertFalse(part.exists())
+
+            # Partial .part strictly smaller than expected_size is resumable.
+            part.write_bytes(b'123')
+            self.assertEqual(validate(log, str(part), str(dst), 5, False), (True, 3))
+            part.unlink()
+
+            # Symlink .part must be rejected without deleting the target.
+            target = root / 'important.jpg'
+            target.write_bytes(b'keep')
+            part.symlink_to(target)
+            with self.assertRaises(OSError):
+                validate(log, str(part), str(dst), 5, False)
+            self.assertTrue(target.exists())
+
+    def test_stream_error_stops_when_bounded_retry_inactive(self):
+        base_src = (Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'base.py').read_text(encoding='utf-8')
+        self.assertIn('elif global_config.watch_with_interval is None:', base_src)
+        self.assertIn('stopping run because bounded retry is not active', base_src)
+
+    def test_runner_gc_old_and_orphan_session_dirs(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            active_gen = 'a' * 24
+            orphan_gen = 'b' * 24
+            old_gen = 'c' * 24
+            new_gen = 'd' * 24
+            for g in (active_gen, orphan_gen, old_gen, new_gen):
+                (state / g).mkdir()
+                (state / g / 'cookie').write_text('x', encoding='utf-8')
+
+            class DummyVol:
+                def check(self):
+                    pass
+
+            # Create DB first with active_gen and old_gen referenced so r2 keeps them and prunes orphan_gen.
+            r1 = Runner(state, DummyVol(), lambda *a, **kw: None)
+            try:
+                r1.db.execute('INSERT INTO sessions VALUES(?,?,?,0)', ('1' * 32, active_gen, int(time.time())))
+                r1.db.execute('INSERT INTO sessions VALUES(?,?,?,0)', ('2' * 32, old_gen, int(time.time())))
+            finally:
+                r1.close()
+
+            # Recreate directories after DB rows exist
+            for g in (active_gen, orphan_gen, old_gen, new_gen):
+                (state / g).mkdir(exist_ok=True)
+                (state / g / 'cookie').write_text('x', encoding='utf-8')
+            (state / 'non-session-dir').mkdir(exist_ok=True)
+
+            r2 = Runner(state, DummyVol(), lambda *a, **kw: None)
+            try:
+                self.assertTrue((state / active_gen).is_dir())
+                self.assertTrue((state / old_gen).is_dir())
+                self.assertFalse((state / orphan_gen).exists())
+                self.assertTrue((state / 'non-session-dir').is_dir())
+
+                # Replacing old_gen with new_gen deletes old_gen directory.
+                (state / new_gen).mkdir(exist_ok=True)
+                r2._publish_session('2' * 32, new_gen)
+                self.assertFalse((state / old_gen).exists())
+                self.assertTrue((state / new_gen).is_dir())
+            finally:
+                r2.close()
+
+    def test_api_state_csrf_and_storage_check_integration(self):
+        from fastapi.testclient import TestClient
+        from app.admin import Admin
+        from app.main import create as create_app
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / 'state'
+            archive = root / 'archive'
+            state.mkdir()
+            archive.mkdir()
+            vol = _make_volume(archive)
+            admin = Admin(state)
+            admin.initialize('test-password-123')
+            app = create_app(state, vol, engine=lambda *a, **kw: None, manual=False, allow_http=True)
+
+            with TestClient(app, base_url='http://localhost') as client:
+                # Unauthenticated state does not leak internal details
+                r0 = client.get('/api/state')
+                self.assertEqual(r0.status_code, 200)
+                self.assertFalse(r0.json()['login'])
+
+                # Missing X-PhotoJetty CSRF header is rejected
+                r_csrf = client.post(
+                    '/api/login',
+                    json={'password': 'test-password-123'},
+                    headers={'Origin': 'http://localhost'},
+                )
+                self.assertEqual(r_csrf.status_code, 403)
+
+                # Valid login
+                hdrs = {'Origin': 'http://localhost', 'X-PhotoJetty': '1'}
+                r_login = client.post('/api/login', json={'password': 'test-password-123'}, headers=hdrs)
+                self.assertEqual(r_login.status_code, 200)
+
+                # Authenticated state exposes mountsSyncError=False initially, True when marker exists
+                r1 = client.get('/api/state')
+                self.assertEqual(r1.status_code, 200)
+                self.assertTrue(r1.json()['login'])
+                self.assertFalse(r1.json()['mountsSyncError'])
+
+                (state / 'mounts-sync-error.txt').write_text('OSError\n', encoding='utf-8')
+                r2 = client.get('/api/state')
+                self.assertTrue(r2.json()['mountsSyncError'])
+
+                # Storage check endpoint responds cleanly
+                r_sc = client.post('/api/storage-check', json={}, headers=hdrs)
+                self.assertEqual(r_sc.status_code, 200)
+                self.assertIn('ok', r_sc.json())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -6,6 +6,7 @@ import errno
 import logging
 import os
 import re
+import stat
 import time
 from functools import partial
 from typing import Callable
@@ -63,6 +64,36 @@ def _publish_no_overwrite(
     except FileNotFoundError:
         pass
     return True
+
+
+def _validate_or_discard_partial(
+    logger: logging.Logger,
+    temp_download_path: str,
+    download_path: str,
+    expected_size: int | None,
+    dry_run: bool,
+) -> tuple[bool, int]:
+    """Validate an existing partial file before resuming, rejecting symlinks/hardlinks
+    and discarding unverified files that already reached or exceeded expected_size."""
+    if not os.path.lexists(temp_download_path):
+        return False, 0
+    st = os.lstat(temp_download_path)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        logger.warning("Refusing unsafe partial file %s", temp_download_path)
+        raise OSError(f"unsafe partial file: {temp_download_path}")
+    if expected_size and st.st_size >= expected_size:
+        logger.warning(
+            "Partial file %s reached or exceeded expected size for %s (%d vs %d bytes) "
+            "without verified completion; discarding it and downloading again",
+            temp_download_path,
+            download_path,
+            st.st_size,
+            expected_size,
+        )
+        if not dry_run:
+            os.unlink(temp_download_path)
+        return False, 0
+    return True, st.st_size
 
 
 def update_mtime(created: datetime.datetime, download_path: str) -> None:
@@ -241,34 +272,13 @@ def download_media(
     started_over = False
     while True:
         try:
-            append_mode = os.path.exists(temp_download_path)
-            current_size = os.path.getsize(temp_download_path) if append_mode else 0
-            if version.size and current_size == version.size:
-                # Killed after the last byte arrived but before the rename. Resuming
-                # would ask for the bytes past the end of the file, which iCloud
-                # answers 416, so the file would never be saved
-                if dry_run:
-                    logger.info("[DRY RUN] Would download %s", download_path)
-                    return True
-                if not _publish_no_overwrite(logger, temp_download_path, download_path):
-                    return False
-                update_mtime(photo.created, download_path)
-                return True
-            if version.size and current_size > version.size:
-                # Longer than the file itself, so not a prefix of it and not resumable
-                # either (416 on every run); discard it and download from the start
-                logger.warning(
-                    "Partial file %s is longer than %s (%d instead of %d bytes); "
-                    "discarding it and downloading again",
-                    temp_download_path,
-                    download_path,
-                    current_size,
-                    version.size,
-                )
-                if not dry_run:
-                    os.remove(temp_download_path)
-                append_mode = False
-                current_size = 0
+            append_mode, current_size = _validate_or_discard_partial(
+                logger,
+                temp_download_path,
+                download_path,
+                version.size,
+                dry_run,
+            )
             if append_mode:
                 logger.debug(f"Resuming downloading of {download_path} from {current_size}")
 

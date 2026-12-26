@@ -17,7 +17,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -c "import tomllib, pathlib; deps = tomllib.loads(pathlib.Path('engine/pyproject.toml').read_text())['project']['dependencies']; pathlib.Path('/tmp/engine-requirements.txt').write_text('\n'.join(deps) + '\n')"
-          pip install --disable-pip-version-check -r requirements.txt -r /tmp/engine-requirements.txt pyflakes
+          pip install --disable-pip-version-check -r requirements.txt -r /tmp/engine-requirements.txt pyflakes httpx
       - name: Compile and smoke-import
         env:
           PYTHONPATH: ${{ github.workspace }}/engine/src:${{ github.workspace }}

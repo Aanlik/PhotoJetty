@@ -376,6 +376,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         schedulerEnabled=bool(enable_scheduler),
                         smtpTransportEnabled=smtp_prepare is not None,
                         manual=manual, storage=storage, writeBlocked=runner.write_blocked,
+                        mountsSyncError=(runner.state / 'mounts-sync-error.txt').is_file(),
                         **primary_desc,
                         others=others_desc,
                         active=runner.status() if runner.current else None, history=history)

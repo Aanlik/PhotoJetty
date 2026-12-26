@@ -37,11 +37,20 @@ def main() -> None:
         sys.path.insert(0, app_root)
 
     # Refresh authorized paths manifest cleanly before starting
+    sync_err = state / 'mounts-sync-error.txt'
     try:
         import gateway_key
         gateway_key.sync_accessible_native(os.environ)
+        sync_err.unlink(missing_ok=True)
     except Exception as exc:
-        print(f'警告：授权目录清单同步失败：{type(exc).__name__}', file=sys.stderr, flush=True)
+        err_name = type(exc).__name__
+        print(f'警告：授权目录清单同步失败：{err_name}', file=sys.stderr, flush=True)
+        try:
+            fd = os.open(sync_err, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as out:
+                out.write(err_name + '\n')
+        except OSError:
+            pass
 
     args = [
         sys.executable, '-B', '-m', 'app.main',

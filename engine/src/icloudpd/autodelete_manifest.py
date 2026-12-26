@@ -224,6 +224,13 @@ class AutoDeleteManifest:
     def has_previous_generation(self) -> bool:
         return self.previous_active_ids is not None
 
+    def is_tracked_path(self, asset_id: str, path: str) -> bool:
+        try:
+            relative = self._relative(path)
+        except ValueError:
+            return False
+        return relative in self.files.get(asset_id, {})
+
     def record_active(self, asset_id: str, paths: Iterable[str]) -> None:
         if not asset_id:
             raise ValueError("asset ID must not be empty")

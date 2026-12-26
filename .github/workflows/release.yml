@@ -49,7 +49,7 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/engine/src:${{ github.workspace }}
         run: |
           python -c "import tomllib, pathlib; deps = tomllib.loads(pathlib.Path('engine/pyproject.toml').read_text())['project']['dependencies']; pathlib.Path('/tmp/engine-requirements.txt').write_text('\n'.join(deps) + '\n')"
-          pip install --disable-pip-version-check -r requirements.txt -r /tmp/engine-requirements.txt pyflakes
+          pip install --disable-pip-version-check -r requirements.txt -r /tmp/engine-requirements.txt pyflakes httpx
           python -m compileall -q app deploy
           python -m pyflakes app deploy engine/src 2>&1 | { grep "undefined name" && exit 1 || true; }
           python -c "import app.main, app.config, app.engine, app.runner; assert app.config.JPEG_PATCH_AVAILABLE is True; assert app.config.BOUNDED_RETRY_AVAILABLE is True"

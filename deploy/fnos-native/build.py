@@ -255,6 +255,11 @@ stop_process() {
         fi
         rm -f "${PID_FILE}"
     fi
+    if command -v pkill >/dev/null 2>&1; then
+        pkill -u "$(id -u)" -TERM -f "icloudpd.*${TRIM_PKGVAR}/state-v1" 2>/dev/null || true
+        sleep 1
+        pkill -u "$(id -u)" -KILL -f "icloudpd.*${TRIM_PKGVAR}/state-v1" 2>/dev/null || true
+    fi
     return 0
 }
 

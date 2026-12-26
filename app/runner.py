@@ -23,6 +23,7 @@ from .scheduler import check_destination, init_schedule, record_auth
 _RE_DOWNLOADING_COUNT = re.compile(r'\bDownloading\s+(\d+)\s+')
 _RE_DOWNLOADED = re.compile(r'\bDownloaded\s+')
 _RE_DELETED = re.compile(r'(?:^|\bINFO\s+)Deleted\s+')
+_SESSION_DIR = re.compile(r'^[0-9a-f]{24}$')
 
 
 def _observe_stats(job, message: str, level: str | None) -> None:
@@ -296,6 +297,28 @@ class Runner:
         self.logs_db.row_factory = sqlite3.Row
         self.run_logs = RunLogStore(self.logs_db)
         self.db.execute("UPDATE runs SET stage='interrupted' WHERE stage='running'")
+        self._prune_orphan_sessions()
+
+    def _remove_session_dir(self, generation: str | None) -> None:
+        if not generation or not _SESSION_DIR.fullmatch(generation):
+            return
+        if self.db.execute('SELECT 1 FROM sessions WHERE generation=?', (generation,)).fetchone():
+            return
+        path = self.state / generation
+        if path.is_symlink() or not path.is_dir():
+            return
+        shutil.rmtree(path, ignore_errors=True)
+
+    def _prune_orphan_sessions(self) -> None:
+        active = {row[0] for row in self.db.execute('SELECT generation FROM sessions').fetchall() if row[0]}
+        try:
+            entries = list(self.state.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if _SESSION_DIR.fullmatch(entry.name) and entry.name not in active:
+                if not entry.is_symlink() and entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
 
     def close(self):
         with self.lock:
@@ -499,13 +522,18 @@ class Runner:
 
     def _publish_session(self, account, generation):
         # The caller holds Runner.lock. A crash must not publish half a recovery.
+        old_gen = None
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
+            prev = self.db.execute('SELECT generation FROM sessions WHERE id=?', (account,)).fetchone()
+            old_gen = prev[0] if prev else None
             now = self._now()
             self.db.execute('INSERT OR REPLACE INTO sessions VALUES(?,?,?,0)',
                             (account, generation, now))
             record_auth(self.db, account, now, verified=True)
             self.db.execute("UPDATE runs SET stage='completed' WHERE id=?",(generation,))
+        if old_gen and old_gen != generation:
+            self._remove_session_dir(old_gen)
 
     def check_storage(self):
         with self.lock:
