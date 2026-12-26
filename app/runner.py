@@ -576,8 +576,14 @@ class Runner:
                 level='error',
                 category='error',
             )
-        except Exception:
+        except Exception as exc:
             status = 'failed'
+            self.record_log(
+                job,
+                f'任务执行发生内部异常（{type(exc).__name__}）',
+                level='error',
+                category='error',
+            )
         finally:
             with self.lock:
                 # Serialize accepted cancellation with the final recovery decision.

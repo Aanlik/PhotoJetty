@@ -17,12 +17,13 @@ jobs:
       - name: Install dependencies
         run: |
           python -c "import tomllib, pathlib; deps = tomllib.loads(pathlib.Path('engine/pyproject.toml').read_text())['project']['dependencies']; pathlib.Path('/tmp/engine-requirements.txt').write_text('\n'.join(deps) + '\n')"
-          pip install --disable-pip-version-check -r requirements.txt -r /tmp/engine-requirements.txt
+          pip install --disable-pip-version-check -r requirements.txt -r /tmp/engine-requirements.txt pyflakes
       - name: Compile and smoke-import
         env:
           PYTHONPATH: ${{ github.workspace }}/engine/src:${{ github.workspace }}
         run: |
           python -m compileall -q app deploy
+          python -m pyflakes app deploy 2>&1 | { grep "undefined name" && exit 1 || true; }
           python -c "import app.main, app.config, app.engine, app.runner; assert app.config.JPEG_PATCH_AVAILABLE is True; assert app.config.BOUNDED_RETRY_AVAILABLE is True; print('Backend OK')"
           python -m unittest discover -s tests -v
 

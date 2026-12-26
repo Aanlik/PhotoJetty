@@ -523,6 +523,113 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
         self.assertEqual(summary['skipped'], 1)
         self.assertEqual(summary['failed_assets'], 0)
 
+    def test_engine_execute_sets_and_reads_summary_path(self):
+        import json
+        from unittest import mock
+        from app import engine as eng
+
+        with tempfile.TemporaryDirectory() as td:
+            session = Path(td) / 'session'
+            session.mkdir()
+            folder = Path(td) / 'Photos'
+            folder.mkdir()
+
+            task = _make_scope_task()
+            task.advanced = None
+            task.bounded_retry = False
+
+            job = Job('backup', 'test@example.com', 'primary', 'com')
+            job.check = lambda: None
+            job.log = lambda *a, **kw: None
+            job.emit = lambda *a, **kw: None
+
+            captured = {}
+            fake_proc = mock.MagicMock()
+            fake_proc.__enter__.return_value = fake_proc
+            fake_proc.__exit__.return_value = False
+            fake_proc.stdin = mock.MagicMock()
+            fake_proc.stdout = mock.MagicMock()
+            fake_proc.stderr = mock.MagicMock()
+            fake_proc.poll.return_value = 0
+
+            def fake_popen(args, **kwargs):
+                captured['env'] = dict(kwargs.get('env') or {})
+                summary_path = Path(captured['env']['PHOTOJETTY_SUMMARY_PATH'])
+                summary_path.write_text(json.dumps({
+                    'assets_scanned': 3,
+                    'assets_downloaded': 2,
+                    'assets_existing': 1,
+                    'assets_failed': 0,
+                    'assets_filtered': 0,
+                    'files_downloaded': 2,
+                    'early_stopped': False,
+                    'listing_complete': True,
+                }), encoding='utf-8')
+                return fake_proc
+
+            with mock.patch.object(eng, 'command', return_value=['true']), \
+                 mock.patch.object(eng.subprocess, 'Popen', side_effect=fake_popen), \
+                 mock.patch.object(eng, 'exchange'), \
+                 mock.patch.object(eng, 'drain'):
+                eng.execute(task, 'backup', session, job, folder)
+
+            self.assertEqual(
+                captured['env'].get('PHOTOJETTY_SUMMARY_PATH'),
+                str(session / '.photojetty-summary.json'),
+            )
+            self.assertEqual(job.engine_summary['assets_downloaded'], 2)
+            self.assertEqual(job.engine_summary['assets_existing'], 1)
+
+    def test_runner_logs_unexpected_exception_type(self):
+        from contextlib import nullcontext
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / 'gen1').mkdir()
+            (state / 'gen1' / 'session').write_text('ok', encoding='utf-8')
+            (state / 'Photos').mkdir()
+
+            class FakeGuard:
+                def __call__(self):
+                    pass
+
+                def inspect(self, ck):
+                    return (0, False)
+
+            class FakeVol:
+                root = state
+
+                def check(self):
+                    pass
+
+                def target(self, *a, **k):
+                    return nullcontext(FakeGuard())
+
+            def exploding_engine(task, action, session, job, folder):
+                raise RuntimeError('sensitive-path-or-detail')
+
+            runner = Runner(state, FakeVol(), exploding_engine)
+            try:
+                task = _make_scope_task()
+                task.advanced = None
+                runner.db.execute(
+                    'INSERT INTO sessions VALUES(?,?,?,0)',
+                    (task.identity, 'gen1', int(time.time())),
+                )
+                job = Job('backup', 'test@example.com', 'primary', 'com')
+                runner.db.execute(
+                    'INSERT INTO runs(id, action, started, stage, files) VALUES(?,?,?,?,?)',
+                    (job.id, job.action, job.started, 'running', None),
+                )
+                job.emit = lambda *a, **kw: None
+                runner.run(task, job)
+                logs = runner.run_logs.read(run_id=job.id)['rows']
+                messages = [entry['message'] for entry in logs]
+                self.assertTrue(any('任务执行发生内部异常（RuntimeError）' in m for m in messages), messages)
+                self.assertFalse(any('sensitive-path-or-detail' in m for m in messages), messages)
+            finally:
+                runner.close()
+
 
 if __name__ == '__main__':
     unittest.main()
