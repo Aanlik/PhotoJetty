@@ -106,6 +106,7 @@ def build_run_summary(
     is_partial = bool(
         action != 'backup'
         or early_stopped
+        or not getattr(task, 'videos', True)
         or (
             adv is not None
             and (
@@ -116,6 +117,7 @@ def build_run_summary(
                 or adv.created_after
                 or adv.created_before
                 or adv.skip_photos
+                or (adv.skip_live_photos and getattr(task, 'videos', True))
                 or adv.skip_screenshots
                 or adv.exclude_filename
             )
@@ -510,6 +512,12 @@ class Runner:
                 return False
             self.db.execute("INSERT INTO volume_observation(reason,root_id) VALUES('verified','default')")
             return True
+
+    def record_root_verified(self, root_id: str):
+        if not root_id:
+            return
+        with self.lock:
+            self.db.execute("INSERT INTO volume_observation(reason,root_id) VALUES('verified',?)", (root_id,))
 
     def run(self, task, job):
         fault=None

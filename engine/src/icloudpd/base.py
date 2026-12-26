@@ -999,7 +999,6 @@ def download_builder(
         if inspect_only:
             raise ValueError("Cannot determine existing mirror filenames") from ex
         logger.error("Skipping photo due to missing metadata field: %s", ex)
-        print("Include a link to the Gist in your issue, so that we can see what went wrong.\n")
         return NOT_DOWNLOADED
 
     if photo.is_screenshot and screenshot_directory:
@@ -2122,7 +2121,7 @@ def core_single_run(
                                     )
                                 elif download_result.present:
                                     summary_stats["assets_existing"] += 1
-                                elif not global_config.only_print_filenames:
+                                elif not global_config.only_print_filenames and not user_config.xmp_sidecar_only:
                                     summary_stats["assets_failed"] += 1
                                 if auto_delete_manifest is not None and auto_delete_complete:
                                     try:

@@ -148,6 +148,7 @@ def download_response_to_path(
     download_path: str,
     created_date: datetime.datetime,
     expected_size: int | None = None,
+    logger: logging.Logger | None = None,
 ) -> bool:
     """Saves response content into file with desired created date.
 
@@ -171,7 +172,8 @@ def download_response_to_path(
         except OSError as error:
             remove_error = error
         raise DownloadSizeMismatchError(downloaded_size, expected_size, remove_error)
-    if not _publish_no_overwrite(logger, temp_download_path, download_path):
+    log = logger or logging.getLogger("icloudpd")
+    if not _publish_no_overwrite(log, temp_download_path, download_path):
         return False
     update_mtime(created_date, download_path)
     return True
@@ -230,7 +232,9 @@ def download_media(
     temp_download_path = os.path.join(download_dir, checksum32) + temp_suffix
 
     download_local = (
-        partial(download_response_to_path_dry_run, logger) if dry_run else download_response_to_path
+        partial(download_response_to_path_dry_run, logger)
+        if dry_run
+        else partial(download_response_to_path, logger=logger)
     )
 
     retries = 0
@@ -307,6 +311,9 @@ def download_media(
                         version.size,
                     ):
                         return True
+                    # _publish_no_overwrite removes temp_download_path when refusing to overwrite
+                    if not os.path.exists(temp_download_path):
+                        return False
                     # The response ended before the size in its Content-Range (iCloud sends one on
                     # every download); ask for the rest while that brings more data, otherwise keep
                     # the partial file for the next run

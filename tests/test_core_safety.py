@@ -630,6 +630,167 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
             finally:
                 runner.close()
 
+    def test_download_response_to_path_publishes_with_logger(self):
+        import datetime
+        import errno
+        import logging
+        import re
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tmp = root / 'file.part'
+            dst = root / 'IMG_0001.JPG'
+            resp = mock.MagicMock()
+            resp.iter_content.return_value = [b'hello', b'-world']
+            resp.headers = {'Content-Range': 'bytes 0-10/11'}
+            created = datetime.datetime(2026, 1, 1, 12, 0, 0, tzinfo=datetime.timezone.utc)
+            log = logging.getLogger('test-download')
+            try:
+                from icloudpd.download import download_response_to_path
+            except ModuleNotFoundError:
+                dl_py = Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'download.py'
+                source = dl_py.read_text(encoding='utf-8')
+                pub_start = source.index('def _publish_no_overwrite(')
+                pub_end = source.index('\n\ndef update_mtime(')
+                crt_start = source.index('def content_range_total(')
+                crt_end = source.index('\n\ndef content_range_start(')
+                dl_start = source.index('def download_response_to_path(')
+                dl_end = source.index('\n\ndef download_response_to_path_dry_run(')
+                ns = {
+                    'os': os,
+                    'errno': errno,
+                    'logging': logging,
+                    're': re,
+                    'datetime': datetime,
+                    'Response': object,
+                    'update_mtime': lambda *a, **kw: None,
+                    'DownloadSizeMismatchError': RuntimeError,
+                }
+                exec(source[pub_start:pub_end] + '\n\n' + source[crt_start:crt_end] + '\n\n' + source[dl_start:dl_end], ns)
+                download_response_to_path = ns['download_response_to_path']
+
+            ok = download_response_to_path(resp, str(tmp), False, str(dst), created, 11, logger=log)
+            self.assertTrue(ok)
+            self.assertEqual(dst.read_bytes(), b'hello-world')
+            self.assertFalse(tmp.exists())
+
+    def test_download_media_returns_false_cleanly_on_existing_destination(self):
+        import base64
+        import datetime
+        import logging
+        from unittest import mock
+
+        dl_py = Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'download.py'
+        source = dl_py.read_text(encoding='utf-8')
+        self.assertIn('partial(download_response_to_path, logger=logger)', source)
+        self.assertIn('if not os.path.exists(temp_download_path):\n                        return False', source)
+
+        try:
+            from icloudpd.download import download_media
+        except ModuleNotFoundError:
+            return
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dst = root / 'IMG_0002.JPG'
+            dst.write_bytes(b'existing-original')
+
+            resp = mock.MagicMock()
+            resp.ok = True
+            resp.status_code = 200
+            resp.headers = {'Content-Range': 'bytes 0-10/11', 'Content-Length': '11'}
+            resp.iter_content.return_value = [b'new-content']
+            resp.close = mock.MagicMock()
+
+            photo = mock.MagicMock()
+            photo.created = datetime.datetime(2026, 1, 1, 12, 0, 0, tzinfo=datetime.timezone.utc)
+            photo.download.return_value = resp
+
+            version = mock.MagicMock()
+            version.checksum = base64.b64encode(b'1234567890').decode()
+            version.size = 11
+            version.url = 'https://example.invalid/photo'
+
+            icloud = mock.MagicMock()
+            ok = download_media(
+                logging.getLogger('test-download'),
+                False,
+                icloud,
+                photo,
+                str(dst),
+                version,
+                mock.MagicMock(),
+                lambda p: 'IMG_0002.JPG',
+            )
+            self.assertFalse(ok)
+            self.assertEqual(dst.read_bytes(), b'existing-original')
+
+    def test_build_run_summary_marks_photo_only_and_skip_live_partial(self):
+        adv_default = SimpleNamespace(
+            recent=None, until_found=None, albums=[], library=None,
+            created_after=None, created_before=None, skip_photos=False,
+            skip_live_photos=False, skip_screenshots=False, exclude_filename=[],
+        )
+        task_no_vid = _make_scope_task()
+        task_no_vid.videos = False
+        task_no_vid.advanced = adv_default
+        s1 = build_run_summary(
+            task_no_vid, 'backup', 'completed',
+            {'cloud_total': 10, 'deleted': 0, 'errors': 0}, 0, 5,
+        )
+        self.assertEqual(s1['scope'], 'partial')
+
+        adv_skip_lp = SimpleNamespace(
+            recent=None, until_found=None, albums=[], library=None,
+            created_after=None, created_before=None, skip_photos=False,
+            skip_live_photos=True, skip_screenshots=False, exclude_filename=[],
+        )
+        task_skip_lp = _make_scope_task()
+        task_skip_lp.videos = True
+        task_skip_lp.advanced = adv_skip_lp
+        s2 = build_run_summary(
+            task_skip_lp, 'backup', 'completed',
+            {'cloud_total': 10, 'deleted': 0, 'errors': 0}, 0, 5,
+        )
+        self.assertEqual(s2['scope'], 'partial')
+
+    def test_record_root_verified_recovers_only_matching_volume_alert(self):
+        from app.notices import Audience, Notices
+        from app.runtime_notices import RuntimeNotices
+
+        class FakeClock:
+            now = 1_700_000_000
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+
+            class DummyVol:
+                def check(self):
+                    pass
+
+            runner = Runner(state, DummyVol(), lambda *a, **kw: None)
+            notices = Notices(state / 'notices.db', FakeClock(), lambda m: 'sent')
+            try:
+                rid_a = 'ext-aaaaaaaaaaaa'
+                rid_b = 'ext-bbbbbbbbbbbb'
+                n_a = notices.storage(f'archive:{rid_a}', 'mount', Audience('a', ('主任务',)), aborted=True)
+                n_b = notices.storage(f'archive:{rid_b}', 'mount', Audience('b', ('主任务',)), aborted=True)
+                runner.record_root_verified(rid_a)
+                RuntimeNotices(runner, SimpleNamespace(items={}), notices, None).scan()
+                closed_a = notices.db.execute('SELECT closed FROM notice WHERE id=?', (n_a,)).fetchone()[0]
+                closed_b = notices.db.execute('SELECT closed FROM notice WHERE id=?', (n_b,)).fetchone()[0]
+                self.assertIsNotNone(closed_a)
+                self.assertIsNone(closed_b)
+            finally:
+                notices.close()
+                runner.close()
+
+    def test_base_py_gist_prompt_removed_and_xmp_only_excluded_from_failed(self):
+        src = (Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'base.py').read_text(encoding='utf-8')
+        self.assertNotIn('Include a link to the Gist', src)
+        self.assertIn('and not user_config.xmp_sidecar_only:', src)
+
 
 if __name__ == '__main__':
     unittest.main()

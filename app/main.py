@@ -116,7 +116,7 @@ def _reset_auto_delete_baseline(old_task, new_task, volume, state) -> bool:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return False
-        info = os.lstat(os.path.join(active_volume.root, new_task.folder, '.icloudpd-autodelete.json'))
+        info = os.lstat('.icloudpd-autodelete.json', dir_fd=dir_fd)
         if not stat.S_ISREG(info.st_mode):
             return False
         os.unlink('.icloudpd-autodelete.json', dir_fd=dir_fd)
@@ -394,9 +394,18 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     raise ValueError
                 roots = list_roots(volume, runner.state, archive_label)
                 if getattr(volume, 'is_placeholder', False):
-                    ok = any(r['permission']['ok'] for r in roots)
+                    ok = False
+                    for r in roots:
+                        if r['permission']['ok']:
+                            runner.record_root_verified(r['id'])
+                            ok = True
+                    if ok:
+                        app.state.observer.check()
                 else:
                     ok = runner.check_storage()
+                    for r in roots:
+                        if r['id'] != 'default' and r['permission']['ok']:
+                            runner.record_root_verified(r['id'])
                     app.state.observer.check()
                 return dict(ok=ok, roots=roots)
             if op == 'update-check':

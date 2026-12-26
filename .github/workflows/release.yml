@@ -51,7 +51,7 @@ jobs:
           python -c "import tomllib, pathlib; deps = tomllib.loads(pathlib.Path('engine/pyproject.toml').read_text())['project']['dependencies']; pathlib.Path('/tmp/engine-requirements.txt').write_text('\n'.join(deps) + '\n')"
           pip install --disable-pip-version-check -r requirements.txt -r /tmp/engine-requirements.txt pyflakes
           python -m compileall -q app deploy
-          python -m pyflakes app deploy 2>&1 | { grep "undefined name" && exit 1 || true; }
+          python -m pyflakes app deploy engine/src 2>&1 | { grep "undefined name" && exit 1 || true; }
           python -c "import app.main, app.config, app.engine, app.runner; assert app.config.JPEG_PATCH_AVAILABLE is True; assert app.config.BOUNDED_RETRY_AVAILABLE is True"
           python -m unittest discover -s tests -v
       - uses: actions/setup-node@v4
@@ -99,6 +99,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: photojetty-native-fpk
+          include-hidden-files: true
           path: |
             .build/photojetty-native-*.fpk
             .build/SHA256SUMS.txt
