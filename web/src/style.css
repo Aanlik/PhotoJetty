@@ -25,6 +25,10 @@
   box-sizing: border-box;
 }
 
+html, body {
+  overflow-x: hidden;
+}
+
 body {
   margin: 0;
   background: var(--bg);
@@ -322,7 +326,7 @@ main section, .card {
 }
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
   gap: 16px;
   align-items: start;
 }
@@ -608,7 +612,7 @@ dialog::backdrop { background: rgba(15, 23, 42, 0.45); backdrop-filter: blur(2px
 /* Unified Apple Accounts Hub */
 .account-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
   gap: 14px;
 }
 .account-card {
@@ -1469,9 +1473,32 @@ dialog::backdrop { background: rgba(15, 23, 42, 0.45); backdrop-filter: blur(2px
 }
 
 @media (max-width: 520px) {
-  .top-header { flex-direction: column; }
+  .top-header { flex-direction: column; align-items: flex-start; }
   article { flex-direction: column; align-items: flex-start; }
   .log-search { width: 100%; min-width: 0; }
+  .shell .brand-text, .shell.collapsed .brand-text { display: none; }
+  aside { gap: 6px; padding: 8px 10px; }
+  aside nav button { padding: 7px 8px; font-size: 12px; gap: 4px; }
+  main { padding: 12px 10px 32px; }
+  main section, .card { padding: 15px 14px; }
+  .card-head { gap: 10px; }
+  .alert-strip { flex-wrap: wrap; align-items: flex-start; }
+  .alert-strip-msg { white-space: normal; }
+  .dir-input-row { flex-direction: column; align-items: stretch; }
+  .prefix-input { flex-wrap: wrap; }
+  .prefix-tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .subnav, .adv-tabs { overflow-x: auto; flex-wrap: nowrap; -webkit-overflow-scrolling: touch; }
+  .subnav button, .adv-tabs button { flex-shrink: 0; }
+  .recent-compact-row { flex-wrap: wrap; gap: 6px; align-items: flex-start; }
+  .recent-compact-left { width: 100%; }
+  .recent-compact-right { width: 100%; justify-content: flex-start; }
+  .coverage-bar { flex-direction: column; align-items: flex-start; }
+  .log-header, .log-toolbar { flex-wrap: wrap; gap: 8px; }
+  .account-card-actions { flex-wrap: wrap; }
+  .update-modal { padding: 18px 16px; }
+  .update-modal-actions { justify-content: stretch; }
+  .update-modal-actions > * { flex: 1; text-align: center; }
+  .smtp-grid, .form-grid-2, .scope-cards, .adv-grid-2, .danger-grid { grid-template-columns: 1fr !important; }
 }
 
 /* Update checker & first-install folder authorization guide */

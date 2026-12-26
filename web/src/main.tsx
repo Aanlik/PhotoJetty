@@ -292,6 +292,21 @@ async function request(op: string, data?: object) {
   }
   return res.json();
 }
+function defaultNewTask(jpegPatchAvailable?: boolean): NewTaskDraft["task"] {
+  return {
+    display_name: "",
+    email: "",
+    folder: "",
+    region: "com",
+    videos: true,
+    advanced: {
+      keep_unicode_in_filenames: true,
+      live_photo_mov_filename_policy: "original",
+      ...(jpegPatchAvailable ? { preserve_original_jpeg_extension: true } : {}),
+    },
+  };
+}
+
 function Draft({
   s,
   refresh,
@@ -310,8 +325,7 @@ function Draft({
   save: (task: Task, v: string, schedule: Rule) => void;
 }) {
   const [task, set] = useState<NewTaskDraft["task"]>(
-    imported?.task ||
-      s.task || { display_name: "", email: "", folder: "", region: "com", videos: false },
+    imported?.task || s.task || defaultNewTask(s.jpegPatchAvailable),
   );
   const [showDirPicker, setShowDirPicker] = useState(false);
   const [dirPerm, setDirPerm] = useState<ArchivePermission | null>(null);
@@ -914,7 +928,7 @@ function App() {
   const [readback, setReadback] = useState<
     | { answer: "accepted" | "unknown" | "rejected"; id: string; stage: string }
     | { cancel: "accepted" | "unknown" | "ended"; id: string }
-    | { savedId?: string }
+    | { savedId?: string; baselineReset?: boolean }
     | { launch: "accepted" | "unknown" }
   >();
   const [answerHint, setAnswerHint] = useState("");
@@ -1189,7 +1203,10 @@ function App() {
         return;
       }
       if (saving) {
-        setReadback({ savedId: op === "task-add" ? response.id : selected });
+        setReadback({
+          savedId: op === "task-add" ? response.id : selected,
+          baselineReset: Boolean(response?.baseline_reset),
+        });
         return;
       }
       if (op === "storage-check") {
@@ -1552,6 +1569,11 @@ function App() {
                 : "任务列表"}
               ，不会重复提交。
             </p>
+            {"savedId" in readback && readback.baselineReset && (
+              <p className="status-note ok" style={{ marginTop: 8 }}>
+                检测到文件名或目录规则变更，已自动重置旧的同步删除基线，下次完整备份将按新规则重新建立基线。
+              </p>
+            )}
             <button className="light" onClick={() => retryRead((n) => n + 1)}>
               重新读取状态
             </button>
@@ -1728,7 +1750,7 @@ function App() {
                 select({
                   blank: true,
                   version: raw.version,
-                  task: { display_name: "", email: "", folder: "", region: "com", videos: false },
+                  task: defaultNewTask(s.jpegPatchAvailable),
                   schedule: { mode: "manual" },
                 });
                 setAccountEditor(true);
@@ -2263,7 +2285,7 @@ function App() {
                               select({
                                 blank: true,
                                 version: raw.version,
-                                task: { display_name: "", email: "", folder: "", region: "com", videos: false },
+                                task: defaultNewTask(s.jpegPatchAvailable),
                                 schedule: { mode: "manual" },
                               });
                               setAccountEditor(true);

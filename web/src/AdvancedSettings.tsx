@@ -376,6 +376,7 @@ export function AdvancedSettingsPanel({
                   />
                   <span>保留文件名中的 Unicode / 中文字符（--keep-unicode-in-filenames）</span>
                 </label>
+                <small style={{ marginTop: 4 }}>新建任务默认开启；若关闭，纯中文文件名会被清空成隐藏文件（如 .jpg）。</small>
               </div>
             </div>
 

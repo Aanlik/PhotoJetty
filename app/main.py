@@ -40,6 +40,63 @@ from .notice_api import notice_response
 from .volume import Volume, matches_mount, mount_id, storage_paths
 
 
+def _auto_delete_scope_key(task):
+    if task is None:
+        return None
+    adv = task.advanced
+    return (
+        task.identity,
+        getattr(task, 'archive_root', None) or 'default',
+        task_config.folder_key(task.folder),
+        bool(task.videos),
+        getattr(adv, 'library', None) if adv else None,
+        getattr(adv, 'archive_timezone', None) if adv else None,
+        getattr(adv, 'folder_structure', None) if adv else None,
+        getattr(adv, 'file_match_policy', None) if adv else None,
+        bool(getattr(adv, 'keep_unicode_in_filenames', False)) if adv else False,
+        getattr(adv, 'size', None) if adv else None,
+        bool(getattr(adv, 'force_size', False)) if adv else False,
+        getattr(adv, 'live_photo_size', None) if adv else None,
+        getattr(adv, 'live_photo_mov_filename_policy', None) if adv else None,
+        getattr(adv, 'align_raw', None) if adv else None,
+        bool(getattr(adv, 'skip_live_photos', False)) if adv else False,
+        bool(getattr(adv, 'xmp_sidecar', False)) if adv else False,
+        bool(getattr(adv, 'set_exif_datetime', False)) if adv else False,
+        getattr(adv, 'live_photo_directory', None) if adv else None,
+        getattr(adv, 'screenshot_directory', None) if adv else None,
+        getattr(adv, 'video_directory', None) if adv else None,
+    )
+
+
+def _reset_auto_delete_baseline(old_task, new_task, volume, state) -> bool:
+    """Safely remove .icloudpd-autodelete.json when the same account+folder changes scope."""
+    if old_task is None or new_task is None:
+        return False
+    if old_task.identity != new_task.identity:
+        return False
+    if (getattr(old_task, 'archive_root', None) or 'default') != (getattr(new_task, 'archive_root', None) or 'default'):
+        return False
+    if task_config.folder_key(old_task.folder) != task_config.folder_key(new_task.folder):
+        return False
+    if not (new_task.advanced and new_task.advanced.auto_delete):
+        return False
+    if _auto_delete_scope_key(old_task) == _auto_delete_scope_key(new_task):
+        return False
+    try:
+        active_volume = resolve_volume(getattr(new_task, 'archive_root', None), volume, state)
+        target_dir = active_volume.root / new_task.folder
+        if target_dir.is_symlink() or not target_dir.is_dir():
+            return False
+        manifest = target_dir / '.icloudpd-autodelete.json'
+        info = os.lstat(manifest)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        manifest.unlink()
+        return True
+    except OSError:
+        return False
+
+
 class UTCClock:
     @property
     def now(self):
@@ -721,8 +778,14 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                 elif op=='schedule-sync':
                     plans.retry_sync(data['version'])
                 elif op in ('save','task-add'):
+                    old_task = config.read().task if op == 'save' else None
                     key=catalog.save(plans,data,add=op=='task-add')
-                    return dict(id=key) if op=='task-add' else {}
+                    if op == 'task-add':
+                        return dict(id=key)
+                    baseline_reset = _reset_auto_delete_baseline(
+                        old_task, config.read().task, volume, runner.state
+                    )
+                    return {'baseline_reset': True} if baseline_reset else {}
                 elif op in ('start','manual'):
                     snap = config.read()
                     if not snap.task or snap.version != data['version']:
