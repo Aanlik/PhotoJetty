@@ -23,6 +23,7 @@ from .scheduler import check_destination, init_schedule, record_auth
 _RE_DOWNLOADING_COUNT = re.compile(r'\bDownloading\s+(\d+)\s+')
 _RE_DOWNLOADED = re.compile(r'\bDownloaded\s+')
 _RE_DELETED = re.compile(r'(?:^|\bINFO\s+)Deleted\s+')
+_RE_REBUILD_PROGRESS = re.compile(r'Baseline rebuild progress:\s*(\d+)/(\d+)\s*\(bound\s+(\d+)\)')
 _SESSION_DIR = re.compile(r'^[0-9a-f]{24}$')
 
 
@@ -47,6 +48,11 @@ def _observe_stats(job, message: str, level: str | None) -> None:
         stats['skipped'] += 1
     if _RE_DELETED.search(message):
         stats['deleted'] += 1
+    pm = _RE_REBUILD_PROGRESS.search(message)
+    if pm:
+        scanned, total, bound = int(pm.group(1)), int(pm.group(2)), int(pm.group(3))
+        pct = min(100, int(scanned * 100 / total)) if total > 0 else 100
+        job.progress = {'scanned': scanned, 'total': total, 'bound': bound, 'percent': pct}
     if 'consecutive previously downloaded' in message.lower():
         stats['early_stopped'] = True
     eff_level = level if level in ('info', 'warn', 'error') else classify_log_line(message)[0]
@@ -75,6 +81,8 @@ def build_run_summary(
         reasons.append('仅写入 XMP')
     elif action == 'list_names':
         reasons.append('仅列出文件名')
+    elif action == 'rebuild_baseline':
+        reasons.append('重建本地自动删除基线（不下载、不删除照片）')
     if not getattr(task, 'videos', True):
         reasons.append('仅静态照片（跳过视频与实况）')
     if adv is not None:
@@ -155,9 +163,13 @@ def build_run_summary(
         ):
             skipped = max(skipped, max(0, int(cloud_total) - downloaded))
     deleted = int(stats.get('deleted', 0))
-    if isinstance(engine_summary, dict) and 'files_deleted' in engine_summary:
-        deleted = max(deleted, int(engine_summary.get('files_deleted', 0)))
-    return {
+    rebuilt_bound = None
+    if isinstance(engine_summary, dict):
+        if 'files_deleted' in engine_summary:
+            deleted = max(deleted, int(engine_summary.get('files_deleted', 0)))
+        if 'rebuilt_bound' in engine_summary and action == 'rebuild_baseline':
+            rebuilt_bound = int(engine_summary.get('rebuilt_bound', 0))
+    result = {
         'scope': scope,
         'scope_label': scope_label,
         'scope_reasons': reasons,
@@ -171,6 +183,9 @@ def build_run_summary(
         'duration_sec': max(0, int(finished) - int(started)),
         'completed_traversal': scope != 'incomplete',
     }
+    if rebuilt_bound is not None:
+        result['rebuilt_bound'] = rebuilt_bound
+    return result
 
 
 def _decode_run(row) -> dict:
@@ -229,6 +244,7 @@ class Job:
         self.guard = lambda: None
         self.files = None
         self.engine_summary = None
+        self.progress = None
         self.stats = {
             'downloaded': 0,
             'skipped': 0,
@@ -427,7 +443,8 @@ class Runner:
                 return dict(id=self.current.id, action=self.current.action, stage=self.current.stage,
                             cancelling=self.current.cancelled, started=self.current.started,
                             task_id=self.current.task_id,
-                            account=self.current.account, region=self.current.region)
+                            account=self.current.account, region=self.current.region,
+                            progress=self.current.progress)
             return next(iter(self.history()), {})
 
     def linked(self, task):
@@ -458,7 +475,7 @@ class Runner:
             self.lock.release()
 
     def _start(self, task, action, claim, task_id=None):
-        if action not in ('auth', 'sample', 'backup', 'xmp_only', 'list_names'):
+        if action not in ('auth', 'sample', 'backup', 'xmp_only', 'list_names', 'rebuild_baseline'):
             raise ValueError
         with self.lock:
             if self.write_blocked:

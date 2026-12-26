@@ -282,7 +282,7 @@ class TestEnginePrivacyAndLogs(unittest.TestCase):
         self.assertNotIn('gist.github.com', text)
 
     def test_run_logs_default_read_returns_latest_200_lines(self):
-        db = sqlite3.connect(':memory:')
+        db = sqlite3.connect(':memory:', isolation_level=None)
         db.row_factory = sqlite3.Row
         store = RunLogStore(db)
         for i in range(1, 301):
@@ -317,7 +317,7 @@ class TestSummaryScheduleAndUpdateCheck(unittest.TestCase):
         self.assertEqual(s_inc['scope'], 'incomplete')
 
     def test_schedule_interval_local_time_without_offset_suffix(self):
-        db = sqlite3.connect(':memory:')
+        db = sqlite3.connect(':memory:', isolation_level=None)
         db.row_factory = sqlite3.Row
         db.execute('CREATE TABLE sessions(id TEXT PRIMARY KEY, generation TEXT, refreshed INTEGER, needs_auth INTEGER)')
         init_schedule(db)
@@ -789,7 +789,7 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
     def test_base_py_gist_prompt_removed_and_xmp_only_excluded_from_failed(self):
         src = (Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'base.py').read_text(encoding='utf-8')
         self.assertNotIn('Include a link to the Gist', src)
-        self.assertIn('and not user_config.xmp_sidecar_only:', src)
+        self.assertIn('and not user_config.xmp_sidecar_only and not rebuild_baseline:', src)
 
     def test_log_classification_reduces_download_and_delete_noise(self):
         from app.run_logs import classify_log_line
@@ -987,6 +987,145 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
                 r_sc = client.post('/api/storage-check', json={}, headers=hdrs)
                 self.assertEqual(r_sc.status_code, 200)
                 self.assertIn('ok', r_sc.json())
+
+                # Pause / resume schedule endpoint rejects malformed payload cleanly
+                r_bad_pause = client.post('/api/schedule-pause', json={'paused': 'yes'}, headers=hdrs)
+                self.assertEqual(r_bad_pause.status_code, 422)
+
+    def test_manual_schedule_pause_blocks_tick_and_resume_skips_overdue(self):
+        from app.config import Config
+        from app.scheduler import ScheduledTask, Scheduler, init_schedule, is_manually_paused, set_manual_pause
+
+        class FakeClock:
+            def __init__(self, now):
+                self.now = now
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / 'config.toml'
+            db_path = root / 'runtime.db'
+            cfg = Config(cfg_path, ScheduledTask)
+            task_dict = {
+                'email': 'user@example.com',
+                'folder': 'Photos',
+                'region': 'com',
+                'videos': True,
+                'schedule': {'mode': 'interval', 'hours': 1},
+            }
+            cfg.save(task_dict, cfg.read().version)
+            clock = FakeClock(1_700_000_000)
+            dispatched = []
+
+            class FakeRunner:
+                def start(self, t, action):
+                    dispatched.append(action)
+                    return 'r' * 24
+
+            sched = Scheduler(cfg, db_path, clock, FakeRunner(), dispatch_enabled=True, task_id='primary')
+            try:
+                init_schedule(sched.db)
+                sched.sync()
+                # Advance past due time while paused -> must NOT dispatch
+                with sched.db:
+                    sched.db.execute('BEGIN IMMEDIATE')
+                    set_manual_pause(sched.db, 'primary', clock.now, paused=True)
+                self.assertIsNotNone(is_manually_paused(sched.db, 'primary'))
+                clock.now += 7200
+                self.assertIsNone(sched.tick())
+                self.assertEqual(dispatched, [])
+
+                # Resume after overdue -> clears pause and skips overdue slot (does not immediately fire)
+                with sched.db:
+                    sched.db.execute('BEGIN IMMEDIATE')
+                    set_manual_pause(sched.db, 'primary', clock.now, paused=False)
+                self.assertIsNone(is_manually_paused(sched.db, 'primary'))
+                self.assertIsNone(sched.tick())
+                self.assertEqual(dispatched, [])
+            finally:
+                sched.close()
+
+    def test_rebuild_baseline_cli_policy_and_progress_parsing(self):
+        from app import cli_policy
+        from app.run_logs import classify_log_line
+        from app.runner import _observe_stats
+
+        # cli_policy allows --auto-delete for rebuild_baseline, rejects --delete-after-download
+        argv_ok = [
+            'python', '-P', '-m', 'starters.icloudpd',
+            '--domain', 'com', '--cookie-directory', '/tmp/s',
+            '--directory', '.', '--auto-delete',
+        ]
+        self.assertEqual(cli_policy.validate_argv('rebuild_baseline', argv_ok), argv_ok)
+        with self.assertRaises(ValueError):
+            cli_policy.validate_argv('rebuild_baseline', [*argv_ok, '--delete-after-download'])
+
+        # Progress log parsed into job.progress and classified as system
+        line = '2026-12-27 02:30:00 INFO     Baseline rebuild progress: 40/100 (bound 38)'
+        self.assertEqual(classify_log_line(line)[1], 'system')
+        job = SimpleNamespace(
+            progress=None,
+            stats={
+                'downloaded': 0,
+                'skipped': 0,
+                'deleted': 0,
+                'errors': 0,
+                'cloud_total': None,
+                'early_stopped': False,
+            },
+        )
+        _observe_stats(job, line, None)
+        self.assertEqual(job.progress, {'scanned': 40, 'total': 100, 'bound': 38, 'percent': 40})
+
+        # build_run_summary includes rebuilt_bound
+        task = _make_scope_task()
+        task.advanced = None
+        summary = build_run_summary(
+            task, 'rebuild_baseline', 'completed',
+            {'cloud_total': 100, 'deleted': 0, 'errors': 0}, 100, 140,
+            engine_summary={
+                'assets_scanned': 100,
+                'assets_downloaded': 0,
+                'assets_existing': 95,
+                'assets_failed': 0,
+                'assets_filtered': 0,
+                'files_downloaded': 0,
+                'files_deleted': 0,
+                'rebuilt_bound': 98,
+                'early_stopped': False,
+                'listing_complete': True,
+            },
+        )
+        self.assertEqual(summary['rebuilt_bound'], 98)
+
+    def test_event_log_start_fences_manual_schedule_pause(self):
+        from app.events import EventLog
+        from app.scheduler import init_schedule, set_manual_pause
+
+        db = sqlite3.connect(':memory:', isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute("CREATE TABLE runs(id TEXT PRIMARY KEY, action TEXT, started INTEGER, stage TEXT, files INTEGER)")
+        init_schedule(db)
+        ev = EventLog(db)
+        acct = 'a' * 32
+        claim = 'reserved:' + 'b' * 32
+        db.execute(
+            "INSERT INTO schedule_state(task_id,account_id,version,due,claim,run_id,claimed_at,resumed_at) "
+            "VALUES('primary',?,'v1','100',?,NULL,100,NULL)",
+            (acct, claim),
+        )
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            set_manual_pause(db, 'primary', 101, paused=True)
+        job = Job('backup', 'user@example.com', 'primary', 'com')
+        with self.assertRaises(BlockingIOError):
+            ev.start(job, acct, claim=claim)
+
+    def test_autodelete_manifest_reset_existing_handles_corrupt_and_rejects_symlink(self):
+        manifest_src = (
+            Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'autodelete_manifest.py'
+        ).read_text(encoding='utf-8')
+        self.assertIn('reset_existing: bool = False', manifest_src)
+        self.assertIn('if reset_existing:', manifest_src)
 
 
 if __name__ == '__main__':

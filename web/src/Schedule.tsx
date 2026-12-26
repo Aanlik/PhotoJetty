@@ -8,6 +8,8 @@ export type Plan = {
   auth: "paused" | "unverified" | "verified";
   pending: boolean;
   sync_required?: boolean;
+  manual_paused?: boolean;
+  manual_paused_since?: number | null;
   pending_status?: "reserved" | "running" | "reconciling" | "unknown" | null;
   next: string | null;
   overdue: boolean;
@@ -120,7 +122,9 @@ export function PlanSummary({ plan }: { plan: Plan }) {
           </>
         )
       )}
-      {plan.auth === "paused" ? (
+      {plan.manual_paused ? (
+        <p role="status">运行计划已手动暂停，恢复后按新周期运行（不补跑）。</p>
+      ) : plan.auth === "paused" ? (
         <p>认证已暂停，请重新验证账号。恢复后不补跑。</p>
       ) : (
         plan.auth === "unverified" && <p>账号尚未验证</p>

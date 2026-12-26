@@ -7,7 +7,10 @@ import sqlite3
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import Conflict, Invalid, Task, folder_key, task_folders
-from .scheduler import Fixed, Interval, Manual, ScheduledTask, Scheduler
+from .scheduler import (
+    Fixed, Interval, Manual, ScheduledTask, Scheduler,
+    is_manually_paused, set_manual_pause,
+)
 
 
 class ScheduleSyncFailed(Exception):
@@ -116,6 +119,11 @@ class ScheduleAdmin:
                 raise Conflict
             self._sync()
 
+    def set_paused(self, paused: bool) -> bool:
+        with self.config.lock, self.runner.db:
+            self.runner.db.execute('BEGIN IMMEDIATE')
+            return set_manual_pause(self.runner.db, self.task_id, self.clock.now, paused=paused)
+
     def _sync(self):
         with closing(Scheduler(self.config,self.path,self.clock,self.runner,task_id=self.task_id)) as scheduler:
             scheduler.sync()
@@ -179,7 +187,10 @@ class ScheduleAdmin:
                 label=datetime.fromtimestamp(due,ZoneInfo(zone)).strftime('%Y-%m-%d %H:%M:%S')
             except (OverflowError,OSError,ValueError):
                 label='超出日历显示范围'
+        manual_since = None if adding else is_manually_paused(db, self.task_id)
         return dict(rule=form(rule),timezone=zone,auth=auth,pending=pending,pending_status=pending_status,
                     sync_required=sync_required,
+                    manual_paused=manual_since is not None,
+                    manual_paused_since=manual_since,
                     due=str(due) if due is not None else None,next=label,
                     overdue=due is not None and due<=self.clock.now,dispatch_enabled=False)

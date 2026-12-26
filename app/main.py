@@ -759,6 +759,19 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                 return await event_stream(runner, data, lambda: admin.valid(token))
             if op in ('events','events-export'):
                 return await asyncio.to_thread(event_response, runner, data, op=='events-export')
+            if op == 'schedule-pause':
+                if not isinstance(data, dict) or data.keys() - {'task_id', 'paused'} or 'paused' not in data:
+                    raise ValueError
+                paused = data['paused']
+                tid = data.get('task_id', 'primary')
+                if not isinstance(paused, bool) or not isinstance(tid, str):
+                    raise ValueError
+                plans = catalog.lookup(tid)
+                with runner.lock:
+                    if not plans.config.read().task:
+                        raise Conflict
+                    state_paused = plans.set_paused(paused)
+                return {'paused': state_paused}
             notice_id=None
             if op=='start' and isinstance(data,dict) and 'notice_id' in data:
                 notice_id=data.pop('notice_id')
@@ -852,7 +865,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         action = 'backup'
                     else:
                         action = data['action']
-                        if action not in ('auth','sample','xmp_only','list_names'):
+                        if action not in ('auth','sample','xmp_only','list_names','rebuild_baseline'):
                             raise HTTPException(403)
                     # A replaced session can invalidate the link without changing the TOML.
                     if notice_id is not None:

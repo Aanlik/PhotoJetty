@@ -179,6 +179,14 @@ _ACTION_SPECS: dict[str, dict[str, frozenset[str] | bool | str]] = {
             _MEDIA_USER - frozenset({'--until-found', '--set-exif-datetime'})
         ) | frozenset({'--only-print-filenames'}),
     },
+    'rebuild_baseline': {
+        'module': 'starters.icloudpd',
+        'allow_scheduled': False,
+        'required': frozenset({'--auto-delete'}),
+        'allowed': _COMMON_BACKEND | (
+            _MEDIA_USER - frozenset({'--until-found', '--set-exif-datetime'})
+        ) | frozenset({'--auto-delete'}),
+    },
 }
 
 
@@ -214,7 +222,11 @@ def validate_argv(
             raise ValueError(f'inline option assignment forbidden: {token!r}')
         if token in FORBIDDEN_OPTIONS:
             raise ValueError(f'forbidden option: {token}')
-        if token in DESTRUCTIVE_USER_OPTIONS and not destructive_ok:
+        if (
+            token in DESTRUCTIVE_USER_OPTIONS
+            and not destructive_ok
+            and not (action == 'rebuild_baseline' and token == '--auto-delete')
+        ):
             raise ValueError(f'destructive option not enabled: {token}')
         if token not in ALL_OFFICIAL_OPTIONS and token not in FORK_OPTIONS:
             raise ValueError(f'unknown option: {token}')

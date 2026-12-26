@@ -29,8 +29,9 @@ def _advanced_args(task, action):
         if adv.adp_web_access:
             out.append('--adp-web-access')
         return out
-    if action in ('xmp_only', 'list_names') and (adv.until_found is not None or adv.set_exif_datetime):
-        raise ValueError('incompatible media options')
+    if action in ('xmp_only', 'list_names', 'rebuild_baseline') and (adv.until_found is not None or adv.set_exif_datetime):
+        if action != 'rebuild_baseline':
+            raise ValueError('incompatible media options')
     if adv.adp_web_access:
         out.append('--adp-web-access')
     if adv.size is not None:
@@ -49,7 +50,7 @@ def _advanced_args(task, action):
         out.append('--skip-screenshots')
     if adv.xmp_sidecar:
         out.append('--xmp-sidecar')
-    if adv.set_exif_datetime and action not in ('xmp_only', 'list_names'):
+    if adv.set_exif_datetime and action not in ('xmp_only', 'list_names', 'rebuild_baseline'):
         out.append('--set-exif-datetime')
     if adv.keep_unicode_in_filenames:
         out.append('--keep-unicode-in-filenames')
@@ -59,7 +60,7 @@ def _advanced_args(task, action):
         out.extend(['--exclude-filename', pattern])
     if action == 'backup' and adv.recent is not None:
         out.extend(['--recent', str(adv.recent)])
-    if adv.until_found is not None and action not in ('xmp_only', 'list_names'):
+    if adv.until_found is not None and action not in ('xmp_only', 'list_names', 'rebuild_baseline'):
         out.extend(['--until-found', str(adv.until_found)])
     if adv.use_os_locale:
         out.append('--use-os-locale')
@@ -93,7 +94,7 @@ def _advanced_args(task, action):
             out.append('--delete-list-allow-undated')
         if adv.delete_list_max is not None:
             out.extend(['--delete-list-max', str(adv.delete_list_max)])
-    if action in ('backup', 'xmp_only'):
+    if action in ('backup', 'xmp_only', 'rebuild_baseline'):
         for attr, flag in (
             ('live_photo_directory', '--live-photo-directory'),
             ('screenshot_directory', '--screenshot-directory'),
@@ -144,7 +145,7 @@ def command(task, action, session):
         args.append('--auth-only')
         args.extend(_advanced_args(task, action))
         return cli_policy.validate_argv(action, args)
-    if action not in ('backup','sample','xmp_only','list_names'):
+    if action not in ('backup','sample','xmp_only','list_names','rebuild_baseline'):
         raise ValueError
     adv = task.advanced
     file_match = (adv.file_match_policy if adv and adv.file_match_policy else 'name-size-dedup-with-suffix')
@@ -161,6 +162,8 @@ def command(task, action, session):
         args.append('--xmp-sidecar-only')
     elif action == 'list_names':
         args.append('--only-print-filenames')
+    elif action == 'rebuild_baseline':
+        args.append('--auto-delete')
     return cli_policy.validate_argv(
         action,
         args,
@@ -214,7 +217,7 @@ def exchange(proc, task, action, job, report=None, *, timeout=None):
         streams[report] = b''
     evidence = b''
     limit = {'verify':60,'auth':360,'sample':600,'backup':86400,
-             'xmp_only':3600,'list_names':600}[action]
+             'xmp_only':3600,'list_names':600,'rebuild_baseline':14400}[action]
     deadline = time.monotonic() + (limit if timeout is None else min(limit, timeout))
     asked = set()
     result = bytearray()
@@ -342,13 +345,15 @@ def execute(task, action, session, job, folder):
             pass_fds = (writer,)
             env['PHOTOJETTY_RETRY_FD'] = str(writer)
         summary_file = None
-        if action in ('backup', 'sample', 'xmp_only') and session is not None:
+        if action in ('backup', 'sample', 'xmp_only', 'rebuild_baseline') and session is not None:
             summary_file = Path(session) / '.photojetty-summary.json'
             try:
                 summary_file.unlink(missing_ok=True)
             except OSError:
                 pass
             env['PHOTOJETTY_SUMMARY_PATH'] = str(summary_file)
+        if action == 'rebuild_baseline':
+            env['PHOTOJETTY_REBUILD_BASELINE'] = '1'
         proc = stack.enter_context(subprocess.Popen(
             args, cwd=folder or session, start_new_session=True, env=env, pass_fds=pass_fds,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

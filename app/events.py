@@ -8,7 +8,7 @@ TERMINAL = frozenset({
 })
 PHASES = frozenset({
     'auth_exited','session_valid','sample_exited','backup_exited',
-    'xmp_only_exited','list_names_exited',
+    'xmp_only_exited','list_names_exited','rebuild_baseline_exited',
     'engine_nonzero','stream_exhausted',
     'await_password','await_code',
 })
@@ -67,6 +67,7 @@ class EventLog:
                     UPDATE schedule_state SET run_id=?
                     WHERE claim=? AND account_id=? AND run_id IS NULL AND resumed_at IS NULL
                     AND NOT EXISTS (SELECT 1 FROM schedule_pause WHERE account_id=?)
+                    AND NOT EXISTS (SELECT 1 FROM schedule_manual_pause WHERE task_id=schedule_state.task_id)
                 """,(job.id,claim,account_id,account_id))
                 if bound.rowcount != 1:
                     raise BlockingIOError

@@ -109,7 +109,27 @@ def init_schedule(db):
                 seq INTEGER PRIMARY KEY, task_id TEXT NOT NULL, at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS schedule_pause(
                 account_id TEXT PRIMARY KEY, since INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS schedule_manual_pause(
+                task_id TEXT PRIMARY KEY, since INTEGER NOT NULL);
         """)
+
+
+def is_manually_paused(db, task_id: str) -> int | None:
+    row = db.execute('SELECT since FROM schedule_manual_pause WHERE task_id=?', (task_id,)).fetchone()
+    return int(row[0]) if row else None
+
+
+def set_manual_pause(db, task_id: str, now: int, *, paused: bool) -> bool:
+    """Caller holds a write transaction; resuming skips overdue slots."""
+    if paused:
+        db.execute('INSERT OR IGNORE INTO schedule_manual_pause VALUES(?,?)', (task_id, now))
+        return True
+    if db.execute('DELETE FROM schedule_manual_pause WHERE task_id=?', (task_id,)).rowcount:
+        db.execute("""INSERT INTO schedule_prior_resume(task_id,at)
+                      SELECT task_id,resumed_at FROM schedule_state
+                      WHERE task_id=? AND resumed_at IS NOT NULL""", (task_id,))
+        db.execute('UPDATE schedule_state SET resumed_at=? WHERE task_id=?', (now, task_id))
+    return False
 
 
 def record_auth(db, account, now, *, verified):
@@ -230,6 +250,9 @@ class Scheduler:
             if self.db.execute('SELECT 1 FROM schedule_pause WHERE account_id=?',
                                (snap.task.identity,)).fetchone():
                 return None
+            if self.db.execute('SELECT 1 FROM schedule_manual_pause WHERE task_id=?',
+                               (self.task_id,)).fetchone():
+                return None
             claim = ('reserved:' if self._durable else '') + secrets.token_hex(16)
             self.db.execute('UPDATE schedule_state SET claim=?,claimed_at=? WHERE task_id=?',
                             (claim,now,self.task_id))
@@ -240,6 +263,8 @@ class Scheduler:
             if (not current or current['claim'] != claim or self.config.read().version != snap.version or
                     self.db.execute('SELECT 1 FROM schedule_pause WHERE account_id=?',
                                     (snap.task.identity,)).fetchone() or
+                    self.db.execute('SELECT 1 FROM schedule_manual_pause WHERE task_id=?',
+                                    (self.task_id,)).fetchone() or
                     current['resumed_at'] is not None):
                 self._release(claim)
                 return None

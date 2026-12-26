@@ -63,6 +63,8 @@ def classify_log_line(text: str) -> tuple[str, str]:
         or 'have been downloaded' in low
         or 'processing manifest-owned files' in low
         or 'consecutive previously downloaded' in low
+        or 'baseline rebuild' in low
+        or 'rebuilding local auto-delete baseline' in low
     ):
         return 'info', 'system'
     if any(k in low for k in ('already exists', 'skipping', 'skipped', 'deduplicated', '跳过', '已存在', '未变化')):

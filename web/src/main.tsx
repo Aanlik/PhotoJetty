@@ -100,6 +100,12 @@ type Run = {
   started: number;
   files: number | null;
   summary?: RunSummary | null;
+  progress?: {
+    scanned: number;
+    total: number;
+    bound: number;
+    percent: number;
+  } | null;
 };
 type State = {
   id?: string;
@@ -1732,8 +1738,15 @@ function App() {
                       ? "列出预计下载文件名"
                       : job.action === "xmp_only"
                         ? "仅写入 XMP"
-                        : "小批试备份"}
+                        : job.action === "rebuild_baseline"
+                          ? "重建本地基线"
+                          : "小批试备份"}
                 …{" "}
+                {job.progress && job.progress.total > 0 && (
+                  <span style={{ marginRight: 8 }}>
+                    {job.progress.scanned}/{job.progress.total}（{job.progress.percent}% · 已绑定 {job.progress.bound}）
+                  </span>
+                )}
                 <button
                   className="light"
                   disabled={busy}
@@ -1839,7 +1852,9 @@ function App() {
                     ? "列出文件名"
                     : action === "xmp_only"
                       ? "仅写 XMP"
-                      : "试备份";
+                      : action === "rebuild_baseline"
+                        ? "重建基线"
+                        : "试备份";
             const planLabel = (plan?: Plan | null) => {
               const r = plan?.rule;
               if (!r || r.mode === "manual") return "仅手动触发";
@@ -1924,14 +1939,23 @@ function App() {
                         let metaText = "尚未执行过备份";
                         if (taskActive && job) {
                           const elapsed = Math.max(0, Math.round(Date.now() / 1000 - job.started));
-                          metaText = job.cancelling
-                            ? "正在中止，等待进程退出…"
-                            : `已启动 ${elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒`} · 正在同步并跳过已有文件`;
+                          if (job.cancelling) {
+                            metaText = "正在中止，等待进程退出…";
+                          } else if (job.action === "rebuild_baseline" && job.progress && job.progress.total > 0) {
+                            metaText = `已扫描 ${job.progress.scanned} / ${job.progress.total}（${job.progress.percent}%）· 已绑定 ${job.progress.bound} 个文件`;
+                          } else if (job.action === "rebuild_baseline") {
+                            metaText = `已启动 ${elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒`} · 正在扫描云端图库并重建基线…`;
+                          } else {
+                            metaText = `已启动 ${elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒`} · 正在同步并跳过已有文件`;
+                          }
                         } else if (last?.summary) {
-                          const parts = [
-                            `上次新下载 ${last.summary.downloaded}`,
-                            `跳过 ${last.summary.skipped}`,
-                          ];
+                          const parts =
+                            last.action === "rebuild_baseline"
+                              ? [`上次重建基线：已绑定 ${last.summary.rebuilt_bound ?? 0} 个文件`]
+                              : [
+                                  `上次新下载 ${last.summary.downloaded}`,
+                                  `跳过 ${last.summary.skipped}`,
+                                ];
                           if (last.summary.duration_sec > 0) {
                             parts.push(
                               last.summary.duration_sec < 60
@@ -1949,6 +1973,9 @@ function App() {
                               <div className="task-hero-title">
                                 <strong>{title}</strong>
                                 <span className={`pill ${authTone}`}>{authText}</span>
+                                {item.schedule?.manual_paused && item.schedule.rule.mode !== "manual" && (
+                                  <span className="pill warn">计划已暂停</span>
+                                )}
                                 {!storeInfo.ok && <span className="pill bad">目录异常</span>}
                                 {taskActive && job ? (
                                   <span className="pill info">
@@ -1958,7 +1985,9 @@ function App() {
                                         ? "验证中"
                                         : job.action === "sample"
                                           ? "试备份中"
-                                          : "正在备份…"}
+                                          : job.action === "rebuild_baseline"
+                                            ? "重建基线中"
+                                            : "正在备份…"}
                                   </span>
                                 ) : resumable ? (
                                   <span className="pill warn">可继续备份</span>
@@ -1975,15 +2004,32 @@ function App() {
                               <div className="task-hero-sub">{t.email} · {storeInfo.fullPath}</div>
                               <div className="task-hero-plan">
                                 <Clock size={12} />
-                                <span>运行计划：{planLabel(item.schedule)}</span>
-                                {item.schedule?.next && item.schedule.rule.mode !== "manual" && (
-                                  <span className="task-hero-next"> · 下次 {item.schedule.next}</span>
+                                {item.schedule?.manual_paused && item.schedule.rule.mode !== "manual" ? (
+                                  <span>运行计划：已暂停（原计划：{planLabel(item.schedule)}）</span>
+                                ) : (
+                                  <>
+                                    <span>运行计划：{planLabel(item.schedule)}</span>
+                                    {item.schedule?.next && item.schedule.rule.mode !== "manual" && (
+                                      <span className="task-hero-next"> · 下次 {item.schedule.next}</span>
+                                    )}
+                                  </>
                                 )}
                               </div>
                               <div className="task-hero-meta">{metaText}</div>
                               {taskActive && job && !job.cancelling && (
                                 <div className="task-progress-bar">
-                                  <div className="task-progress-bar-fill" />
+                                  <div
+                                    className={
+                                      job.progress && job.progress.total > 0
+                                        ? "task-progress-bar-fill determinate"
+                                        : "task-progress-bar-fill"
+                                    }
+                                    style={
+                                      job.progress && job.progress.total > 0
+                                        ? { width: `${job.progress.percent}%` }
+                                        : undefined
+                                    }
+                                  />
                                 </div>
                               )}
                             </div>
@@ -2051,6 +2097,21 @@ function App() {
                                       onClick={() => void dismissRun(last.id)}
                                     >
                                       取消
+                                    </button>
+                                  )}
+                                  {item.schedule && item.schedule.rule.mode !== "manual" && (
+                                    <button
+                                      type="button"
+                                      className="btn-ghost btn-sm"
+                                      disabled={busy || s.writeBlocked}
+                                      onClick={() =>
+                                        act("schedule-pause", {
+                                          task_id: id,
+                                          paused: !item.schedule?.manual_paused,
+                                        })
+                                      }
+                                    >
+                                      {item.schedule.manual_paused ? "恢复计划" : "暂停计划"}
                                     </button>
                                   )}
                                 </>
@@ -2392,6 +2453,26 @@ function App() {
                                     试备份
                                   </button>
                                 )}
+                                {item.linked && (
+                                  <button
+                                    type="button"
+                                    className="btn-ghost btn-sm"
+                                    title="重新扫描云端图库并将本地已有文件重新绑定至自动删除基线（不下载、不删除照片）"
+                                    disabled={s.writeBlocked || !taskStorageInfo(s, t).ok || busy || !!job}
+                                    onClick={() => {
+                                      if (
+                                        window.confirm(
+                                          `「重建本地基线」会扫描 iCloud 图库，并将「${t.folder}」中已存在的匹配文件重新登记到 .icloudpd-autodelete.json。\n\n此操作不会下载新照片，也不会删除任何本地或云端照片。\n\n确定开始重建基线吗？`,
+                                        )
+                                      ) {
+                                        choose(id);
+                                        act("start", { action: "rebuild_baseline", version: item.version, task_id: id });
+                                      }
+                                    }}
+                                  >
+                                    重建基线
+                                  </button>
+                                )}
                                 {item.linked && s.manual && (
                                   <button
                                     type="button"
@@ -2507,6 +2588,22 @@ function App() {
                     {s.schedule && (
                       <section className="card">
                         <PlanSummary plan={s.schedule} />
+                        {s.schedule.rule.mode !== "manual" && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            style={{ marginTop: 8, marginRight: 8 }}
+                            disabled={busy || s.writeBlocked}
+                            onClick={() =>
+                              act("schedule-pause", {
+                                task_id: selected,
+                                paused: !s.schedule?.manual_paused,
+                              })
+                            }
+                          >
+                            {s.schedule.manual_paused ? "恢复备份计划" : "暂停备份计划"}
+                          </button>
+                        )}
                         {s.schedule.sync_required && (
                           <button
                             disabled={busy || !!job || s.writeBlocked}

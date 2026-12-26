@@ -75,17 +75,26 @@ class AutoDeleteManifest:
         *,
         additional_roots: Iterable[Path],
         temp_suffix: str,
+        reset_existing: bool = False,
     ) -> "AutoDeleteManifest":
         manifest = cls(root, scope, additional_roots=additional_roots, temp_suffix=temp_suffix)
         try:
             manifest._lock_destinations(dry_run)
-            manifest._read()
-            if not dry_run and manifest._xmp_log.exists():
-                # Compact recovered fingerprints under the lock, without recording a scan.
-                if manifest.has_previous_generation:
-                    manifest.save()
-                else:
+            if reset_existing:
+                if manifest.path.is_symlink():
+                    raise ValueError("manifest must not be a symbolic link")
+                if manifest._xmp_log.is_symlink():
+                    raise ValueError("XMP recovery log must not be a symbolic link")
+                if not dry_run and manifest._xmp_log.exists():
                     manifest._xmp_log.unlink()
+            else:
+                manifest._read()
+                if not dry_run and manifest._xmp_log.exists():
+                    # Compact recovered fingerprints under the lock, without recording a scan.
+                    if manifest.has_previous_generation:
+                        manifest.save()
+                    else:
+                        manifest._xmp_log.unlink()
         except BaseException:
             manifest.close()
             raise
@@ -223,6 +232,16 @@ class AutoDeleteManifest:
     @property
     def has_previous_generation(self) -> bool:
         return self.previous_active_ids is not None
+
+    def reset_for_rebuild(self) -> None:
+        self.generation = 0
+        self.previous_active_ids = None
+        self.active_ids = set()
+        self.absent_since = {}
+        self.protected_ids = set()
+        self.files = {}
+        self.pending_deletions = set()
+        self.invalidate_ownership()
 
     def is_tracked_path(self, asset_id: str, path: str) -> bool:
         try:

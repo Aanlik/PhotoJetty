@@ -11,6 +11,7 @@ export type RunSummary = {
   files_downloaded?: number;
   skipped: number;
   failed_assets?: number;
+  rebuilt_bound?: number;
   deleted: number;
   errors: number;
   duration_sec: number;

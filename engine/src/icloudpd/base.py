@@ -678,6 +678,8 @@ def load_auto_delete_manifest(
     global_config: GlobalConfig,
     user_config: UserConfig,
     library_object: PhotoLibrary,
+    *,
+    reset_existing: bool = False,
 ) -> AutoDeleteManifest | None:
     """Filtered runs keep downloading without reading or advancing deletion state."""
     if not user_config.auto_delete:
@@ -720,6 +722,7 @@ def load_auto_delete_manifest(
                 if directory is not None
             ),
             temp_suffix=user_config.temp_suffix,
+            reset_existing=reset_existing,
         )
     except AutoDeleteLockError:
         raise
@@ -958,6 +961,7 @@ def download_builder(
     auto_delete_manifest: AutoDeleteManifest | None = None,
     auto_delete_requested: bool = False,
     preserve_original_jpeg_extension: bool = False,
+    skip_downloads: bool = False,
 ) -> DownloadResult:
     """Download files, or inspect their selected paths without writing or fetching media."""
 
@@ -1114,7 +1118,9 @@ def download_builder(
         if not file_exists and not inspect_only:
             found_missing = True
             counter.reset()
-            if xmp_sidecar_only:
+            if skip_downloads:
+                present = False
+            elif xmp_sidecar_only:
                 # only the sidecar is written; without the media file the asset is not kept locally
                 present = False
             elif only_print_filenames:
@@ -1164,7 +1170,7 @@ def download_builder(
                         created_paths.append(download_path)
                         activity_log.record_download(download_path)
 
-        if xmp_sidecar and not only_print_filenames:
+        if xmp_sidecar and not only_print_filenames and not skip_downloads:
             expected_paths.append(download_path + ".xmp")
             if not inspect_only:
                 if xmp_sidecar_only and not dry_run:
@@ -1267,28 +1273,31 @@ def download_builder(
                         found_existing = True
                         logger.debug("%s already exists", truncate_middle(lp_download_path, 96))
                 if not lp_file_exists and not inspect_only:
-                    found_missing = True
-                    counter.reset()
-                    truncated_path = truncate_middle(lp_download_path, 96)
-                    logger.debug("Downloading %s...", truncated_path)
-                    download_result = download.download_media(
-                        logger,
-                        dry_run,
-                        icloud,
-                        photo,
-                        lp_download_path,
-                        version,
-                        lp_size,
-                        filename_builder,
-                        temp_suffix,
-                    )
-                    downloaded_any = downloaded_any or download_result
-                    present = present and download_result
-                    if download_result:
-                        logger.info("Downloaded %s", truncated_path)
-                        if not dry_run:
-                            created_paths.append(lp_download_path)
-                            activity_log.record_download(lp_download_path)
+                    if skip_downloads:
+                        present = False
+                    else:
+                        found_missing = True
+                        counter.reset()
+                        truncated_path = truncate_middle(lp_download_path, 96)
+                        logger.debug("Downloading %s...", truncated_path)
+                        download_result = download.download_media(
+                            logger,
+                            dry_run,
+                            icloud,
+                            photo,
+                            lp_download_path,
+                            version,
+                            lp_size,
+                            filename_builder,
+                            temp_suffix,
+                        )
+                        downloaded_any = downloaded_any or download_result
+                        present = present and download_result
+                        if download_result:
+                            logger.info("Downloaded %s", truncated_path)
+                            if not dry_run:
+                                created_paths.append(lp_download_path)
+                                activity_log.record_download(lp_download_path)
                 expected_paths.append(lp_download_path)
         elif any(isinstance(size, LivePhotoVersionSize) for size in photo_versions_with_policy):
             # a live photo without the requested video size: the video is not kept locally
@@ -1826,6 +1835,7 @@ def core_single_run(
         or not sys.stdout.isatty()
     )
     listing_incomplete = False
+    rebuild_baseline = os.environ.get("PHOTOJETTY_REBUILD_BASELINE") == "1"
     summary_path = os.environ.get("PHOTOJETTY_SUMMARY_PATH")
     summary_stats: dict[str, Any] = {
         "assets_scanned": 0,
@@ -1835,6 +1845,7 @@ def core_single_run(
         "assets_filtered": 0,
         "files_downloaded": 0,
         "files_deleted": 0,
+        "rebuilt_bound": 0,
         "early_stopped": False,
     }
     retry_fd = _stream_retry_fd(global_config, user_config)
@@ -1848,6 +1859,7 @@ def core_single_run(
             "assets_filtered": 0,
             "files_downloaded": 0,
             "files_deleted": 0,
+            "rebuilt_bound": 0,
             "early_stopped": False,
         }
         auto_delete_manifest: AutoDeleteManifest | None = None
@@ -1948,10 +1960,25 @@ def core_single_run(
 
                     directory = os.path.normpath(user_config.directory)
                     auto_delete_manifest = load_auto_delete_manifest(
-                        logger, global_config, user_config, library_object
+                        logger,
+                        global_config,
+                        user_config,
+                        library_object,
+                        reset_existing=rebuild_baseline,
                     )
+                    if rebuild_baseline:
+                        if auto_delete_manifest is None:
+                            logger.error(
+                                "Cannot rebuild baseline: task has filters or incompatible settings that disable auto-delete baseline"
+                            )
+                            return 1
+                        auto_delete_manifest.reset_for_rebuild()
+                        logger.info("Rebuilding local auto-delete baseline (no downloads or deletions)...")
                     auto_delete_complete = True
                     auto_delete_seen: dict[str, str] = {}
+                    rebuilt_scanned = 0
+                    rebuilt_bound = 0
+                    rebuild_saved = False
 
                     if user_config.prune_orphans:
                         if library_object.library_type != "shared":
@@ -2093,6 +2120,7 @@ def core_single_run(
                             archive(downloader, library_object) if archive is not None else downloader,
                             icloud,
                             auto_delete_manifest=auto_delete_manifest,
+                            **({"skip_downloads": True} if rebuild_baseline else {}),
                         )
 
                         for item in photos_bar:
@@ -2123,7 +2151,7 @@ def core_single_run(
                                     )
                                 elif download_result.present:
                                     summary_stats["assets_existing"] += 1
-                                elif not global_config.only_print_filenames and not user_config.xmp_sidecar_only:
+                                elif not global_config.only_print_filenames and not user_config.xmp_sidecar_only and not rebuild_baseline:
                                     summary_stats["assets_failed"] += 1
                                 if auto_delete_manifest is not None and auto_delete_complete:
                                     try:
@@ -2141,25 +2169,51 @@ def core_single_run(
                                                 "invalid, duplicate or skipped iCloud asset"
                                             )
                                         auto_delete_seen[record_id] = asset_id
-                                        created_set = set(download_result.created_paths)
-                                        auto_delete_manifest.record_active(
-                                            asset_id,
-                                            [
+                                        if rebuild_baseline:
+                                            matched_paths = [
                                                 path
                                                 for path in download_result.expected_paths
                                                 if os.path.isfile(path)
-                                                and (
-                                                    path in created_set
-                                                    or auto_delete_manifest.is_tracked_path(
-                                                        asset_id, path
+                                            ]
+                                            auto_delete_manifest.record_active(
+                                                asset_id, matched_paths
+                                            )
+                                            rebuilt_bound += len(matched_paths)
+                                            summary_stats["rebuilt_bound"] = rebuilt_bound
+                                        else:
+                                            created_set = set(download_result.created_paths)
+                                            auto_delete_manifest.record_active(
+                                                asset_id,
+                                                [
+                                                    path
+                                                    for path in download_result.expected_paths
+                                                    if os.path.isfile(path)
+                                                    and (
+                                                        path in created_set
+                                                        or auto_delete_manifest.is_tracked_path(
+                                                            asset_id, path
+                                                        )
                                                     )
-                                                )
-                                            ],
-                                        )
+                                                ],
+                                            )
                                     except (OSError, ValueError, KeyError) as error:
                                         logger.warning("Skipping auto-delete: %s", error)
                                         logger.debug("Auto-delete tracking failed", exc_info=True)
                                         auto_delete_complete = False
+                                if rebuild_baseline:
+                                    rebuilt_scanned += 1
+                                    total_for_log = photos_count or rebuilt_scanned
+                                    if (
+                                        rebuilt_scanned == 1
+                                        or rebuilt_scanned % 20 == 0
+                                        or (photos_count is not None and rebuilt_scanned == photos_count)
+                                    ):
+                                        logger.info(
+                                            "Baseline rebuild progress: %d/%d (bound %d)",
+                                            rebuilt_scanned,
+                                            total_for_log,
+                                            rebuilt_bound,
+                                        )
                                 if prune_snapshot is not None and prune_complete:
                                     if passer_result and not download_result.present:
                                         prune_complete = False
@@ -2455,6 +2509,11 @@ def core_single_run(
 
                     if auto_delete_manifest is not None:
                         if not auto_delete_complete or len(auto_delete_seen) != photos_count:
+                            if rebuild_baseline:
+                                logger.error(
+                                    "Baseline rebuild did not complete: active-library scan was incomplete"
+                                )
+                                return 1
                             logger.warning(
                                 "Skipping auto-delete: active-library scan did not complete"
                             )
@@ -2479,9 +2538,20 @@ def core_single_run(
                                 if not user_config.dry_run:
                                     auto_delete_manifest.commit_generation()
                                     auto_delete_manifest.save()
+                                if rebuild_baseline:
+                                    rebuild_saved = True
+                                    logger.info(
+                                        "Baseline rebuild complete: scanned %d, bound %d files",
+                                        rebuilt_scanned,
+                                        rebuilt_bound,
+                                    )
                             except Exception as error:
                                 logger.warning("Skipping auto-delete: %s", error)
                                 logger.debug("Auto-delete finalization failed", exc_info=True)
+                                if rebuild_baseline:
+                                    return 1
+                        if rebuild_baseline and not rebuild_saved:
+                            return 1
         except AutoDeleteLockError as error:
             logger.warning("Skipping overlapping auto-delete run: %s", error)
             return 1
