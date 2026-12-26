@@ -1834,6 +1834,7 @@ def core_single_run(
         "assets_failed": 0,
         "assets_filtered": 0,
         "files_downloaded": 0,
+        "files_deleted": 0,
         "early_stopped": False,
     }
     retry_fd = _stream_retry_fd(global_config, user_config)
@@ -1846,6 +1847,7 @@ def core_single_run(
             "assets_failed": 0,
             "assets_filtered": 0,
             "files_downloaded": 0,
+            "files_deleted": 0,
             "early_stopped": False,
         }
         auto_delete_manifest: AutoDeleteManifest | None = None
@@ -2460,7 +2462,7 @@ def core_single_run(
                                     raise ValueError("auto-delete was cancelled")
                                 auto_delete_manifest.active_ids = active_ids
                                 auto_delete_manifest.validate_generation()
-                                autodelete_photos(
+                                summary_stats["files_deleted"] += autodelete_photos(
                                     logger,
                                     user_config.dry_run,
                                     library_object,

@@ -2094,6 +2094,7 @@ function App() {
                           const tone = r.stage === "running" ? "info" : ok ? "ok" : bad ? "bad" : "warn";
                           const tInfo = r.task_id ? taskLookup[r.task_id] : undefined;
                           const downloaded = r.summary?.downloaded ?? 0;
+                          const deleted = r.summary?.deleted ?? 0;
                           return (
                             <div
                               key={r.id}
@@ -2126,6 +2127,7 @@ function App() {
                               </div>
                               <div className="recent-compact-right">
                                 {downloaded > 0 && <span className="recent-delta">+{downloaded}</span>}
+                                {deleted > 0 && <span className="recent-delta recent-delta-del">-{deleted}</span>}
                                 <span className={`pill ${tone}`}>{stages[r.stage] || r.stage}</span>
                                 <span className="recent-time">
                                   {new Date(r.started * 1000).toLocaleString("zh-CN", {

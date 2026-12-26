@@ -58,12 +58,19 @@ def classify_log_line(text: str) -> tuple[str, str]:
         return 'error', 'error'
     if any(k in low for k in ('warning', 'warn ', '警告', 'retry', '重试')):
         return 'warn', 'error'
+    if (
+        re.search(r'\bdownloading\s+\d+\b', low)
+        or 'have been downloaded' in low
+        or 'processing manifest-owned files' in low
+        or 'consecutive previously downloaded' in low
+    ):
+        return 'info', 'system'
+    if any(k in low for k in ('already exists', 'skipping', 'skipped', 'deduplicated', '跳过', '已存在', '未变化')):
+        return 'info', 'skip'
     if any(k in low for k in ('deleting', 'deleted', 'removed', 'removing', 'cleanup', 'cleaned', '清理', '删除')):
         return 'info', 'delete'
     if any(k in low for k in ('downloading', 'downloaded', 'saved ', '下载', '已保存', '写入 xmp')):
         return 'info', 'download'
-    if any(k in low for k in ('already exists', 'skipping', 'skipped', 'deduplicated', '跳过', '已存在', '未变化')):
-        return 'info', 'skip'
     if any(k in low for k in ('two-factor', 'authenticat', 'signing in', 'session', '2fa', '认证', '登录', '会话', '验证码')):
         return 'info', 'auth'
     return 'info', 'system'

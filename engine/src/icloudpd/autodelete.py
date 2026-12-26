@@ -26,12 +26,12 @@ def autodelete_photos(
     manifest: AutoDeleteManifest,
     *,
     cancelled: Callable[[], bool] | None = None,
-) -> None:
+) -> int:
     """Process unchanged, uniquely owned files after two complete absence observations."""
     manifest.validate_generation()
     if not manifest.has_previous_generation:
         logger.info("Skipping auto-delete: no previous complete active-library generation")
-        return
+        return 0
 
     logger.info("Processing manifest-owned files found in 'Recently Deleted'...")
     # Finish reading Recently Deleted before acting: an interrupted listing must
@@ -50,10 +50,12 @@ def autodelete_photos(
     manifest.invalidate_ownership()
     manifest.reconcile_missing()
     plan: dict[str, list[str]] = {}
+    skipped_ineligible = 0
     for asset_id in dict.fromkeys(media.id for media in recently_deleted):
         paths = manifest.paths_for_deleted(asset_id)
         if not paths:
-            logger.info("Skipping Recently Deleted asset %s: not safely eligible", asset_id)
+            logger.debug("Skipping Recently Deleted asset %s: not safely eligible", asset_id)
+            skipped_ineligible += 1
             continue
         try:
             ordered_paths = sorted(paths)
@@ -70,10 +72,16 @@ def autodelete_photos(
             continue
         plan[asset_id] = ordered_paths
 
+    if skipped_ineligible > 0:
+        logger.info(
+            "Skipped %d Recently Deleted asset(s): not safely eligible",
+            skipped_ineligible,
+        )
     if cancelled is not None and cancelled():
         raise ValueError("auto-delete was cancelled")
     if not dry_run:
         manifest.mark_deletions_pending(plan)
+    deleted_count = 0
     for asset_id, ordered_paths in plan.items():
         logger.info(
             "Auto-delete asset %s from manifest generation %s: %s eligible path(s)",
@@ -93,6 +101,8 @@ def autodelete_photos(
                     break
                 if not dry_run:
                     manifest.record_deleted_path(asset_id, path)
+                    deleted_count += 1
             except (OSError, ValueError):
                 logger.exception("Could not process manifest path for %s: %s", asset_id, path)
                 break
+    return deleted_count

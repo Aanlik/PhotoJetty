@@ -791,6 +791,60 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
         self.assertNotIn('Include a link to the Gist', src)
         self.assertIn('and not user_config.xmp_sidecar_only:', src)
 
+    def test_log_classification_reduces_download_and_delete_noise(self):
+        from app.run_logs import classify_log_line
+
+        cases = [
+            ('2026-12-26 21:37:07 INFO     Downloading 2050 original photos and videos to . ...', 'system'),
+            ('2026-12-26 21:38:17 INFO     All photos and videos have been downloaded', 'system'),
+            ("2026-12-26 19:36:47 INFO     Processing manifest-owned files found in 'Recently Deleted'...", 'system'),
+            ('2026-12-26 19:36:49 INFO     Skipping Recently Deleted asset ABC: not safely eligible', 'skip'),
+            ('2026-12-26 19:36:49 INFO     Skipped 3 Recently Deleted asset(s): not safely eligible', 'skip'),
+            ('2026-12-26 21:37:12 INFO     Downloaded 2026/12/IMG_0497.PNG', 'download'),
+            ('2026-12-26 19:36:49 INFO     Deleted <path>', 'delete'),
+        ]
+        for line, expected in cases:
+            self.assertEqual(classify_log_line(line)[1], expected, line)
+
+    def test_observe_stats_does_not_count_recently_deleted_skips_as_deleted(self):
+        from app.runner import _observe_stats
+
+        job = SimpleNamespace(
+            stats={
+                'downloaded': 0,
+                'skipped': 0,
+                'deleted': 0,
+                'errors': 0,
+                'cloud_total': None,
+                'early_stopped': False,
+            }
+        )
+        _observe_stats(job, '2026-12-26 19:36:49 INFO     Skipping Recently Deleted asset ABC: not safely eligible', None)
+        _observe_stats(job, '2026-12-26 19:36:49 INFO     Skipped 3 Recently Deleted asset(s): not safely eligible', None)
+        self.assertEqual(job.stats['deleted'], 0)
+        _observe_stats(job, '2026-12-26 19:36:49 INFO     Deleted <path>', None)
+        self.assertEqual(job.stats['deleted'], 1)
+
+    def test_build_run_summary_uses_engine_files_deleted(self):
+        task = _make_scope_task()
+        task.advanced = None
+        summary = build_run_summary(
+            task, 'backup', 'completed',
+            {'cloud_total': 10, 'deleted': 0, 'errors': 0}, 100, 120,
+            engine_summary={
+                'assets_scanned': 10,
+                'assets_downloaded': 0,
+                'assets_existing': 10,
+                'assets_failed': 0,
+                'assets_filtered': 0,
+                'files_downloaded': 0,
+                'files_deleted': 2,
+                'early_stopped': False,
+                'listing_complete': True,
+            },
+        )
+        self.assertEqual(summary['deleted'], 2)
+
 
 if __name__ == '__main__':
     unittest.main()

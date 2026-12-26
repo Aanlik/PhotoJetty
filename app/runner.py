@@ -22,7 +22,7 @@ from .scheduler import check_destination, init_schedule, record_auth
 
 _RE_DOWNLOADING_COUNT = re.compile(r'\bDownloading\s+(\d+)\s+')
 _RE_DOWNLOADED = re.compile(r'\bDownloaded\s+')
-_RE_DELETED = re.compile(r'\bDeleted\s+')
+_RE_DELETED = re.compile(r'(?:^|\bINFO\s+)Deleted\s+')
 
 
 def _observe_stats(job, message: str, level: str | None) -> None:
@@ -153,6 +153,9 @@ def build_run_summary(
             and action in ('backup', 'sample')
         ):
             skipped = max(skipped, max(0, int(cloud_total) - downloaded))
+    deleted = int(stats.get('deleted', 0))
+    if isinstance(engine_summary, dict) and 'files_deleted' in engine_summary:
+        deleted = max(deleted, int(engine_summary.get('files_deleted', 0)))
     return {
         'scope': scope,
         'scope_label': scope_label,
@@ -162,7 +165,7 @@ def build_run_summary(
         'files_downloaded': files_downloaded,
         'skipped': skipped,
         'failed_assets': failed_assets,
-        'deleted': int(stats.get('deleted', 0)),
+        'deleted': deleted,
         'errors': int(stats.get('errors', 0)),
         'duration_sec': max(0, int(finished) - int(started)),
         'completed_traversal': scope != 'incomplete',
