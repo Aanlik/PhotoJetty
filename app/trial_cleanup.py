@@ -106,14 +106,18 @@ def _stat_trial_dir(root_fd: int, name: str, *, volume=None,
         os.close(dir_fd)
 
 
-def preview_trials(volume, *, valid_accounts: set[str] | None = None) -> list[dict]:
+def preview_trials(volume, *, valid_accounts: set[str] | None = None,
+                   protected_folders: set[str] | None = None) -> list[dict]:
     """List verifiable trial-<24hex> directories inside volume.root."""
+    protected = {f.casefold() for f in (protected_folders or ())}
     root_fd = _open_verified_root(volume)
     try:
         results = []
         with os.scandir(root_fd) as entries:
             for entry in entries:
                 if not TRIAL_DIR.fullmatch(entry.name):
+                    continue
+                if entry.name.casefold() in protected:
                     continue
                 try:
                     info = entry.stat(follow_symlinks=False)
@@ -131,10 +135,12 @@ def preview_trials(volume, *, valid_accounts: set[str] | None = None) -> list[di
 
 
 def cleanup_trials(volume, names: list[str], *, log_fn=None,
-                   valid_accounts: set[str] | None = None) -> dict:
+                   valid_accounts: set[str] | None = None,
+                   protected_folders: set[str] | None = None) -> dict:
     """Remove only explicitly selected, verified trial-<24hex> directories."""
     if not isinstance(names, list) or not names or len(names) > 100:
         raise ValueError('invalid trial directory list')
+    protected = {f.casefold() for f in (protected_folders or ())}
     unique_names = []
     seen = set()
     for name in names:
@@ -151,6 +157,11 @@ def cleanup_trials(volume, names: list[str], *, log_fn=None,
     freed_files = 0
     try:
         for name in unique_names:
+            if name.casefold() in protected:
+                skipped.append(name)
+                if log_fn:
+                    log_fn(f'跳过清理 {name}：目录正被正式任务引用', level='warn', category='delete')
+                continue
             try:
                 dir_fd = os.open(name, _DIR_FLAGS, dir_fd=root_fd)
             except FileNotFoundError:

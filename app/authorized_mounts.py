@@ -103,17 +103,57 @@ def _dir_is_empty(dir_fd: int) -> bool:
         os.close(dup_fd)
 
 
-class AuthorizedVolume:
-    """An externally authorized NAS folder without requiring a .photojetty root marker."""
+_BINDINGS_FILE = 'root-bindings.json'
+_ROOT_MARKER = '.photojetty-root'
 
-    def __init__(self, root: Path, token: bytes, *, root_id: str, label: str = '', host_path: str = ''):
+
+def _load_bindings(state: Path | None) -> set[str]:
+    if state is None:
+        return set()
+    try:
+        data = json.loads((state / _BINDINGS_FILE).read_text(encoding='utf-8'))
+        if isinstance(data, list):
+            return {x for x in data if isinstance(x, str)}
+    except (OSError, ValueError):
+        pass
+    return set()
+
+
+def _save_binding(state: Path | None, root_id: str) -> None:
+    if state is None:
+        return
+    bound = _load_bindings(state)
+    if root_id in bound:
+        return
+    bound.add(root_id)
+    path = state / _BINDINGS_FILE
+    tmp = state / f'.{_BINDINGS_FILE}.tmp'
+    tmp.write_text(json.dumps(sorted(bound)), encoding='utf-8')
+    os.replace(tmp, path)
+
+
+class AuthorizedVolume:
+    """An externally authorized NAS folder with persistent root-identity binding."""
+
+    def __init__(self, root: Path, token: bytes, *, root_id: str, label: str = '',
+                 host_path: str = '', state: Path | None = None):
         self.root = root
         self.token = token
         self.root_id = root_id
         self.label = label or root.name
         self.host_path = host_path or str(root)
+        self.state = state
         self.require_mount = False
         self.private = False
+
+    def _root_digest(self) -> bytes:
+        return hmac.digest(self.token, ('root:' + self.root_id).encode(), 'sha256')
+
+    def _is_bound(self) -> bool:
+        return self.root_id in _load_bindings(self.state)
+
+    def _verify_root_marker(self, fd: int) -> None:
+        marker(fd, _ROOT_MARKER, self._root_digest())
 
     def check(self):
         if len(self.token) != 32:
@@ -124,6 +164,11 @@ class AuthorizedVolume:
             raise RootFault('mount') from None
         try:
             info = os.fstat(fd)
+            if self._is_bound():
+                try:
+                    self._verify_root_marker(fd)
+                except OSError:
+                    raise RootFault('mount') from None
             writable(fd, root=True)
             return None, info.st_dev, info.st_ino
         finally:
@@ -140,6 +185,26 @@ class AuthorizedVolume:
             info = os.fstat(root)
             if expected != (None, info.st_dev, info.st_ino):
                 raise RootFault('mount')
+            if self.state is not None:
+                if self._is_bound():
+                    try:
+                        self._verify_root_marker(root)
+                    except OSError:
+                        raise RootFault('mount') from None
+                else:
+                    try:
+                        mfd = os.open(_ROOT_MARKER, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=root)
+                    except FileExistsError:
+                        try:
+                            self._verify_root_marker(root)
+                        except OSError:
+                            raise RootFault('mount') from None
+                    except PermissionError:
+                        raise RootFault('readonly') from None
+                    else:
+                        with os.fdopen(mfd, 'wb') as out:
+                            out.write(self._root_digest())
+                    _save_binding(self.state, self.root_id)
             try:
                 os.mkdir(name, mode=0o700, dir_fd=root)
                 new = True
@@ -271,7 +336,8 @@ def list_roots(default_volume, state: Path, default_label: str) -> list[dict]:
         })
     for m in load_mounts(state):
         vol = AuthorizedVolume(Path(m['container_path']), default_volume.token,
-                               root_id=m['id'], label=m['label'], host_path=m['host_path'])
+                               root_id=m['id'], label=m['label'], host_path=m['host_path'],
+                               state=state)
         roots.append({
             'id': m['id'],
             'label': m['label'],
@@ -292,5 +358,6 @@ def resolve_volume(root_id: str | None, default_volume, state: Path):
     for m in load_mounts(state):
         if m['id'] == root_id:
             return AuthorizedVolume(Path(m['container_path']), default_volume.token,
-                                    root_id=m['id'], label=m['label'], host_path=m['host_path'])
+                                    root_id=m['id'], label=m['label'], host_path=m['host_path'],
+                                    state=state)
     raise RootFault('mount')

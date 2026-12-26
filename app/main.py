@@ -26,7 +26,7 @@ from .events import EventLog, TERMINAL
 from .retention import load_retention, save_retention
 from .run_logs import CATEGORIES as LOG_CATEGORIES
 from .discovery import DiscoveryCache, discover_account
-from .trial_cleanup import cleanup_trials, preview_trials
+from .trial_cleanup import _has_owner_marker, cleanup_trials, preview_trials
 from .authorized_mounts import NoDefaultVolume, ROOT_ID, list_roots, load_mounts, probe_permission, resolve_volume
 from .update_check import check_latest_release
 from .proxy import Ingress
@@ -68,33 +68,66 @@ def _auto_delete_scope_key(task):
     )
 
 
+def _protected_folders_by_root(catalog) -> dict[str, set[str]]:
+    protected: dict[str, set[str]] = {}
+    for task in catalog.tasks():
+        rid = getattr(task, 'archive_root', None) or 'default'
+        bucket = protected.setdefault(rid, set())
+        for folder in task_config.task_folders(task):
+            bucket.add(task_config.folder_key(folder))
+    return protected
+
+
 def _reset_auto_delete_baseline(old_task, new_task, volume, state) -> bool:
-    """Safely remove .icloudpd-autodelete.json when the same account+folder changes scope."""
+    """Safely remove .icloudpd-autodelete.json when the same account+exact folder changes scope."""
     if old_task is None or new_task is None:
         return False
     if old_task.identity != new_task.identity:
         return False
     if (getattr(old_task, 'archive_root', None) or 'default') != (getattr(new_task, 'archive_root', None) or 'default'):
         return False
-    if task_config.folder_key(old_task.folder) != task_config.folder_key(new_task.folder):
+    if old_task.folder != new_task.folder:
         return False
     if not (new_task.advanced and new_task.advanced.auto_delete):
         return False
     if _auto_delete_scope_key(old_task) == _auto_delete_scope_key(new_task):
         return False
+    dir_fd = None
+    lock_fd = None
     try:
         active_volume = resolve_volume(getattr(new_task, 'archive_root', None), volume, state)
-        target_dir = active_volume.root / new_task.folder
-        if target_dir.is_symlink() or not target_dir.is_dir():
+        active_volume.check()
+        root_fd = os.open(active_volume.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            dir_fd = os.open(new_task.folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        finally:
+            os.close(root_fd)
+        if not _has_owner_marker(dir_fd, volume=active_volume, name=new_task.folder, valid_accounts={new_task.identity}):
             return False
-        manifest = target_dir / '.icloudpd-autodelete.json'
-        info = os.lstat(manifest)
+        try:
+            lock_fd = os.open('.icloudpd-autodelete.lock', os.O_RDWR | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            lock_fd = None
+        if lock_fd is not None:
+            linfo = os.fstat(lock_fd)
+            if not stat.S_ISREG(linfo.st_mode):
+                return False
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+        info = os.lstat(os.path.join(active_volume.root, new_task.folder, '.icloudpd-autodelete.json'))
         if not stat.S_ISREG(info.st_mode):
             return False
-        manifest.unlink()
+        os.unlink('.icloudpd-autodelete.json', dir_fd=dir_fd)
         return True
     except OSError:
         return False
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 class UTCClock:
@@ -593,8 +626,10 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     raise ValueError
                 with runner.lock:
                     known_accounts = {r[0] for r in runner.db.execute('SELECT id FROM sessions').fetchall()}
+                    protected_by_root: dict[str, set[str]] = {}
                     try:
                         known_accounts.update(t.identity for t in catalog.tasks())
+                        protected_by_root = _protected_folders_by_root(catalog)
                     except Conflict:
                         pass
                 merged = []
@@ -603,7 +638,11 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         continue
                     try:
                         vol = resolve_volume(r['id'], volume, runner.state)
-                        for item in preview_trials(vol, valid_accounts=known_accounts):
+                        for item in preview_trials(
+                            vol,
+                            valid_accounts=known_accounts,
+                            protected_folders=protected_by_root.get(r['id'], set()),
+                        ):
                             merged.append({**item, 'root_id': r['id'], 'root_label': r['label']})
                     except OSError:
                         continue
@@ -631,41 +670,44 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                                 or not isinstance(name, str)):
                             raise ValueError
                         grouped.setdefault(rid, []).append(name)
-                with runner.lock:
-                    if runner.current:
-                        raise Conflict
-                    known_accounts = {r[0] for r in runner.db.execute('SELECT id FROM sessions').fetchall()}
-                    try:
-                        known_accounts.update(t.identity for t in catalog.tasks())
-                    except Conflict:
-                        pass
                 log_id = 'cleanup-' + secrets.token_hex(8)
 
                 def _run_cleanup():
-                    log_fn = lambda msg, level='info', category='delete': runner.record_op_log(
-                        log_id, msg, level=level, category=category
-                    )
-                    removed = []
-                    skipped = []
-                    freed_bytes = 0
-                    freed_files = 0
-                    for rid, names in grouped.items():
-                        vol = resolve_volume(rid, volume, runner.state)
-                        res = cleanup_trials(vol, names, log_fn=log_fn,
-                                             valid_accounts=known_accounts)
-                        for item in res['removed']:
-                            removed.append({**item, 'root_id': rid})
-                        skipped.extend(res['skipped'])
-                        freed_bytes += res['freed_bytes']
-                        freed_files += res['freed_files']
-                    return {
-                        'removed': removed,
-                        'skipped': skipped,
-                        'freed_bytes': freed_bytes,
-                        'freed_files': freed_files,
-                        'at': int(time.time()),
-                        'log_run_id': log_id,
-                    }
+                    with runner.lock:
+                        if runner.current:
+                            raise Conflict
+                        known_accounts = {r[0] for r in runner.db.execute('SELECT id FROM sessions').fetchall()}
+                        protected_by_root = _protected_folders_by_root(catalog)
+                        known_accounts.update(t.identity for t in catalog.tasks())
+                        log_fn = lambda msg, level='info', category='delete': runner.record_op_log(
+                            log_id, msg, level=level, category=category
+                        )
+                        removed = []
+                        skipped = []
+                        freed_bytes = 0
+                        freed_files = 0
+                        for rid, names in grouped.items():
+                            vol = resolve_volume(rid, volume, runner.state)
+                            res = cleanup_trials(
+                                vol,
+                                names,
+                                log_fn=log_fn,
+                                valid_accounts=known_accounts,
+                                protected_folders=protected_by_root.get(rid, set()),
+                            )
+                            for item in res['removed']:
+                                removed.append({**item, 'root_id': rid})
+                            skipped.extend(res['skipped'])
+                            freed_bytes += res['freed_bytes']
+                            freed_files += res['freed_files']
+                        return {
+                            'removed': removed,
+                            'skipped': skipped,
+                            'freed_bytes': freed_bytes,
+                            'freed_files': freed_files,
+                            'at': int(time.time()),
+                            'log_run_id': log_id,
+                        }
 
                 return await asyncio.to_thread(_run_cleanup)
             if op == 'discover':

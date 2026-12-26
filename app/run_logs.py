@@ -195,9 +195,15 @@ class RunLogStore:
         if category is not None:
             sql += ' AND category=?'
             args.append(category)
-        sql += ' ORDER BY seq ASC LIMIT ?'
-        args.append(limit)
-        rows = [dict(row) for row in self.db.execute(sql, args)]
+        if after == 0:
+            sql += ' ORDER BY seq DESC LIMIT ?'
+            args.append(limit)
+            rows = [dict(row) for row in self.db.execute(sql, args)]
+            rows.reverse()
+        else:
+            sql += ' ORDER BY seq ASC LIMIT ?'
+            args.append(limit)
+            rows = [dict(row) for row in self.db.execute(sql, args)]
         counts = {k: 0 for k in ('download', 'skip', 'delete', 'auth', 'error', 'system')}
         truncated = False
         for cat, cnt in self.db.execute(

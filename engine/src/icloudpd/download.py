@@ -2,6 +2,7 @@
 
 import base64
 import datetime
+import errno
 import logging
 import os
 import re
@@ -24,6 +25,44 @@ from pyicloud_ipd.exceptions import (
 )
 from pyicloud_ipd.services.photos import PhotoAsset
 from pyicloud_ipd.version_size import VersionSize
+
+
+def _publish_no_overwrite(
+    logger: logging.Logger, temp_download_path: str, download_path: str
+) -> bool:
+    """Atomically publish temp_download_path without ever overwriting an existing target."""
+    try:
+        os.link(temp_download_path, download_path)
+    except FileExistsError:
+        logger.warning("Destination already exists, refusing to overwrite: %s", download_path)
+        try:
+            os.unlink(temp_download_path)
+        except OSError:
+            pass
+        return False
+    except OSError as error:
+        if error.errno not in (
+            errno.EXDEV,
+            errno.EPERM,
+            errno.EOPNOTSUPP,
+            errno.ENOTSUP,
+            errno.ENOSYS,
+        ):
+            raise
+        if os.path.lexists(download_path):
+            logger.warning("Destination already exists, refusing to overwrite: %s", download_path)
+            try:
+                os.unlink(temp_download_path)
+            except OSError:
+                pass
+            return False
+        os.rename(temp_download_path, download_path)
+        return True
+    try:
+        os.unlink(temp_download_path)
+    except FileNotFoundError:
+        pass
+    return True
 
 
 def update_mtime(created: datetime.datetime, download_path: str) -> None:
@@ -132,7 +171,8 @@ def download_response_to_path(
         except OSError as error:
             remove_error = error
         raise DownloadSizeMismatchError(downloaded_size, expected_size, remove_error)
-    os.rename(temp_download_path, download_path)
+    if not _publish_no_overwrite(logger, temp_download_path, download_path):
+        return False
     update_mtime(created_date, download_path)
     return True
 
@@ -206,7 +246,8 @@ def download_media(
                 if dry_run:
                     logger.info("[DRY RUN] Would download %s", download_path)
                     return True
-                os.rename(temp_download_path, download_path)
+                if not _publish_no_overwrite(logger, temp_download_path, download_path):
+                    return False
                 update_mtime(photo.created, download_path)
                 return True
             if version.size and current_size > version.size:

@@ -94,7 +94,7 @@ docker compose exec photojetty python -m app.admin
 
 > **提示**
 > - 如需将 `/state`、`/archive` 改为宿主机目录 bind mount，请先执行 `mkdir -p state archive && chown 1000:1000 state archive`。
-> - 如需启用 SMTP 密码加密密钥，可执行 `head -c 32 /dev/urandom > smtp.key && chmod 600 smtp.key`，并在 `volumes` 中只读挂载到 `/run/secrets/photojetty-smtp:ro`。
+> - 如需启用 SMTP 密码加密密钥，可执行 `head -c 32 /dev/urandom > smtp.key && chmod 400 smtp.key`，并在 `volumes` 中只读挂载到 `/run/secrets/photojetty-smtp:ro`。
 > - 更多细节见 [deploy/docker/README.md](deploy/docker/README.md)。
 
 ### 2. 飞牛纯原生 FPK 安装与构建

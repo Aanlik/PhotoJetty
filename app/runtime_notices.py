@@ -32,21 +32,22 @@ class RuntimeNotices:
         with self.runner.lock:
             targets=audiences(self.catalog)
             observations=self.runner.db.execute(
-                'SELECT seq,reason,account_id,task_id,occurred,destination,run_id FROM volume_observation ORDER BY seq LIMIT 100').fetchall()
+                'SELECT seq,reason,account_id,task_id,occurred,destination,run_id,root_id FROM volume_observation ORDER BY seq LIMIT 100').fetchall()
             sessions=[Session(row[0],row[1],row[2],bool(row[3])) for row in self.runner.db.execute(
                 'SELECT id,generation,refreshed,needs_auth FROM sessions') if row[0] in targets]
         # Never hold the runner lock across credential lookup or delivery.
         if (sessions or observations) and self.refresh:
             self.refresh()
-        for seq,reason,account,key,occurred,destination,run_id in observations:
+        for seq,reason,account,key,occurred,destination,run_id,root_id in observations:
             location='target:'+destination if destination else None
+            archive_scope=f'archive:{root_id or "default"}'
             action='backup' if destination else 'sample'
             scope=f'{account}:{key}:{action}'
             if reason=='verified':
                 if key:
                     self.notices.resolve_engine_faults(scope)
                 for fault in STORAGE:
-                    self.notices.recover('archive',fault,verified=True)
+                    self.notices.recover(archive_scope,fault,verified=True)
                 if location:
                     for fault in TARGET:
                         self.notices.recover(location,fault,verified=True)
@@ -60,7 +61,7 @@ class RuntimeNotices:
                 elif reason=='deadline':
                     self.notices.deadline(scope,alias,label,action,occurred,run_id=run_id)
                 else:
-                    self.notices.storage(location if reason in TARGET else 'archive',reason,Audience(alias,(label,)),
+                    self.notices.storage(location if reason in TARGET else archive_scope,reason,Audience(alias,(label,)),
                                          aborted=True,occurred=occurred,run_id=run_id)
             with self.runner.lock:
                 self.runner.db.execute('DELETE FROM volume_observation WHERE seq=?',(seq,))

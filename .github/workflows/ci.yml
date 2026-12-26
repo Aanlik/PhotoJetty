@@ -24,6 +24,7 @@ jobs:
         run: |
           python -m compileall -q app deploy
           python -c "import app.main, app.config, app.engine, app.runner; assert app.config.JPEG_PATCH_AVAILABLE is True; assert app.config.BOUNDED_RETRY_AVAILABLE is True; print('Backend OK')"
+          python -m unittest discover -s tests -v
 
   frontend:
     name: Frontend build

@@ -998,21 +998,7 @@ def download_builder(
     except KeyError as ex:
         if inspect_only:
             raise ValueError("Cannot determine existing mirror filenames") from ex
-        print(f"KeyError: {ex} attribute was not found in the photo fields.")
-        with open(file="icloudpd-photo-error.json", mode="w", encoding="utf8") as outfile:
-            json.dump(
-                {
-                    "master_record": photo._master_record,
-                    "asset_record": photo._asset_record,
-                },
-                outfile,
-            )
-        print("icloudpd has saved the photo record to: ./icloudpd-photo-error.json")
-        print("Please create a Gist with the contents of this file: https://gist.github.com")
-        print(
-            "Then create an issue on GitHub: "
-            "https://github.com/icloud-photos-downloader/icloud_photos_downloader/issues"
-        )
+        logger.error("Skipping photo due to missing metadata field: %s", ex)
         print("Include a link to the Gist in your issue, so that we can see what went wrong.\n")
         return NOT_DOWNLOADED
 
@@ -1803,6 +1789,20 @@ def _stream_retry_fd(config: GlobalConfig, user: UserConfig) -> int | None:
         return None
 
 
+def _write_run_summary(summary_path: str | None, payload: Mapping[str, Any]) -> None:
+    if not summary_path:
+        return
+    try:
+        dest = Path(summary_path)
+        if dest.is_symlink():
+            return
+        tmp = dest.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(dict(payload), ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, dest)
+    except OSError:
+        pass
+
+
 def core_single_run(
     logger: logging.Logger,
     status_exchange: StatusExchange,
@@ -1827,9 +1827,28 @@ def core_single_run(
         or not sys.stdout.isatty()
     )
     listing_incomplete = False
+    summary_path = os.environ.get("PHOTOJETTY_SUMMARY_PATH")
+    summary_stats: dict[str, Any] = {
+        "assets_scanned": 0,
+        "assets_downloaded": 0,
+        "assets_existing": 0,
+        "assets_failed": 0,
+        "assets_filtered": 0,
+        "files_downloaded": 0,
+        "early_stopped": False,
+    }
     retry_fd = _stream_retry_fd(global_config, user_config)
     delays = iter((5, 15))
     while True:  # retry loop (not watch - only for immediate retries)
+        summary_stats = {
+            "assets_scanned": 0,
+            "assets_downloaded": 0,
+            "assets_existing": 0,
+            "assets_failed": 0,
+            "assets_filtered": 0,
+            "files_downloaded": 0,
+            "early_stopped": False,
+        }
         auto_delete_manifest: AutoDeleteManifest | None = None
         authenticated = False
         prune_snapshot: PruneSnapshot | None = None
@@ -2078,6 +2097,7 @@ def core_single_run(
                         for item in photos_bar:
                             try:
                                 if should_break(consecutive_files_found):
+                                    summary_stats["early_stopped"] = True
                                     logger.info(
                                         "Found %s consecutive previously downloaded photos. Exiting",
                                         user_config.until_found,
@@ -2092,6 +2112,18 @@ def core_single_run(
                                     if passer_result
                                     else NOT_DOWNLOADED
                                 )
+                                summary_stats["assets_scanned"] += 1
+                                if not passer_result:
+                                    summary_stats["assets_filtered"] += 1
+                                elif download_result.downloaded:
+                                    summary_stats["assets_downloaded"] += 1
+                                    summary_stats["files_downloaded"] += len(
+                                        download_result.created_paths
+                                    )
+                                elif download_result.present:
+                                    summary_stats["assets_existing"] += 1
+                                elif not global_config.only_print_filenames:
+                                    summary_stats["assets_failed"] += 1
                                 if auto_delete_manifest is not None and auto_delete_complete:
                                     try:
                                         record_id = item._asset_record["recordName"]
@@ -2534,4 +2566,11 @@ def core_single_run(
         # In single run mode, we don't handle watch intervals - that's done at higher level
         break
 
+    _write_run_summary(
+        summary_path,
+        {
+            **summary_stats,
+            "listing_complete": not listing_incomplete,
+        },
+    )
     return 1 if listing_incomplete else 0

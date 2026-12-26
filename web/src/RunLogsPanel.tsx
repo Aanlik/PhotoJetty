@@ -8,7 +8,9 @@ export type RunSummary = {
   scope_reasons: string[];
   cloud_total: number | null;
   downloaded: number;
+  files_downloaded?: number;
   skipped: number;
+  failed_assets?: number;
   deleted: number;
   errors: number;
   duration_sec: number;
@@ -243,8 +245,19 @@ export function RunLogsPanel({
             )}
             <div className="coverage-metric">
               <span>新下载</span>
-              <strong className="tone-ok">{summary.downloaded}</strong>
+              <strong className="tone-ok">
+                {summary.downloaded}
+                {summary.files_downloaded != null && summary.files_downloaded > summary.downloaded
+                  ? ` (${summary.files_downloaded} 文件)`
+                  : ""}
+              </strong>
             </div>
+            {(summary.failed_assets ?? 0) > 0 && (
+              <div className="coverage-metric">
+                <span>失败资产</span>
+                <strong className="tone-bad">{summary.failed_assets}</strong>
+              </div>
+            )}
             <div className="coverage-metric">
               <span>已跳过</span>
               <strong>{summary.skipped}</strong>

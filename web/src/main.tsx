@@ -705,6 +705,11 @@ function Draft({
               <div>
                 <strong>限制流传输重试次数</strong>
                 <small>分别等待 5 秒、15 秒后仍失败则中止并告警。</small>
+                {task.bounded_retry && destructiveSummary(task.advanced).length > 0 && (
+                  <small style={{ color: "var(--warn)", marginTop: 4, display: "block" }}>
+                    提示：当前已开启高危删除选项，引擎在运行时会自动停用有限重试保护，以避免重复执行删除操作。
+                  </small>
+                )}
               </div>
             </label>
           )}

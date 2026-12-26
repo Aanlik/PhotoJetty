@@ -20,5 +20,5 @@ docker compose exec photojetty python -m app.admin
   - 方式一（推荐）：启动后执行 `docker compose exec photojetty python -m app.admin`。
   - 方式二：取消注释 `PHOTOJETTY_ADMIN_PASSWORD`（至少 8 位），初始化完成后务必删除或注释。
 - **多照片根目录**：额外挂载到 `/mnt/nas/<名称>` 并将其路径写入 `PHOTOJETTY_EXTRA_ROOTS`（冒号分隔，禁止符号链接与路径穿越）。
-- **SMTP 加密密钥**（可选）：`head -c 32 /dev/urandom > smtp.key && chmod 600 smtp.key`，并在 `volumes` 中只读挂载到 `/run/secrets/photojetty-smtp:ro`。
+- **SMTP 加密密钥**（可选）：`head -c 32 /dev/urandom > smtp.key && chmod 400 smtp.key`，并在 `volumes` 中只读挂载到 `/run/secrets/photojetty-smtp:ro`。
 - **日志与通知保留天数**：登录后前往「系统设置 → 存储与清理 → 日志与通知保留周期」自定义（1–365 天，默认 30 天）。

@@ -52,6 +52,7 @@ jobs:
           pip install --disable-pip-version-check -r requirements.txt -r /tmp/engine-requirements.txt
           python -m compileall -q app deploy
           python -c "import app.main, app.config, app.engine, app.runner; assert app.config.JPEG_PATCH_AVAILABLE is True; assert app.config.BOUNDED_RETRY_AVAILABLE is True"
+          python -m unittest discover -s tests -v
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

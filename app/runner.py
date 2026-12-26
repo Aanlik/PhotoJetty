@@ -53,7 +53,16 @@ def _observe_stats(job, message: str, level: str | None) -> None:
         stats['errors'] += 1
 
 
-def build_run_summary(task, action: str, status: str, stats: dict, started: int, finished: int) -> dict | None:
+def build_run_summary(
+    task,
+    action: str,
+    status: str,
+    stats: dict,
+    started: int,
+    finished: int,
+    *,
+    engine_summary: dict | None = None,
+) -> dict | None:
     """Build a structured coverage summary describing what a run actually covered."""
     if action in ('auth', 'verify'):
         return None
@@ -88,11 +97,15 @@ def build_run_summary(task, action: str, status: str, stats: dict, started: int,
             reasons.append('跳过截图')
         if adv.exclude_filename:
             reasons.append(f'排除规则 {len(adv.exclude_filename)} 条')
-    if stats.get('early_stopped'):
+    early_stopped = bool(
+        stats.get('early_stopped')
+        or (isinstance(engine_summary, dict) and engine_summary.get('early_stopped'))
+    )
+    if early_stopped:
         reasons.append('触发提前停止')
     is_partial = bool(
         action != 'backup'
-        or stats.get('early_stopped')
+        or early_stopped
         or (
             adv is not None
             and (
@@ -114,23 +127,39 @@ def build_run_summary(task, action: str, status: str, stats: dict, started: int,
         scope, scope_label = 'partial', '局部范围'
     else:
         scope, scope_label = 'full', '全量遍历'
-    cloud_total = stats.get('cloud_total')
-    downloaded = int(stats.get('downloaded', 0))
-    skipped = int(stats.get('skipped', 0))
-    if (
-        cloud_total is not None
-        and status in ('completed', 'empty')
-        and not stats.get('early_stopped')
-        and action in ('backup', 'sample')
-    ):
-        skipped = max(skipped, max(0, int(cloud_total) - downloaded))
+    if isinstance(engine_summary, dict):
+        assets_scanned = int(engine_summary.get('assets_scanned', 0))
+        downloaded = int(engine_summary.get('assets_downloaded', 0))
+        existing = int(engine_summary.get('assets_existing', 0))
+        filtered = int(engine_summary.get('assets_filtered', 0))
+        failed_assets = int(engine_summary.get('assets_failed', 0))
+        files_downloaded = int(engine_summary.get('files_downloaded', downloaded))
+        cloud_total = stats.get('cloud_total')
+        if cloud_total is None or assets_scanned > int(cloud_total):
+            cloud_total = assets_scanned
+        skipped = existing + filtered
+    else:
+        cloud_total = stats.get('cloud_total')
+        downloaded = int(stats.get('downloaded', 0))
+        skipped = int(stats.get('skipped', 0))
+        failed_assets = 0
+        files_downloaded = downloaded
+        if (
+            cloud_total is not None
+            and status in ('completed', 'empty')
+            and not early_stopped
+            and action in ('backup', 'sample')
+        ):
+            skipped = max(skipped, max(0, int(cloud_total) - downloaded))
     return {
         'scope': scope,
         'scope_label': scope_label,
         'scope_reasons': reasons,
         'cloud_total': cloud_total,
         'downloaded': downloaded,
+        'files_downloaded': files_downloaded,
         'skipped': skipped,
+        'failed_assets': failed_assets,
         'deleted': int(stats.get('deleted', 0)),
         'errors': int(stats.get('errors', 0)),
         'duration_sec': max(0, int(finished) - int(started)),
@@ -193,6 +222,7 @@ class Job:
         self.secret = None
         self.guard = lambda: None
         self.files = None
+        self.engine_summary = None
         self.stats = {
             'downloaded': 0,
             'skipped': 0,
@@ -250,6 +280,8 @@ class Runner:
             self.db.execute('ALTER TABLE volume_observation ADD COLUMN destination TEXT')
         if 'run_id' not in columns:
             self.db.execute('ALTER TABLE volume_observation ADD COLUMN run_id TEXT')
+        if 'root_id' not in columns:
+            self.db.execute('ALTER TABLE volume_observation ADD COLUMN root_id TEXT')
         init_schedule(self.db)
         # Upgrade sessions invalidated before the scheduler was connected.
         self.db.execute('INSERT OR IGNORE INTO schedule_pause SELECT id,? FROM sessions WHERE needs_auth=1',
@@ -476,7 +508,7 @@ class Runner:
                 self.volume.check()
             except OSError:
                 return False
-            self.db.execute("INSERT INTO volume_observation(reason) VALUES('verified')")
+            self.db.execute("INSERT INTO volume_observation(reason,root_id) VALUES('verified','default')")
             return True
 
     def run(self, task, job):
@@ -608,6 +640,7 @@ class Runner:
                 job.stats,
                 job.started,
                 self._now(),
+                engine_summary=job.engine_summary,
             )
             self.db.execute(
                 'UPDATE runs SET stage=?,files=?,summary=? WHERE id=?',
@@ -622,10 +655,11 @@ class Runner:
                     arch_root = getattr(task, 'archive_root', None)
                     dest_key = f'{arch_root}:{task.folder}' if arch_root else task.folder
                     destination=uuid.uuid5(uuid.UUID(task.identity), dest_key).hex
+                root_id = getattr(task, 'archive_root', None) or 'default'
                 self.db.execute("""
-                    INSERT INTO volume_observation(reason,account_id,occurred,destination,run_id,task_id)
-                    VALUES(?,?,?,?,?,(SELECT task_id FROM run_events WHERE run_id=? AND code='running'))
-                """,(fault or 'verified',task.identity,self._now(),destination,job.id,job.id))
+                    INSERT INTO volume_observation(reason,account_id,occurred,destination,run_id,root_id,task_id)
+                    VALUES(?,?,?,?,?,?,(SELECT task_id FROM run_events WHERE run_id=? AND code='running'))
+                """,(fault or 'verified',task.identity,self._now(),destination,job.id,root_id,job.id))
 
     def download(self, task, job, session):
         with self.lock:
@@ -668,6 +702,17 @@ class Runner:
                 incomplete = incomplete or inc
             if incomplete:
                 raise Stop('incomplete')
+            if isinstance(job.engine_summary, dict):
+                failed_assets = int(job.engine_summary.get('assets_failed', 0))
+                listing_ok = job.engine_summary.get('listing_complete', True)
+                if failed_assets > 0 or listing_ok is False:
+                    self.record_log(
+                        job,
+                        f'本次运行存在 {failed_assets} 项云端资产下载失败或遍历未完成，已标记为部分文件不完整',
+                        level='error',
+                        category='error',
+                    )
+                    raise Stop('incomplete')
             if sample:
                 job.files=count
                 if not count:

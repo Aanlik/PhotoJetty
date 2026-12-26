@@ -340,6 +340,14 @@ def execute(task, action, session, job, folder):
             sink = stack.enter_context(os.fdopen(writer, 'wb', buffering=0))
             pass_fds = (writer,)
             env['PHOTOJETTY_RETRY_FD'] = str(writer)
+        summary_file = None
+        if action in ('backup', 'sample', 'xmp_only') and session is not None:
+            summary_file = Path(session) / '.photojetty-summary.json'
+            try:
+                summary_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            env['PHOTOJETTY_SUMMARY_PATH'] = str(summary_file)
         proc = stack.enter_context(subprocess.Popen(
             args, cwd=folder or session, start_new_session=True, env=env, pass_fds=pass_fds,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -351,5 +359,12 @@ def execute(task, action, session, job, folder):
                 proc.stdin.write(task.email.encode() + b'\n')
                 proc.stdin.close()
             exchange(proc, task, action, job, report)
+            if summary_file is not None and summary_file.is_file() and not summary_file.is_symlink():
+                try:
+                    parsed = json.loads(summary_file.read_text(encoding='utf-8'))
+                    if isinstance(parsed, dict):
+                        job.engine_summary = parsed
+                except (OSError, ValueError):
+                    pass
         finally:
             drain(proc)

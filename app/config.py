@@ -260,6 +260,8 @@ class Task(BaseModel):
             raise Invalid
         if task.folder.endswith((' ', '.')):
             raise Invalid
+        if any(folder_key(f).startswith('trial-') for f in task_folders(task)):
+            raise Invalid
         adv = task.advanced
         if adv is not None:
             if adv.preserve_original_jpeg_extension and not JPEG_PATCH_AVAILABLE:
