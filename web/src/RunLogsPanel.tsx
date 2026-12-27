@@ -3,7 +3,7 @@ import { Download, RefreshCw, Search, Terminal, Trash2 } from "lucide-react";
 import { gatewaySignal, rejectGatewayAccess } from "./gatewayAccess";
 
 export type RunSummary = {
-  scope: "full" | "partial" | "incomplete";
+  scope: "full" | "partial" | "incomplete" | "baseline";
   scope_label: string;
   scope_reasons: string[];
   cloud_total: number | null;
@@ -224,7 +224,11 @@ export function RunLogsPanel({
           <div className="coverage-scope">
             <span
               className={`pill ${
-                summary.scope === "full" ? "ok" : summary.scope === "partial" ? "warn" : "bad"
+                summary.scope === "full" || summary.scope === "baseline"
+                  ? "ok"
+                  : summary.scope === "partial"
+                    ? "warn"
+                    : "bad"
               }`}
             >
               {summary.scope_label}
@@ -244,25 +248,34 @@ export function RunLogsPanel({
                 <strong>{summary.cloud_total}</strong>
               </div>
             )}
-            <div className="coverage-metric">
-              <span>新下载</span>
-              <strong className="tone-ok">
-                {summary.downloaded}
-                {summary.files_downloaded != null && summary.files_downloaded > summary.downloaded
-                  ? ` (${summary.files_downloaded} 文件)`
-                  : ""}
-              </strong>
-            </div>
-            {(summary.failed_assets ?? 0) > 0 && (
+            {summary.scope === "baseline" ? (
               <div className="coverage-metric">
-                <span>失败资产</span>
-                <strong className="tone-bad">{summary.failed_assets}</strong>
+                <span>已绑定文件</span>
+                <strong className="tone-ok">{summary.rebuilt_bound ?? 0}</strong>
               </div>
+            ) : (
+              <>
+                <div className="coverage-metric">
+                  <span>新下载</span>
+                  <strong className="tone-ok">
+                    {summary.downloaded}
+                    {summary.files_downloaded != null && summary.files_downloaded > summary.downloaded
+                      ? ` (${summary.files_downloaded} 文件)`
+                      : ""}
+                  </strong>
+                </div>
+                {(summary.failed_assets ?? 0) > 0 && (
+                  <div className="coverage-metric">
+                    <span>失败资产</span>
+                    <strong className="tone-bad">{summary.failed_assets}</strong>
+                  </div>
+                )}
+                <div className="coverage-metric">
+                  <span>已跳过</span>
+                  <strong>{summary.skipped}</strong>
+                </div>
+              </>
             )}
-            <div className="coverage-metric">
-              <span>已跳过</span>
-              <strong>{summary.skipped}</strong>
-            </div>
             {summary.deleted > 0 && (
               <div className="coverage-metric">
                 <span>已清理</span>

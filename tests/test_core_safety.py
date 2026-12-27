@@ -1095,6 +1095,8 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
                 'listing_complete': True,
             },
         )
+        self.assertEqual(summary['scope'], 'baseline')
+        self.assertEqual(summary['scope_label'], '基线已重建')
         self.assertEqual(summary['rebuilt_bound'], 98)
 
     def test_event_log_start_fences_manual_schedule_pause(self):

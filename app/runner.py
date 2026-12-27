@@ -134,6 +134,8 @@ def build_run_summary(
     )
     if status not in ('completed', 'empty'):
         scope, scope_label = 'incomplete', '未完整遍历'
+    elif action == 'rebuild_baseline':
+        scope, scope_label = 'baseline', '基线已重建'
     elif is_partial:
         scope, scope_label = 'partial', '局部范围'
     else:

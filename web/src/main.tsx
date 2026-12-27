@@ -23,7 +23,6 @@ import { BrandLogo } from "./BrandLogo";
 import { ScheduleFields, PlanSummary, type Rule, type Plan } from "./Schedule";
 import { Smtp } from "./Smtp";
 import { Notices, type Detail } from "./Notices";
-import { Events } from "./Events";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -855,7 +854,6 @@ function App() {
   const [selectedRunLog, setSelectedRunLog] = useState<string>("");
   const [accountEditor, setAccountEditor] = useState<boolean>(false);
   const [settingsTab, setSettingsTab] = useState<"storage" | "smtp" | "notices" | "update">("storage");
-  const [logsTab, setLogsTab] = useState<"detail" | "events">("detail");
   const [logRefreshKey, setLogRefreshKey] = useState(0);
   const [logAccountFilter, setLogAccountFilter] = useState<string>("all");
   const [clearingLogs, setClearingLogs] = useState(false);
@@ -929,7 +927,6 @@ function App() {
     } else {
       setLogAccountFilter("all");
       setSelectedRunLog("");
-      if (detail.runId) setLogsTab("detail");
     }
     setPage(detail.action === "storage" ? 3 : 2);
     error("");
@@ -1836,7 +1833,6 @@ function App() {
                 onAction: () => {
                   setLogAccountFilter("all");
                   setSelectedRunLog(recentFailed.id);
-                  setLogsTab("detail");
                   go(2);
                 },
               });
@@ -1992,7 +1988,7 @@ function App() {
                                 ) : resumable ? (
                                   <span className="pill warn">可继续备份</span>
                                 ) : last?.summary ? (
-                                  <span className={`pill ${last.summary.scope === "full" ? "ok" : last.summary.scope === "partial" ? "warn" : "bad"}`}>
+                                  <span className={`pill ${last.summary.scope === "full" || last.summary.scope === "baseline" ? "ok" : last.summary.scope === "partial" ? "warn" : "bad"}`}>
                                     {last.summary.scope_label}
                                   </span>
                                 ) : last ? (
@@ -2042,7 +2038,6 @@ function App() {
                                     onClick={() => {
                                       setLogAccountFilter("all");
                                       setSelectedRunLog(job.id);
-                                      setLogsTab("detail");
                                       go(2);
                                     }}
                                   >
@@ -2102,7 +2097,7 @@ function App() {
                                   {item.schedule && item.schedule.rule.mode !== "manual" && (
                                     <button
                                       type="button"
-                                      className="btn-ghost btn-sm"
+                                      className="btn-ghost"
                                       disabled={busy || s.writeBlocked}
                                       onClick={() =>
                                         act("schedule-pause", {
@@ -2140,7 +2135,7 @@ function App() {
                       <button
                         type="button"
                         className="link-btn"
-                        onClick={() => { setLogsTab("detail"); go(2); }}
+                        onClick={() => { go(2); }}
                       >
                         查看全部 →
                       </button>
@@ -2165,14 +2160,12 @@ function App() {
                               onClick={() => {
                                 setLogAccountFilter("all");
                                 setSelectedRunLog(r.id);
-                                setLogsTab("detail");
                                 go(2);
                               }}
                               onKeyDown={(e) => {
                                 if (e.key === "Enter" || e.key === " ") {
                                   setLogAccountFilter("all");
                                   setSelectedRunLog(r.id);
-                                  setLogsTab("detail");
                                   go(2);
                                 }
                               }}
@@ -2181,8 +2174,8 @@ function App() {
                                 <strong>{runTitle(r.action, r.scheduled)}</strong>
                                 <span className="recent-compact-task">{tInfo?.label || r.account || ""}</span>
                                 {r.summary && (
-                                  <span className={`pill ${r.summary.scope === "full" ? "ok" : r.summary.scope === "partial" ? "warn" : "bad"}`}>
-                                    {r.summary.scope === "full" ? "全量" : r.summary.scope === "partial" ? "局部" : "未完成"}
+                                  <span className={`pill ${r.summary.scope === "full" || r.summary.scope === "baseline" ? "ok" : r.summary.scope === "partial" ? "warn" : "bad"}`}>
+                                    {r.summary.scope === "baseline" ? "基线" : r.summary.scope === "full" ? "全量" : r.summary.scope === "partial" ? "局部" : "未完成"}
                                   </span>
                                 )}
                               </div>
@@ -2274,7 +2267,6 @@ function App() {
                         className="stat-tile"
                         onClick={() => {
                           if (failedRuns > 0) {
-                            setLogsTab("detail");
                             go(2);
                           } else {
                             setSettingsTab("notices");
@@ -2588,34 +2580,39 @@ function App() {
                     {s.schedule && (
                       <section className="card">
                         <PlanSummary plan={s.schedule} />
-                        {s.schedule.rule.mode !== "manual" && (
-                          <button
-                            type="button"
-                            className="btn-ghost btn-sm"
-                            style={{ marginTop: 8, marginRight: 8 }}
-                            disabled={busy || s.writeBlocked}
-                            onClick={() =>
-                              act("schedule-pause", {
-                                task_id: selected,
-                                paused: !s.schedule?.manual_paused,
-                              })
-                            }
-                          >
-                            {s.schedule.manual_paused ? "恢复备份计划" : "暂停备份计划"}
-                          </button>
-                        )}
-                        {s.schedule.sync_required && (
-                          <button
-                            disabled={busy || !!job || s.writeBlocked}
-                            onClick={() =>
-                              act("schedule-sync", {
-                                task_id: selected,
-                                version: s.version,
-                              })
-                            }
-                          >
-                            重新同步计划
-                          </button>
+                        {(s.schedule.rule.mode !== "manual" || s.schedule.sync_required) && (
+                          <div className="row" style={{ marginTop: 12 }}>
+                            {s.schedule.rule.mode !== "manual" && (
+                              <button
+                                type="button"
+                                className="btn-ghost btn-sm"
+                                disabled={busy || s.writeBlocked}
+                                onClick={() =>
+                                  act("schedule-pause", {
+                                    task_id: selected,
+                                    paused: !s.schedule?.manual_paused,
+                                  })
+                                }
+                              >
+                                {s.schedule.manual_paused ? "恢复备份计划" : "暂停备份计划"}
+                              </button>
+                            )}
+                            {s.schedule.sync_required && (
+                              <button
+                                type="button"
+                                className="btn-sm"
+                                disabled={busy || !!job || s.writeBlocked}
+                                onClick={() =>
+                                  act("schedule-sync", {
+                                    task_id: selected,
+                                    version: s.version,
+                                  })
+                                }
+                              >
+                                重新同步计划
+                              </button>
+                            )}
+                          </div>
                         )}
                       </section>
                     )}
@@ -2681,7 +2678,9 @@ function App() {
                     ? "列出文件名"
                     : action === "xmp_only"
                       ? "仅写 XMP"
-                      : "小批试备份";
+                      : action === "rebuild_baseline"
+                        ? "重建基线"
+                        : "小批试备份";
             async function clearOneRun(rid: string) {
               if (!window.confirm("删除这条运行记录及其明细日志？不会删除已备份照片。")) return;
               setClearingLogs(true);
@@ -2710,44 +2709,9 @@ function App() {
                 setClearingLogs(false);
               }
             }
-            async function clearAllEvents() {
-              if (!window.confirm("清空所有结构化事件及已结束运行记录？不会删除已备份照片。")) return;
-              setClearingLogs(true);
-              try {
-                await api("events-clear", {});
-                setSelectedRunLog("");
-                set(await api("state"));
-                setLogRefreshKey((n) => n + 1);
-              } catch {
-                error("清空事件失败，请确认当前没有正在运行的任务。");
-              } finally {
-                setClearingLogs(false);
-              }
-            }
             return (
               <div className="settings-layout">
-                <div className="subnav" role="tablist" aria-label="日志视图切换">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={logsTab === "detail"}
-                    className={logsTab === "detail" ? "active" : ""}
-                    onClick={() => setLogsTab("detail")}
-                  >
-                    运行明细日志
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={logsTab === "events"}
-                    className={logsTab === "events" ? "active" : ""}
-                    onClick={() => setLogsTab("events")}
-                  >
-                    结构化事件与导出
-                  </button>
-                </div>
-
-                {logsTab === "detail" ? (() => {
+                {(() => {
                   const effectiveFilter =
                     logAccountFilter !== "all" && taskLookup[logAccountFilter]
                       ? logAccountFilter
@@ -2829,7 +2793,7 @@ function App() {
                               <small>
                                 {new Date(r.started * 1000).toLocaleString("zh-CN", { hour12: false })}
                                 {r.summary
-                                  ? ` · ${r.summary.scope === "full" ? "全量" : r.summary.scope === "partial" ? "局部" : "未完成"}`
+                                  ? ` · ${r.summary.scope === "baseline" ? "基线已重建" : r.summary.scope === "full" ? "全量" : r.summary.scope === "partial" ? "局部" : "未完成"}`
                                   : ""}
                                 {r.files != null && r.files > 0 ? ` · ${r.files} 个文件` : ""}
                               </small>
@@ -2848,27 +2812,7 @@ function App() {
                     />
                   </div>
                   );
-                })() : (
-                  <Events
-                    key={alertView?.id + ":" + logRefreshKey}
-                    initialRun={alertView?.runId}
-                    stages={stages}
-                    onClearAll={() => void clearAllEvents()}
-                    onSelectRun={(id) => {
-                      setLogAccountFilter("all");
-                      setSelectedRunLog(id);
-                      setLogsTab("detail");
-                    }}
-                    tasks={Object.fromEntries(
-                      Object.entries({ primary: raw, ...raw?.others }).flatMap(
-                        ([id, item]) =>
-                          item?.task
-                            ? [[id, (item.taskName || item.task.folder) + " · " + (item.task.region === "cn" ? "中国大陆" : "国际区")]]
-                            : [],
-                      ),
-                    )}
-                  />
-                )}
+                })()}
               </div>
             );
           })()}

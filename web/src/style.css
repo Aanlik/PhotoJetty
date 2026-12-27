@@ -651,6 +651,14 @@ dialog::backdrop { background: rgba(15, 23, 42, 0.45); backdrop-filter: blur(2px
   flex-wrap: wrap;
   margin-top: auto;
 }
+.account-card-actions button {
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+}
 .icon-btn {
   padding: 7px 10px;
   border-radius: var(--radius-sm);
@@ -1585,7 +1593,8 @@ dialog::backdrop { background: rgba(15, 23, 42, 0.45); backdrop-filter: blur(2px
   background: var(--surface-subtle);
   margin-bottom: 10px;
 }
-.coverage-bar.scope-full { border-color: #bbf7d0; background: #f0fdf4; }
+.coverage-bar.scope-full,
+.coverage-bar.scope-baseline { border-color: #bbf7d0; background: #f0fdf4; }
 .coverage-bar.scope-partial { border-color: #fde68a; background: #fffbeb; }
 .coverage-bar.scope-incomplete { border-color: #fecaca; background: #fef2f2; }
 .coverage-scope {
@@ -1840,8 +1849,21 @@ dialog::backdrop { background: rgba(15, 23, 42, 0.45); backdrop-filter: blur(2px
 .task-hero-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
   flex-shrink: 0;
+}
+.task-hero-actions button,
+.task-hero-actions .icon-btn {
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  padding-top: 0;
+  padding-bottom: 0;
 }
 
 .overview-split {
