@@ -75,6 +75,8 @@ def main() -> None:
 
     deps = tomllib.loads((ROOT / 'engine' / 'pyproject.toml').read_text(encoding='utf-8'))['project']['dependencies']
 
+    description = ''.join((ROOT / 'docs/fnos/app-introduction.html').read_text(encoding='utf-8').splitlines())
+
     with TemporaryDirectory(dir=BUILD) as tmp:
         subprocess.run([str(fnpack), 'create', args.app_id, '--template', 'native'], cwd=tmp, check=True)
         pkg = Path(tmp) / args.app_id
@@ -86,7 +88,7 @@ def main() -> None:
             f"""appname               = {args.app_id}
 version               = {args.version}
 display_name          = PhotoJetty
-desc                  = iCloud 照片原生备份工具（免 Docker，依赖官方 python312 运行时，按需授权任意 NAS 照片目录与内置版本更新检查）。
+desc                  = {description}
 platform              = x86
 os_min_version        = 1.2.1200
 source                = thirdparty
