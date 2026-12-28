@@ -293,6 +293,10 @@ async function request(op: string, data?: object) {
     if (res.status === 409 && taskWrites.includes(op))
       throw new DraftConflict("未保存。请核对目录占用、计划状态和当前运行。");
   }
+  if (res.status === 409 && op === "task-delete") {
+    const detail = (await res.clone().json().catch(() => null))?.detail;
+    if (typeof detail === "string") throw new RequestRejected(detail);
+  }
   if (res.status === 503 && taskWrites.includes(op)) {
     const body = await res.json().catch(() => null);
     if (
@@ -1361,6 +1365,15 @@ function App() {
           savedId: op === "task-add" ? response.id : selected,
           baselineReset: Boolean(response?.baseline_reset),
         });
+        return;
+      }
+      if (op === "task-delete") {
+        choose("primary");
+        const state = await api("state");
+        set(state);
+        select(undefined);
+        setAccountEditor(false);
+        refreshNotices();
         return;
       }
       if (op === "storage-check") {
@@ -2519,7 +2532,7 @@ function App() {
                             }
                           }}
                         >
-                          <Plus size={15} /> 新增 Apple 账号
+                          <Plus size={15} /> 新增任务
                         </button>
                       </div>
                     </div>
@@ -2529,6 +2542,10 @@ function App() {
                         .map(([id, item]) => {
                           const t = item.task!;
                           const title = item.taskName || item.taskAlias || t.folder;
+                          const shared = Object.entries({ primary: raw!, ...(raw?.others ?? {}) })
+                            .some(([peer, entry]) => peer !== id && entry?.task?.email === t.email
+                              && entry.task.region === t.region);
+                          const removeLabel = shared ? "删除任务" : "删除账号与任务";
                           const last = item.recent?.[0];
                           const resumable = canRetry(last, "backup", dismissedRuns);
                           const retrySample = canRetry(last, "sample", dismissedRuns);
@@ -2582,6 +2599,21 @@ function App() {
                                 <dd>{last ? `${stages[last.stage] || last.stage} · ${new Date(last.started * 1000).toLocaleDateString("zh-CN")}` : "尚未运行"}</dd>
                               </dl>
                               <div className="account-card-actions">
+                                <button
+                                  type="button"
+                                  className="btn-ghost btn-sm log-clear-btn"
+                                  disabled={s.writeBlocked || item.schedule?.pending || busy || !!job}
+                                  onClick={() => {
+                                    const consequence = shared
+                                      ? "会停止此任务的计划，其他任务和账号登录保持不变。"
+                                      : "这是该账号的最后一个任务。删除后会移除此任务和 PhotoJetty 保存的登录会话。";
+                                    if (window.confirm(`${removeLabel}「${title}」？\n${consequence}\n不会删除 NAS 或 iCloud 中的照片，也不会删除 Apple 账号。`)) {
+                                      void act("task-delete", { task_id: id, version: item.version, scope: shared ? "task" : "account" }, 1);
+                                    }
+                                  }}
+                                >
+                                  <Trash2 size={14} /> {removeLabel}
+                                </button>
                                 <button
                                   type="button"
                                   className="btn-ghost btn-sm"

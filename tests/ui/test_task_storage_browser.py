@@ -37,6 +37,13 @@ async def verify(url):
         elif op in ('manual','start','task-add','save'):
             writes.append((op,data))
             result={'id':'1'*24}
+        elif op=='task-delete':
+            writes.append((op,data))
+            if data['scope']=='task':
+                del state['others'][data['task_id']]
+            else:
+                state.update(task=None, schedule=None, linked=False, version='new', recent=[])
+            result={}
         elif op=='notice-list': result=[]
         else: result={}
         await route.fulfill(json=result)
@@ -98,6 +105,18 @@ async def verify(url):
             await settings()
             await expect(page.get_by_text(text,exact=False)).to_be_visible()
         assert not any(op in ('save','task-add','manual') for op,_ in writes)
+        key = 'b'*32
+        state['others'][key] = dict(task={**state['task'], 'folder':'Other'}, version='two',
+                                    taskName='Other', linked=True, recent=[], schedule=None)
+        await page.goto(url)
+        await accounts()
+        await page.locator('.account-card').filter(has_text='Other').get_by_role('button',name='删除任务',exact=True).click()
+        await expect(page.get_by_text('Other',exact=True)).to_have_count(0)
+        assert writes[-1] == ('task-delete',dict(task_id=key,version='two',scope='task'))
+        await button('删除账号与任务').click()
+        await expect(page.locator('.account-card')).to_have_count(0)
+        assert writes[-1] == ('task-delete',dict(task_id='primary',version='one',scope='account'))
+        await expect(button('新增任务')).to_be_visible()
         await browser.close()
 
 
@@ -107,4 +126,4 @@ if __name__=='__main__':
         Thread(target=srv.serve_forever,daemon=True).start()
         try: asyncio.run(verify(f'http://127.0.0.1:{srv.server_port}'))
         finally: srv.shutdown()
-    print('PASS: sample retries, draft-only directory creation, stale root rejection, scheduler status')
+    print('PASS: sample retries, draft-only directory creation, stale root rejection, scheduler status, and task/account deletion')

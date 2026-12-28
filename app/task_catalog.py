@@ -128,6 +128,46 @@ class Catalog:
         self.items[key]=new
         return key
 
+    def delete(self, plan, version, *, remove_account):
+        """Remove a configured task, and unlink the account on its last task."""
+        config = plan.config
+        with config.lock:
+            snap = config.read()
+            if not snap.task or snap.version != version:
+                raise Conflict('任务已变化，请刷新列表后重试。')
+            account = snap.task.identity
+            shared = any(peer.identity == account for peer in self.tasks(excluding=plan.task_id))
+            if remove_account == shared:
+                raise Conflict('此账号关联的任务已变化，请刷新列表后重试。')
+            db = self.runner.db
+            if db.execute('SELECT 1 FROM schedule_state WHERE task_id=? AND claim IS NOT NULL',
+                          (plan.task_id,)).fetchone():
+                raise Conflict('此任务有待核对的计划运行，请先处理运行记录。')
+            generation = None
+            # Park the config outside task_files() while updating its live state.
+            parked = config.path.with_name('.deleted-' + secrets.token_hex(16))
+            config.path.rename(parked)
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                with db:
+                    for table in ('schedule_state', 'schedule_prior_resume', 'schedule_manual_pause'):
+                        db.execute(f'DELETE FROM {table} WHERE task_id=?', (plan.task_id,))
+                    if remove_account:
+                        row = db.execute('SELECT generation FROM sessions WHERE id=?',
+                                         (account,)).fetchone()
+                        generation = row[0] if row else None
+                        db.execute('DELETE FROM sessions WHERE id=?', (account,))
+                        db.execute('DELETE FROM discovery_cache WHERE account_id=?', (account,))
+                        db.execute('DELETE FROM schedule_pause WHERE account_id=?', (account,))
+            except Exception:
+                parked.rename(config.path)
+                raise
+            if plan.task_id != 'primary':
+                del self.items[plan.task_id]
+            parked.unlink()
+            if remove_account:
+                self.runner._remove_session_dir(generation)
+
     def account_targets(self,identity,generation,kind):
         targets=[]
         with self.runner.lock:

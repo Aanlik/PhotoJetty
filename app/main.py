@@ -910,6 +910,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     raise ValueError
             fields = {'schedule-sync':{'task_id','version'},'task-add':{'task','version','schedule'},
                       'login':{'password'}, 'logout':set(), 'preview':{'task'},
+                      'task-delete':{'task_id','version','scope'},
                       'manual':{'version','folder'}, 'save':{'task','version'}, 'start':{'action','version'},
                       'answer':{'id','stage','value'}, 'cancel':{'id'}}
             if op in ('task-add','preview','save','start','manual') and isinstance(data,dict) and 'task_id' in data:
@@ -977,6 +978,13 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         raise Conflict
                 elif runner.current:
                     raise Conflict
+                elif op == 'task-delete':
+                    if runner.write_blocked:
+                        raise Conflict('当前无法安全写入状态，请先处理存储故障。')
+                    if data['scope'] not in ('task', 'account'):
+                        raise ValueError
+                    catalog.delete(plans, data['version'], remove_account=data['scope'] == 'account')
+                    return {}
                 elif op=='schedule-sync':
                     plans.retry_sync(data['version'])
                 elif op in ('save','task-add'):
