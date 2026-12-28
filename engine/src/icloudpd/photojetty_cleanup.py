@@ -194,7 +194,8 @@ class Cleanup:
 
     def local(self, library, full):
         inv=self.inv
-        rule='隔离孤立文件' if self.rules.get('prune_orphans') else '同步删除本地文件'
+        require_xmp=bool(self.rules.get('prune_orphans'))
+        rule='隔离孤立文件' if require_xmp else '同步删除本地文件'
         if not full or (rule=='隔离孤立文件' and library.library_type!='shared'):
             self.ticket(rule,None,None,inv.roots[0],'未取得所需图库的完整清单，本轮不判断本地文件已失去引用')
             return
@@ -227,7 +228,7 @@ class Cleanup:
             rev=media[0]['version'] if media else None
             paths={p:s for _,p,s,_ in refs}
             def eligible():
-                if not rev or not media or Path(str(media[1])+'.xmp') not in paths:
+                if not rev or not media or (require_xmp and Path(str(media[1])+'.xmp') not in paths):
                     return False
                 for r,p,s,v in refs:
                     if (not v or not r.get('resource') or not r.get('master') or r['version']!=rev
@@ -242,8 +243,11 @@ class Cleanup:
                         return False
                 return True
             inv.guard()
+            detail='归属、文件状态或其他资产引用无法核实'
+            if require_xmp and media and Path(str(media[1])+'.xmp') not in paths:
+                detail='缺少已登记的原件 XMP'
             permit=self.ticket(rule,asset,rev,media[1] if media else refs[0][1],
-                               None if eligible() else '归属、XMP、文件状态或其他资产引用无法核实')
+                               None if eligible() else detail)
             if not permit:
                 continue
             self.move_group(permit,paths.items(),remove=rule=='同步删除本地文件')

@@ -19,7 +19,7 @@ def backup(tmp_path,monkeypatch,media_writer):
     monkeypatch.setattr('icloudpd.photojetty_inventory.check_host',lambda _:None)
     monkeypatch.setenv('PHOTOJETTY_SUMMARY_PATH',str(tmp_path/'summary'))
     n=0
-    def run(items,rules,removed=(),hidden=()):
+    def run(items,rules,removed=(),hidden=(),*,xmp=True):
         nonlocal n
         n+=1
         c.begin_scan(db,'primary',task,str(n))
@@ -28,7 +28,8 @@ def backup(tmp_path,monkeypatch,media_writer):
         current=library(*items); current.indexing_state_ignored=False;current.library_type='shared'
         current.recently_deleted=album(*removed); current.hidden=album(*hidden)
         with patch('icloudpd.base.delete_photo',return_value=True) as remove:
-            assert sync(root,items,'--folder-structure','none','--xmp-sidecar',current=current)==0
+            flags = ('--xmp-sidecar',) if xmp else ()
+            assert sync(root,items,'--folder-structure','none',*flags,current=current)==0
         c.finish_scan(db,str(n),'completed',False)
         return json.loads((tmp_path/'summary').read_text()),remove
     yield run,root,db,task
@@ -61,20 +62,46 @@ def test_conflicted_item_never_blocks_clean_sibling_or_next_run(backup,rules):
     assert c.records(db,'primary',t)
 
 
-@pytest.mark.parametrize('mode',['auto_delete','prune_orphans'])
-def test_local_absence_needs_two_scans_and_current_proofs(backup,mode):
+@pytest.mark.parametrize('mode,xmp',[('auto_delete',False),('auto_delete',True),('prune_orphans',True)])
+def test_local_absence_needs_two_scans_and_current_proofs(backup,mode,xmp):
     run,root,db,t=backup
     a,b=assets()
     rules={mode:True}
-    run([a,b],rules)
-    assert (root/'first.JPG').exists()
-    run([b],rules,[a]); assert (root/'first.JPG').exists()
-    last,_=run([b],rules,[a])
-    assert last['cleanup_held']==0
-    assert not (root/'first.JPG').exists() and not (root/'first.JPG.xmp').exists()
+    run([a,b],rules,xmp=xmp)
+    media,sidecar=root/'first.JPG',root/'first.JPG.xmp'
+    assert media.exists() and sidecar.exists()==xmp
+    if mode=='auto_delete':
+        # Even two absences are not enough without a match in Recently Deleted.
+        for _ in range(2):
+            run([b],rules,xmp=False)
+            assert media.exists()
+    if not xmp:
+        sidecar.write_bytes(b'untracked metadata')
+    run([b],rules,[a],xmp=xmp); assert media.exists()
+    # After turning off export, a previously tracked sidecar is still cleaned up.
+    last,remove=run([b],rules,[a],xmp=mode=='prune_orphans')
+    remove.assert_not_called()
+    assert last['cleanup_held']==0 and not media.exists()
+    if xmp:
+        assert not sidecar.exists()
+    else:
+        assert sidecar.read_bytes()==b'untracked metadata'
     assert (root/'second.JPG').exists()
     if mode=='prune_orphans':
         assert next((root/'.icloudpd-pruned').rglob('first.JPG')).read_bytes()==b'photo'
+
+
+@pytest.mark.parametrize('rules',[{'prune_orphans':True},{'delete_after_download':True}])
+def test_other_cleanup_rules_still_require_xmp(backup,rules):
+    run,root,db,t=backup
+    a,b=assets()
+    _,remove=run([a,b],rules,xmp=False)
+    remove.assert_not_called()
+    if rules.get('prune_orphans'):
+        run([b],rules,[a],xmp=False)
+        last,_=run([b],rules,[a],xmp=False)
+        assert last['cleanup_held']==1
+    assert (root/'first.JPG').exists() and not (root/'first.JPG.xmp').exists()
 
 
 def test_manifest_requires_bound_choice_and_safe_recheck(backup):
@@ -105,17 +132,17 @@ def test_changed_list_cannot_spend_old_approval(backup):
 def test_local_cleanup_preserves_replaced_media_and_shared_references(backup):
     run,root,db,t=backup
     a,b=assets();rules={'auto_delete':True}
-    run([a,b],rules)
-    run([b],rules,[a])
+    run([a,b],rules,xmp=False)
+    run([b],rules,[a],xmp=False)
     db.execute("""INSERT INTO inventory_reference SELECT 'another',account,destination,resource,path,stamp,verified,last_run
                   FROM inventory_reference WHERE substr(path,-9)='first.JPG' AND task='primary'""")
-    s,_=run([b],rules,[a]);assert s['cleanup_held'] and (root/'first.JPG').read_bytes()==b'photo'
+    s,_=run([b],rules,[a],xmp=False);assert s['cleanup_held'] and (root/'first.JPG').read_bytes()==b'photo'
     db.execute("DELETE FROM inventory_reference WHERE task='another'")
-    run([b],rules,[a]);assert (root/'first.JPG').exists()  # evidence improved, still not permission
+    run([b],rules,[a],xmp=False);assert (root/'first.JPG').exists()  # evidence improved, still not permission
     row=next(row for row in c.records(db,'primary',t) if row['reason']=='cleanup')
     assert c.select_action(db,'primary',t,row['id'],row['run'],'retry')
     (root/'first.JPG').write_bytes(b'other')
-    run([b],rules,[a]);assert (root/'first.JPG').read_bytes()==b'other'
+    run([b],rules,[a],xmp=False);assert (root/'first.JPG').read_bytes()==b'other'
 
 @pytest.mark.parametrize("reply,confirmed", [
     ({"records":[{"recordName":"A0","fields":{"isDeleted":{"value":1}}}]},True),

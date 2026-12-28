@@ -123,9 +123,11 @@ class AdvancedSettings(BaseModel):
         return value
 
     def has_destructive(self) -> bool:
+        return self.auto_delete or self.cleanup_requires_xmp()
+
+    def cleanup_requires_xmp(self) -> bool:
         return bool(
-            self.auto_delete
-            or self.prune_orphans
+            self.prune_orphans
             or self.prune_orphans_adopt_existing
             or self.delete_after_download
             or self.keep_icloud_recent_days is not None

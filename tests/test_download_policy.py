@@ -8,14 +8,15 @@ from app.engine import command
 
 class DownloadPolicyTests(unittest.TestCase):
     def test_cleanup_policy_does_not_block_or_arm_the_download_command(self):
-        for options in (dict(auto_delete=True), dict(delete_after_download=True),
+        for options in (dict(auto_delete=True), dict(auto_delete=True, xmp_sidecar=True),
+                        dict(delete_after_download=True),
                         dict(prune_orphans=True), dict(keep_icloud_recent_days=1),
                         dict(delete_list='delete.txt')):
             with self.subTest(options=options):
                 task = Task.parse(dict(email='example@example.com', region='com', videos=True,
                                        folder='Photos', advanced=options))
                 argv=command(task, 'backup', Path('/tmp/session'))
-                self.assertIn('--xmp-sidecar',argv)
+                self.assertEqual('--xmp-sidecar' in argv, options != dict(auto_delete=True))
                 self.assertFalse(set(argv)&{'--auto-delete','--delete-list','--delete-after-download','--keep-icloud-recent-days','--prune-orphans'})
                 self.assertTrue(task.advanced.has_destructive())
 

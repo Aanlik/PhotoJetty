@@ -49,7 +49,7 @@ def _advanced_args(task, action):
         out.append('--skip-live-photos')
     if adv.skip_screenshots:
         out.append('--skip-screenshots')
-    if adv.xmp_sidecar or (action=='backup' and adv.has_destructive()):
+    if adv.xmp_sidecar or (action=='backup' and adv.cleanup_requires_xmp()):
         out.append('--xmp-sidecar')
     if adv.set_exif_datetime and action not in ('xmp_only', 'list_names', 'rebuild_baseline'):
         out.append('--set-exif-datetime')
