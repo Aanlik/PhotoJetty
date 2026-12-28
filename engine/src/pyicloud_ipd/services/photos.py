@@ -740,6 +740,7 @@ class PhotosService(PhotoLibrary):
         request = self.session.post(url, data="{}", headers={"Content-type": "text/plain"})
         if diagnostic is not None:
             diagnostic["http_status"] = request.status_code
+            request.raise_for_status()
         response = request.json()
         zones = response["zones"]
         if diagnostic is not None:
@@ -762,9 +763,7 @@ class PhotosService(PhotoLibrary):
             zones = (self._fetch_zone_ids(library_type) if diagnostic is None
                      else self._fetch_zone_ids(library_type, diagnostic))
             if diagnostic is not None:
-                diagnostic.update(accepted=len(zones),
-                                  shared=sum(library_type == "shared" or z["zoneName"].startswith("SharedSync-")
-                                             for z in zones))
+                diagnostic["accepted"] = len(zones)
             for zone_id in zones:
                 # by name: zones/list adds fields such as ownerRecordName that the default
                 # {"zoneName": "PrimarySync"} doesn't have
@@ -801,6 +800,9 @@ class PhotosService(PhotoLibrary):
                 )
             else:
                 logger.error(f"library exception: {str(e)}")
+        if diagnostic is not None and "accepted" in diagnostic:
+            diagnostic.update(available=len(libraries),
+                              shared=sum(lib.library_type == "shared" for lib in libraries.values()))
         return libraries
 
     def get_service_endpoint(self, library_type: str) -> str:

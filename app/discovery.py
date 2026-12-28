@@ -20,7 +20,7 @@ def sanitize_diagnostics(value: object) -> dict:
         if status not in ('ok','denied','shape_error','request_error','catalog_error'):
             continue
         result[endpoint] = {'status': status, **{
-            k: row[k] for k in ('returned','errors','deleted','accepted','shared','http_status')
+            k: row[k] for k in ('returned','errors','deleted','accepted','available','shared','http_status')
             if type(row.get(k)) is int and 0 <= row[k] <= 1_000_000
         }}
     return result

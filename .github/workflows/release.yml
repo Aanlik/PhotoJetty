@@ -96,6 +96,7 @@ jobs:
           else
             python -B deploy/fnos-native/build.py --version "$VERSION"
           fi
+          python tests/system/fpk_upgrade_rollback.py ".build/photojetty-native-${VERSION}.fpk"
           cd .build
           sha256sum "photojetty-native-${VERSION}.fpk" > SHA256SUMS.txt
       - name: Upload FPK artifact

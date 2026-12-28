@@ -29,19 +29,23 @@ class DiscoveryDiagnosticsTests(unittest.TestCase):
         service.session = Mock()
         service.zone_id = {'zoneName':'PrimarySync'}
         service.params = {}
+        service.library_type = "private"
         service.ignore_indexing_state = False
         service._eager_indexing = False
 
         def zones(data, status=200):
-            service.session.post.return_value = Mock(status_code=status)
-            service.session.post.return_value.json.return_value = data
+            from requests import Response
+            response = Response()
+            response.status_code = status
+            response._content = json.dumps(data).encode()
+            service.session.post.return_value = response
 
         zones({'zones':[]})
         report = {}
         self.assertEqual(service._fetch_libraries('shared', report), {})
         self.assertEqual(report, dict(status='ok', http_status=200, returned=0,
-                                     errors=0, deleted=0, accepted=0, shared=0))
-        zones({'error':'sensitive-debug-text'}, 403)
+                                     errors=0, deleted=0, accepted=0, available=0, shared=0))
+        zones({'zones':[], 'error':'sensitive-debug-text'}, 403)
         report = {}
         self.assertEqual(service._fetch_libraries('shared', report), {})
         self.assertEqual(report, dict(status='denied', http_status=403))
@@ -51,8 +55,15 @@ class DiscoveryDiagnosticsTests(unittest.TestCase):
                         {'serverErrorCode':'ZONE_NOT_FOUND'}]})
         report = {}
         with patch('pyicloud_ipd.services.photos.PhotoLibrary') as library:
+            library.return_value.library_type = 'shared'
             found = service._fetch_libraries('private', report)
         self.assertIs(found['PrimarySync'], service)
         self.assertEqual(library.call_args.kwargs['library_type'], 'shared')
         self.assertEqual(report, dict(status='ok', http_status=200, returned=3,
-                                     errors=1, deleted=0, accepted=2, shared=1))
+                                     errors=1, deleted=0, accepted=2, available=2, shared=1))
+
+        report = {}
+        with patch('pyicloud_ipd.services.photos.PhotoLibrary', side_effect=ValueError('private detail')):
+            self.assertEqual(service._fetch_libraries('private', report), {'PrimarySync':service})
+        self.assertEqual(report, dict(status='catalog_error', http_status=200, returned=3,
+                                     errors=1, deleted=0, accepted=2, available=1, shared=0))

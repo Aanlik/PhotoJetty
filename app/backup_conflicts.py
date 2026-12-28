@@ -60,6 +60,12 @@ def task_settings(task):
     return json.dumps(task.model_dump(exclude={'display_name'}), sort_keys=True)
 
 
+def revoke_cleanup_approvals(db, task_id):
+    """Settings changes revoke queued grants, including grants for older destinations."""
+    return db.execute("""UPDATE backup_conflict SET decision='open', keep=0, claim=NULL
+                         WHERE task=? AND decision='retry'""",(task_id,)).rowcount
+
+
 def retry_eligible(observation, settings):
     return bool(observation.get("can_retry")) and observation.get("cleanup_settings") == settings
 

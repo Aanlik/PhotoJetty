@@ -20,6 +20,45 @@ def task(folder='Photos', **kw):
 
 
 class Reaudit(unittest.TestCase):
+    def test_save_revokes_previous_cleanup_grant_before_settings_can_return(self):
+        from app.config import Config
+        from app.runner import Runner
+        from app.schedule_admin import ScheduleAdmin
+        from app.scheduler import ScheduledTask
+        from icloudpd.photojetty_cleanup import Cleanup
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = SimpleNamespace(now=100)
+            runner = Runner(root,None,None,schedule_clock=clock)
+            self.addCleanup(runner.db.close)
+            config = Config(root/'task.toml',ScheduledTask)
+            admin = ScheduleAdmin(config,runner,clock)
+            enabled = task(advanced={'delete_list':'list.txt'}).model_dump()
+            admin.save(dict(version='new',task=enabled))
+            a = config.read().task
+            scope = ('primary',a.identity,conflicts.destination(a))
+
+            def attempt(run, settings):
+                inv = SimpleNamespace(db=runner.db, run=run, scope=scope, zone='test',
+                                      volume=[1,2,3], settings=settings)
+                worker=Cleanup(inv,{})
+                result=worker.ticket('按清单删除','synthetic','rev','/sample.JPG',
+                                     require_choice=True,evidence=['same-list'])
+                runner.db.execute('DROP TABLE cleanup_candidates')
+                return result
+
+            self.assertFalse(attempt('before',conflicts.task_settings(a)))
+            row, = conflicts.records(runner.db,'primary',a)
+            self.assertTrue(conflicts.select_action(runner.db,'primary',a,row['id'],row['run'],'retry'))
+            admin.save(dict(version=config.read().version,task=dict(enabled,display_name='新名称')))
+            self.assertEqual(conflicts.records(runner.db,'primary',a)[0]['decision'],'retry')
+            admin.save(dict(version=config.read().version,task=dict(enabled,advanced={})))
+            admin.save(dict(version=config.read().version,task=enabled))
+            conflicts.init(runner.db)
+            self.assertFalse(attempt('after',conflicts.task_settings(config.read().task)))
+            self.assertEqual(conflicts.records(runner.db,'primary',a)[0]['decision'],'open')
+
     def test_nested_formal_directory_and_unrelated_trial(self):
         with TemporaryDirectory() as tmp:
             base=Path(tmp).resolve()

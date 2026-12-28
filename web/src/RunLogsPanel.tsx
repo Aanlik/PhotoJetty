@@ -15,6 +15,8 @@ export type RunSummary = {
   conflicts?: {reason: string; path: string; expected: number | null; actual: number | null}[];
   rebuilt_bound?: number;
   deleted: number;
+  quarantined?: number;
+  cleanup_held?: number;
   errors: number;
   duration_sec: number;
   completed_traversal: boolean;
@@ -284,6 +286,8 @@ export function RunLogsPanel({
                 </div>
               </>
             )}
+            {!!summary.quarantined && <div className="coverage-metric"><span>已隔离文件</span><strong>{summary.quarantined}</strong></div>}
+            {!!summary.cleanup_held && <div className="coverage-metric"><span>清理待核对</span><strong>{summary.cleanup_held}</strong></div>}
             {summary.deleted > 0 && (
               <div className="coverage-metric">
                 <span>已清理</span>

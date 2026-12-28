@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { AlertTriangle, RefreshCw, Sparkles } from "lucide-react";
 
-type DiscoveryProbe = { status: string; http_status?: number; returned?: number; errors?: number; deleted?: number; accepted?: number; shared?: number };
+type DiscoveryProbe = { status: string; http_status?: number; returned?: number; errors?: number; deleted?: number; accepted?: number; available?: number; shared?: number };
 
 export type DiscoveryInfo = {
   diagnostics?: Partial<Record<"private" | "shared", DiscoveryProbe>>;
@@ -429,7 +429,8 @@ export function AdvancedSettingsPanel({
                       {labels[probe.status] ?? "未知"}
                       {probe.http_status !== undefined && `（HTTP ${probe.http_status}）`}
                       {probe.returned !== undefined && `；返回 ${probe.returned}，错误条目 ${probe.errors ?? 0}，已删除 ${probe.deleted ?? 0}`}
-                      {probe.accepted !== undefined && `；可用 ${probe.accepted}，其中共享图库 ${probe.shared ?? 0}`}
+                      {probe.accepted !== undefined && `；有效区 ${probe.accepted}`}
+                      {probe.available !== undefined && `；可选图库 ${probe.available}，其中共享图库 ${probe.shared ?? 0}`}
                     </li>;
                   })}
                 </ul>
@@ -884,13 +885,13 @@ export function AdvancedSettingsPanel({
                       "prune_orphans_adopt_existing",
                       e.target.checked,
                       "接管已有目录并隔离未匹配文件（--prune-orphans-adopt-existing）",
-                      "首次运行隔离时接管当前已有目录，目录内所有未在云端匹配到的现有媒体会被直接移入隔离区（须同时开启 --prune-orphans）。",
+                      "未匹配的本地文件会先进入待复核。只有你明确批准、且下次备份再次核对通过，文件才会移入隔离区。",
                     )
                   }
                 />
                 <div>
                   <strong>接管已有目录并隔离未匹配文件（--prune-orphans-adopt-existing）</strong>
-                  <small>后果：首次清理时接管现有目录，未匹配到的文件会被移入隔离区（需先开启 <code>--prune-orphans</code>）。</small>
+                  <small>未匹配的本地文件不会自动移动。请在冲突处理中批准，再由下一次备份复核并隔离。</small>
                 </div>
               </label>
 

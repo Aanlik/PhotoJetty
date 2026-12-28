@@ -6,6 +6,7 @@ import re
 import sqlite3
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import backup_conflicts
 from .config import Conflict, Invalid, Task, quarantine_problem
 from .destinations import Destinations
 from .scheduler import (
@@ -104,6 +105,10 @@ class ScheduleAdmin:
                 expected = 'replace' if snap.task else 'create'
                 if data['intent'] != expected or self.directory_conflict(task,snap):
                     raise Conflict
+            # Revoke before replacing the TOML: a crash must not publish new
+            # settings while leaving an older destructive grant armed.
+            if snap.task and backup_conflicts.task_settings(snap.task) != backup_conflicts.task_settings(task):
+                backup_conflicts.revoke_cleanup_approvals(self.runner.db, self.task_id)
             self.config.save(task.model_dump(),snap.version)
             try:
                 self._sync()

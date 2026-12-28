@@ -43,14 +43,32 @@ class FnOSLifecycle(unittest.TestCase):
             self.assertEqual(self.run_script('main.sh', 'status'), 3)
 
     def test_never_ready_is_failure_and_terminates_own_child(self):
+        old = self.var / '.previous-venv'
+        old.mkdir()
+        (old/'receipt').write_text('previous environment')
         child = self.var / 'child'
         (self.app / 'native_boot.py').write_text(
             f'import time,os\nopen({str(child)!r},"w").write(str(os.getpid()))\ntime.sleep(60)\n')
         self.assertEqual(self.run_script('main.sh', 'start'), 1)
         self.assertIn('网关', Path(self.env['TRIM_TEMP_LOGFILE']).read_text())
         self.assertFalse((self.var / 'app.pid').exists())
+        self.assertFalse(old.exists())
+        self.assertEqual((self.var/'venv/receipt').read_text(),'previous environment')
         with self.assertRaises(ProcessLookupError):
             os.kill(int(child.read_text()), 0)
+
+    def test_ready_commits_pending_environment(self):
+        old = self.var / '.previous-venv'
+        old.mkdir()
+        (old/'receipt').write_text('previous environment')
+        (self.app/'probe.py').write_text('import sys; sys.exit(0)')
+        (self.app/'native_boot.py').write_text('import time; time.sleep(60)')
+        try:
+            self.assertEqual(self.run_script('main.sh','start'),0)
+            self.assertFalse(old.exists())
+            self.assertTrue(self.python.is_file())
+        finally:
+            self.run_script('main.sh','stop')
 
     def test_grant_failure_blocks_active_and_future_jobs_until_success(self):
         self.state.mkdir(mode=0o700)

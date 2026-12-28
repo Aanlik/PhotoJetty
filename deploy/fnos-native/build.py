@@ -157,50 +157,7 @@ desktop_applaunchname = {args.app_id}.Application
             encoding='utf-8',
         )
 
-        setup_venv = r"""#!/bin/bash
-set -euo pipefail
-PY_BIN="/var/apps/python312/target/bin/python3"
-if ! "${PY_BIN}" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))'; then
-    echo "请在应用中心安装或修复官方 Python 3.12 运行时。" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
-    exit 1
-fi
-chmod 700 "${TRIM_APPDEST}"
-# Initialize SMTP key BEFORE creating venv so TRIM_PKGVAR is still empty on first install
-"${PY_BIN}" -B "${TRIM_APPDEST}/gateway_key.py" --fnos-install
-VENV="${TRIM_PKGVAR}/venv"
-previous=""
-restore_venv() {
-    rc=$?
-    if [[ -n "$previous" ]]; then
-        if [[ $rc == 0 ]]; then
-            rm -rf -- "$previous"
-        else
-            rm -rf -- "$VENV"
-            mv -- "$previous/venv" "$VENV"
-            rmdir "$previous"
-        fi
-    fi
-}
-trap restore_venv EXIT
-if [[ -e "$VENV" ]]; then
-    backup_dir=$(mktemp -d "${TRIM_PKGVAR}/.previous-venv.XXXXXX")
-    mv -- "$VENV" "$backup_dir/venv"
-    previous=$backup_dir
-fi
-if [[ ! -x "$VENV/bin/python" ]]; then
-    "${PY_BIN}" -m venv "${VENV}"
-fi
-PIP="${VENV}/bin/pip"
-if ! "${PIP}" install --disable-pip-version-check --no-cache-dir \
-    -r "${TRIM_APPDEST}/requirements.txt" \
-    -r "${TRIM_APPDEST}/engine-requirements.txt"; then
-    "${PIP}" install --disable-pip-version-check --no-cache-dir \
-        -i https://pypi.tuna.tsinghua.edu.cn/simple \
-        -r "${TRIM_APPDEST}/requirements.txt" \
-        -r "${TRIM_APPDEST}/engine-requirements.txt"
-fi
-"${TRIM_APPDEST}/sync.sh"
-"""
+        setup_venv = (HERE / 'setup_venv.sh').read_text(encoding='utf-8')
         _write_exec(pkg / 'cmd' / 'install_callback', setup_venv)
         _write_exec(pkg / 'cmd' / 'upgrade_callback', setup_venv)
         _write_exec(pkg / 'cmd' / 'config_callback', (HERE / 'sync.sh').read_text())

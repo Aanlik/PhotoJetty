@@ -183,6 +183,8 @@ def build_run_summary(
         'skipped': skipped,
         'failed_assets': failed_assets,
         'deleted': deleted,
+        'quarantined': int((engine_summary or {}).get('files_quarantined', 0)),
+        'cleanup_held': int((engine_summary or {}).get('cleanup_held', 0)),
         'errors': int(stats.get('errors', 0)),
         'duration_sec': max(0, int(finished) - int(started)),
         'completed_traversal': scope != 'incomplete',
@@ -869,13 +871,16 @@ class Runner:
             if isinstance(job.engine_summary, dict):
                 failed_assets = int(job.engine_summary.get('assets_failed', 0))
                 listing_ok = job.engine_summary.get('listing_complete', True)
-                if failed_assets > 0 or listing_ok is False or job.engine_summary.get('cleanup_held'):
-                    self.record_log(
-                        job,
-                        f'本次运行存在 {failed_assets} 项云端资产下载失败或遍历未完成，已标记为部分文件不完整',
-                        level='error',
-                        category='error',
-                    )
+                held = int(job.engine_summary.get('cleanup_held', 0))
+                issues = []
+                if failed_assets > 0:
+                    issues.append(f'{failed_assets} 项云端资产未备份完整')
+                if listing_ok is False:
+                    issues.append('云端清单未完整遍历')
+                if held:
+                    issues.append(f'{held} 项清理待核对，本轮保留')
+                if issues:
+                    self.record_log(job, '；'.join(issues), level='error', category='error')
                     raise Stop('incomplete')
             if sample:
                 job.files=count
