@@ -4,9 +4,11 @@ from pathlib import Path
 import errno
 import hmac
 import os
+import re
 import stat
 
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_TRIAL_DIR_RE = re.compile(r'^trial-[0-9a-f]{24}$')
 
 
 def storage_paths():
@@ -100,6 +102,8 @@ class ManagedTarget:
                         check()
                     info=entry.stat(follow_symlinks=False)
                     if stat.S_ISDIR(info.st_mode):
+                        if depth == 0 and _TRIAL_DIR_RE.fullmatch(entry.name):
+                            continue
                         if depth >= 4:
                             raise TargetFault('target_guard')
                         try:
@@ -113,7 +117,10 @@ class ManagedTarget:
                         continue
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                         raise TargetFault('target_guard')
-                    if depth == 0 and (entry.name == '.owner' or entry.name.startswith('.icloudpd-')):
+                    if depth == 0 and (
+                        entry.name in ('.owner', '.photojetty-root', '.photojetty')
+                        or entry.name.startswith('.icloudpd-')
+                    ):
                         continue
                     if entry.name in ('.DS_Store', 'Thumbs.db', 'desktop.ini') or entry.name.startswith('._'):
                         continue
@@ -161,7 +168,7 @@ class Volume:
 
     @contextmanager
     def target(self, name, account, *, checkpoint=None):
-        if not name or name.startswith('.') or Path(name).name != name or '/' in name:
+        if name != '.' and (not name or name.startswith('.') or Path(name).name != name or '/' in name):
             raise OSError('invalid child')
         owner = hmac.digest(self.token, (account + ':' + name).encode(), 'sha256')
         expected = self.check()
@@ -170,11 +177,14 @@ class Volume:
             info = os.fstat(root)
             if expected != (mount_id(root) if self.require_mount else None, info.st_dev, info.st_ino):
                 raise RootFault('mount')
-            try:
-                os.mkdir(name, mode=0o700, dir_fd=root)
-                new = True
-            except FileExistsError:
+            if name == '.':
                 new = False
+            else:
+                try:
+                    os.mkdir(name, mode=0o700, dir_fd=root)
+                    new = True
+                except FileExistsError:
+                    new = False
             try:
                 child = os.open(name, DIR, dir_fd=root)
             except PermissionError:

@@ -740,7 +740,7 @@ class Runner:
         active_volume.check()
         self.engine(task, 'verify', session, job, None)
         if job.action == 'list_names':
-            candidate = active_volume.root/task.folder
+            candidate = active_volume.root if task.folder == '.' else active_volume.root / task.folder
             dest = candidate if (candidate.is_dir() and not candidate.is_symlink()) else active_volume.root
             self.engine(task, job.action, session, job, dest)
             job.check()
@@ -755,7 +755,7 @@ class Runner:
                     g()
             job.guard = guard_all
             job.check()
-            dest = active_volume.root/folders[0]
+            dest = active_volume.root if folders[0] == '.' else active_volume.root / folders[0]
             self.engine(task, job.action, session, job, dest)
             job.check()
             count = 0

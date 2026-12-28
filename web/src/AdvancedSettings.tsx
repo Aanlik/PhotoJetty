@@ -747,14 +747,21 @@ export function AdvancedSettingsPanel({
           </div>
         )}
 
-        {tab === "danger" && (
+        {tab === "danger" && (() => {
+          const hasCloudDelete = Boolean(
+            adv.delete_after_download ||
+              typeof adv.keep_icloud_recent_days === "number" ||
+              adv.delete_list?.trim(),
+          );
+          const hasLocalDelete = Boolean(adv.auto_delete || adv.prune_orphans);
+          return (
           <div className="adv-section">
             <div className="danger-banner">
               <AlertTriangle size={18} />
               <div>
                 <strong>高危操作区：以下命令可能永久删除本地或 iCloud 云端照片</strong>
                 <small>
-                  默认全部关闭。仅在你完全理解后果、并已做好独立备份后再开启；开启前会弹出二次确认，且仅对正式备份生效。
+                  默认全部关闭。仅在你完全理解后果、并已做好独立备份后再开启；开启前会弹出二次确认，且仅对正式备份生效。本地同步删除（--auto-delete / --prune-orphans）与删除云端选项互斥，防止双重误删。
                 </small>
               </div>
             </div>
@@ -763,6 +770,7 @@ export function AdvancedSettingsPanel({
               <label className={`danger-card ${adv.auto_delete ? "on" : ""}`}>
                 <input
                   type="checkbox"
+                  disabled={!adv.auto_delete && hasCloudDelete}
                   checked={adv.auto_delete ?? false}
                   onChange={(e) =>
                     confirmDangerToggle(
@@ -775,13 +783,24 @@ export function AdvancedSettingsPanel({
                 />
                 <div>
                   <strong>同步删除本地文件（--auto-delete）</strong>
-                  <small>需连续两轮完整扫描生效：首轮仅记录基线、次轮确认位于「最近删除」后才删除 NAS 本地文件，无法从本应用撤销。</small>
+                  <small>
+                    需连续两轮完整扫描生效：首轮仅记录基线、次轮确认位于「最近删除」后才删除 NAS 本地文件，无法从本应用撤销。
+                    {!adv.auto_delete && hasCloudDelete ? "（与已选删云端选项互斥）" : ""}
+                  </small>
                 </div>
               </label>
 
               <label className={`danger-card ${adv.delete_after_download ? "on" : ""}`}>
                 <input
                   type="checkbox"
+                  disabled={
+                    !adv.delete_after_download &&
+                    Boolean(
+                      hasLocalDelete ||
+                        typeof adv.keep_icloud_recent_days === "number" ||
+                        adv.delete_list?.trim(),
+                    )
+                  }
                   checked={adv.delete_after_download ?? false}
                   onChange={(e) =>
                     confirmDangerToggle(
@@ -794,13 +813,17 @@ export function AdvancedSettingsPanel({
                 />
                 <div>
                   <strong>下载后删除云端照片（--delete-after-download）</strong>
-                  <small>后果：每下载成功一张即从 iCloud 移入「最近删除」，属于极高风险操作。</small>
+                  <small>
+                    后果：每下载成功一张即从 iCloud 移入「最近删除」，属于极高风险操作。
+                    {!adv.delete_after_download && hasLocalDelete ? "（与本地同步删除互斥）" : ""}
+                  </small>
                 </div>
               </label>
 
               <label className={`danger-card ${adv.prune_orphans ? "on" : ""}`}>
                 <input
                   type="checkbox"
+                  disabled={!adv.prune_orphans && hasCloudDelete}
                   checked={adv.prune_orphans ?? false}
                   onChange={(e) => {
                     if (!e.target.checked) {
@@ -820,7 +843,10 @@ export function AdvancedSettingsPanel({
                 />
                 <div>
                   <strong>隔离共享图库孤立文件（--prune-orphans）</strong>
-                  <small>后果：共享图库中消失的本地文件会被移入 <code>.icloudpd-pruned/</code> 隔离目录。（注意：引擎要求同时在「照片库与相册」中指定目标照片库 <code>--library</code>，且不可与 <code>--delete-after-download</code> / <code>--keep-icloud-recent-days</code> 混用。）</small>
+                  <small>
+                    后果：共享图库中消失的本地文件会被移入 <code>.icloudpd-pruned/</code> 隔离目录。（注意：引擎要求同时在「照片库与相册」中指定目标照片库 <code>--library</code>，且不可与 <code>--delete-after-download</code> / <code>--keep-icloud-recent-days</code> 混用。）
+                    {!adv.prune_orphans && hasCloudDelete ? "（与已选删云端选项互斥）" : ""}
+                  </small>
                 </div>
               </label>
 
@@ -847,11 +873,18 @@ export function AdvancedSettingsPanel({
               <label className={`danger-card input-card ${typeof adv.keep_icloud_recent_days === "number" ? "on" : ""}`}>
                 <div style={{ width: "100%" }}>
                   <strong>仅保留云端最近 N 天（--keep-icloud-recent-days）</strong>
-                  <small>后果：超过指定天数的云端照片在下载成功后会被从 iCloud 移入「最近删除」。留空关闭（保存时会再次确认）。</small>
+                  <small>
+                    后果：超过指定天数的云端照片在下载成功后会被从 iCloud 移入「最近删除」。留空关闭（保存时会再次确认）。
+                    {typeof adv.keep_icloud_recent_days !== "number" && hasLocalDelete ? "（与本地同步删除互斥）" : ""}
+                  </small>
                   <input
                     type="number"
                     min={0}
                     max={36500}
+                    disabled={
+                      typeof adv.keep_icloud_recent_days !== "number" &&
+                      Boolean(hasLocalDelete || adv.delete_after_download || adv.delete_list?.trim())
+                    }
                     placeholder="留空表示关闭（不删除云端）"
                     value={adv.keep_icloud_recent_days ?? ""}
                     onChange={(e) => {
@@ -865,9 +898,20 @@ export function AdvancedSettingsPanel({
               <label className={`danger-card input-card ${adv.delete_list?.trim() ? "on" : ""}`}>
                 <div style={{ width: "100%" }}>
                   <strong>按清单批量删除（--delete-list）</strong>
-                  <small>后果：读取备份目录下指定文件名清单（仅限相对文件名，禁含路径分隔符），将列出的照片从 iCloud 删除（保存时会再次确认）。</small>
+                  <small>
+                    后果：读取备份目录下指定文件名清单（仅限相对文件名，禁含路径分隔符），将列出的照片从 iCloud 删除（保存时会再次确认）。
+                    {!adv.delete_list?.trim() && hasLocalDelete ? "（与本地同步删除互斥）" : ""}
+                  </small>
                   <input
                     type="text"
+                    disabled={
+                      !adv.delete_list?.trim() &&
+                      Boolean(
+                        hasLocalDelete ||
+                          adv.delete_after_download ||
+                          typeof adv.keep_icloud_recent_days === "number",
+                      )
+                    }
                     placeholder="留空表示关闭，如 delete-list.txt"
                     value={adv.delete_list ?? ""}
                     onChange={(e) => {
@@ -927,7 +971,8 @@ export function AdvancedSettingsPanel({
               </label>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {count > 0 && (
           <div className="adv-footer">

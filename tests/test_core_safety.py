@@ -1129,6 +1129,82 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
         self.assertIn('reset_existing: bool = False', manifest_src)
         self.assertIn('if reset_existing:', manifest_src)
 
+    def test_destructive_options_mutual_exclusion(self):
+        from app.config import Invalid, Task
+
+        base = {'email': 'u@example.com', 'folder': 'Photos', 'region': 'com', 'videos': True}
+        cases = [
+            {'auto_delete': True, 'delete_after_download': True},
+            {'auto_delete': True, 'keep_icloud_recent_days': 30},
+            {'auto_delete': True, 'delete_list': 'del.txt'},
+            {'delete_after_download': True, 'keep_icloud_recent_days': 30},
+            {'prune_orphans': True, 'delete_after_download': True},
+            {'prune_orphans': True, 'keep_icloud_recent_days': 7},
+            {'delete_list': 'del.txt', 'delete_after_download': True},
+        ]
+        for adv in cases:
+            with self.assertRaises(Invalid, msg=str(adv)):
+                Task.parse({**base, 'advanced': adv})
+
+        # Single valid options remain accepted
+        self.assertTrue(Task.parse({**base, 'advanced': {'auto_delete': True}}).advanced.auto_delete)
+        self.assertTrue(Task.parse({**base, 'advanced': {'delete_after_download': True}}).advanced.delete_after_download)
+
+    def test_direct_root_folder_dot_support(self):
+        from app.authorized_mounts import AuthorizedVolume
+        from app.config import Task, folders_overlap
+        from app import engine as eng
+
+        t_root = Task.parse({
+            'email': 'u@example.com',
+            'folder': '.',
+            'region': 'com',
+            'videos': True,
+            'advanced': {'video_directory': 'Videos'},
+        })
+        self.assertEqual(t_root.folder, '.')
+        self.assertTrue(folders_overlap('ext-aaaaaaaaaaaa', ['.'], 'ext-aaaaaaaaaaaa', ['Photos']))
+        self.assertTrue(folders_overlap('ext-aaaaaaaaaaaa', ['Photos'], 'ext-aaaaaaaaaaaa', ['.']))
+        self.assertFalse(folders_overlap('ext-aaaaaaaaaaaa', ['.'], 'ext-bbbbbbbbbbbb', ['Photos']))
+
+        argv = eng.command(t_root, 'backup', '/tmp/s')
+        idx = argv.index('--video-directory')
+        self.assertEqual(argv[idx + 1], 'Videos')
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            state = base / 'state'
+            state.mkdir()
+            vol_dir = base / 'Photos'
+            vol_dir.mkdir()
+            vol = AuthorizedVolume(vol_dir, b'k' * 32, root_id='ext-aaaaaaaaaaaa', state=state)
+            with vol.target('.', '1' * 32) as target:
+                self.assertTrue((vol_dir / '.photojetty-root').is_file())
+                self.assertTrue((vol_dir / '.owner').is_file())
+                target.inspect(lambda: None)
+
+    def test_root_target_inspect_ignores_markers_and_trial_dirs(self):
+        from app.authorized_mounts import AuthorizedVolume
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            state = base / 'state'
+            state.mkdir()
+            vol_dir = base / 'Photos'
+            vol_dir.mkdir()
+            vol = AuthorizedVolume(vol_dir, b'k' * 32, root_id='ext-aaaaaaaaaaaa', state=state)
+            with vol.target('.', '1' * 32) as target:
+                (vol_dir / '.icloudpd-autodelete.json').write_text('{}', encoding='utf-8')
+                trial = vol_dir / 'trial-0123456789abcdef01234567'
+                deep = trial / 'a' / 'b' / 'c' / 'd' / 'e'
+                deep.mkdir(parents=True)
+                (trial / 'empty.jpg').write_bytes(b'')
+                (deep / 'nested.jpg').write_bytes(b'x')
+                photo = vol_dir / '2026' / '01' / 'IMG_0001.JPG'
+                photo.parent.mkdir(parents=True)
+                photo.write_bytes(b'photo')
+                self.assertEqual(target.inspect(lambda: None), (1, False))
+
 
 if __name__ == '__main__':
     unittest.main()

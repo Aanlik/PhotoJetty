@@ -46,6 +46,7 @@ export function DirectoryPicker({
   const [roots, setRoots] = useState<ArchiveRoot[]>([]);
   const [rootLabel, setRootLabel] = useState("");
   const [perm, setPerm] = useState<ArchivePermission | null>(null);
+  const [rootOccupied, setRootOccupied] = useState(false);
   const [dirs, setDirs] = useState<DirEntry[]>([]);
   const [newName, setNewName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -67,6 +68,7 @@ export function DirectoryPicker({
         setSelectedRoot(res.currentRoot);
       }
       setRootLabel(res.rootLabel || "");
+      setRootOccupied(Boolean(res.rootOccupied));
       if (res.permission) setPerm(res.permission);
       setDirs(res.dirs ?? []);
       if (create) {
@@ -96,7 +98,7 @@ export function DirectoryPicker({
         <div className="card-head">
           <div>
             <h2>选择 NAS 本地目录</h2>
-            <small>先选已授权的根目录，再选或新建子目录</small>
+            <small>先选已授权的根目录，可直接存入根目录，或选/新建子目录</small>
           </div>
           <div className="btn-group">
             <button type="button" className="btn-ghost btn-sm" onClick={() => void load(selectedRoot)} disabled={busy}>
@@ -193,6 +195,31 @@ export function DirectoryPicker({
             {error && <p className="inline-error">{error}</p>}
 
             <div className="dir-list">
+              {perm?.ok && (() => {
+                const isRootCurrent = Boolean(
+                  selectedRoot === (currentRoot || "default") && current === ".",
+                );
+                const rootBlocked = rootOccupied && !isRootCurrent;
+                return (
+                  <button
+                    type="button"
+                    disabled={rootBlocked}
+                    className={`dir-row ${isRootCurrent ? "active" : ""}`}
+                    onClick={() => {
+                      onSelect(".", selectedRoot === "default" ? undefined : selectedRoot);
+                      onClose();
+                    }}
+                  >
+                    <span className="dir-row-main">
+                      <HardDrive size={16} />
+                      <strong>直接使用当前根目录（最小权限）</strong>
+                      {isRootCurrent && <span className="pill info">当前</span>}
+                      {rootBlocked && <span className="pill warn">已被其他任务占用</span>}
+                    </span>
+                    <small>直接存入「{rootLabel || "根目录"}」</small>
+                  </button>
+                );
+              })()}
               {dirs.length === 0 ? (
                 <p className="empty-note">{busy ? "正在读取目录…" : "当前根目录下还没有子目录，请在上方新建。"}</p>
               ) : (

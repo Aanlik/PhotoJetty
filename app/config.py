@@ -8,7 +8,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Iterable, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import tomlkit
@@ -256,15 +256,33 @@ class Task(BaseModel):
             raise Invalid from None
         if task.bounded_retry and not BOUNDED_RETRY_AVAILABLE:
             raise UnsupportedRetry
-        if task.email.startswith('-') or not re.fullmatch(r'[\w-][\w .-]*', task.folder):
+        if task.email.startswith('-'):
             raise Invalid
-        if task.folder.endswith((' ', '.')):
-            raise Invalid
+        if task.folder != '.':
+            if not re.fullmatch(r'[\w-][\w .-]*', task.folder):
+                raise Invalid
+            if task.folder.endswith((' ', '.')):
+                raise Invalid
         if any(folder_key(f).startswith('trial-') for f in task_folders(task)):
             raise Invalid
         adv = task.advanced
         if adv is not None:
             if adv.preserve_original_jpeg_extension and not JPEG_PATCH_AVAILABLE:
+                raise Invalid
+            cloud_delete = bool(
+                adv.delete_after_download
+                or adv.keep_icloud_recent_days is not None
+                or adv.delete_list is not None
+            )
+            if adv.auto_delete and cloud_delete:
+                raise Invalid
+            if adv.prune_orphans and cloud_delete:
+                raise Invalid
+            if adv.delete_after_download and adv.keep_icloud_recent_days is not None:
+                raise Invalid
+            if adv.delete_list is not None and (
+                adv.delete_after_download or adv.keep_icloud_recent_days is not None
+            ):
                 raise Invalid
             if not task.videos:
                 if adv.skip_photos:
@@ -292,6 +310,22 @@ def task_folders(task: Task) -> tuple[str, ...]:
             if value is not None:
                 folders.append(value)
     return tuple(folders)
+
+
+def folders_overlap(
+    root_a: str | None,
+    folders_a: Iterable[str],
+    root_b: str | None,
+    folders_b: Iterable[str],
+) -> bool:
+    """Return True if two tasks share or nest within the same archive root."""
+    if (root_a or 'default') != (root_b or 'default'):
+        return False
+    keys_a = {folder_key(f) for f in folders_a}
+    keys_b = {folder_key(f) for f in folders_b}
+    if '.' in keys_a or '.' in keys_b:
+        return True
+    return bool(keys_a & keys_b)
 
 
 @dataclass(frozen=True)

@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .config import Config, Task, folder_key, task_files, task_folders
+from .config import Config, Task, folders_overlap, task_files, task_folders
 from .events import PHASES, TERMINAL
 
 
@@ -74,8 +74,8 @@ class ScheduledTask(Task):
 
 def check_destination(root, task_id, task):
     """Refuse before accepting a claim if a peer may own any destination."""
-    task_root = getattr(task, 'archive_root', None) or 'default'
-    targets = {(task_root, folder_key(f)) for f in task_folders(task)}
+    task_root = getattr(task, 'archive_root', None)
+    folders = task_folders(task)
     try:
         peers=dict(task_files(root))
         primary=root/'config.toml'
@@ -89,8 +89,7 @@ def check_destination(root, task_id, task):
             peer=Config(path,ScheduledTask).read().task
             if not peer:
                 raise BlockingIOError
-            peer_root = getattr(peer, 'archive_root', None) or 'default'
-            if targets & {(peer_root, folder_key(f)) for f in task_folders(peer)}:
+            if folders_overlap(task_root, folders, getattr(peer, 'archive_root', None), task_folders(peer)):
                 raise BlockingIOError
     except OSError as exc:
         raise BlockingIOError('scheduled destination unavailable') from exc

@@ -176,7 +176,7 @@ class AuthorizedVolume:
 
     @contextmanager
     def target(self, name, account, *, checkpoint=None):
-        if not name or name.startswith('.') or Path(name).name != name or '/' in name:
+        if name != '.' and (not name or name.startswith('.') or Path(name).name != name or '/' in name):
             raise OSError('invalid child')
         owner = hmac.digest(self.token, (self.root_id + ':' + account + ':' + name).encode(), 'sha256')
         expected = self.check()
@@ -205,11 +205,14 @@ class AuthorizedVolume:
                         with os.fdopen(mfd, 'wb') as out:
                             out.write(self._root_digest())
                     _save_binding(self.state, self.root_id)
-            try:
-                os.mkdir(name, mode=0o700, dir_fd=root)
-                new = True
-            except FileExistsError:
+            if name == '.':
                 new = False
+            else:
+                try:
+                    os.mkdir(name, mode=0o700, dir_fd=root)
+                    new = True
+                except FileExistsError:
+                    new = False
             try:
                 child = os.open(name, DIR, dir_fd=root)
             except PermissionError:

@@ -183,9 +183,10 @@ function taskStorageInfo(s: State, t: Task) {
       : rootId !== "default" && s.archiveRoots
         ? false
         : s.storage;
+  const cleanBase = basePath.replace(/\/$/, "");
   return {
     rootLabel: meta?.label || (archiveLabel(s)?.split("（")[0] || "PhotoJetty-V1"),
-    fullPath: `${basePath.replace(/\/$/, "")}/${t.folder}`,
+    fullPath: t.folder === "." ? cleanBase : `${cleanBase}/${t.folder}`,
     ok,
   };
 }
@@ -205,7 +206,11 @@ function StorageLocation({ state, folder, draft = false }: {
         {state.storage ? "检查通过" : "挂载不可用"}
       </dd>
       <dt>{draft ? "预览子目录" : "当前任务子目录"}</dt>
-      <dd>{folder || (state.repair ? "配置不可用" : "尚未设置")}</dd>
+      <dd>
+        {folder === "."
+          ? "当前根目录（最小权限）"
+          : folder || (state.repair ? "配置不可用" : "尚未设置")}
+      </dd>
     </dl>
   );
 }
@@ -613,7 +618,7 @@ function Draft({
                 </span>
                 <input
                   required
-                  placeholder="选择或新建子目录"
+                  placeholder="填 . 表示根目录，或选/建子目录"
                   value={task.folder}
                   onChange={(e) => set({ ...task, folder: e.target.value })}
                 />
@@ -742,9 +747,14 @@ function Draft({
             <dd>
               <code>
                 {task.folder
-                  ? `${((task.archive_root
-                      ? s.archiveRoots?.[task.archive_root]?.host_path || s.archiveRoots?.[task.archive_root]?.label
-                      : s.archiveRoots?.default?.host_path || archiveLabel(s)?.split("（")[0]) || "PhotoJetty-V1").replace(/\/$/, "")}/${task.folder}`
+                  ? (() => {
+                      const base = (
+                        (task.archive_root
+                          ? s.archiveRoots?.[task.archive_root]?.host_path || s.archiveRoots?.[task.archive_root]?.label
+                          : s.archiveRoots?.default?.host_path || archiveLabel(s)?.split("（")[0]) || "PhotoJetty-V1"
+                      ).replace(/\/$/, "");
+                      return task.folder === "." ? base : `${base}/${task.folder}`;
+                    })()
                   : "尚未设置"}
               </code>
             </dd>
@@ -2062,8 +2072,8 @@ function App() {
                                       disabled={s.writeBlocked || item.schedule?.pending || busy || !!job || !storeInfo.ok}
                                       onClick={() => {
                                         const prompt = resumable
-                                          ? `继续备份「${title}」（${t.email}）到 ${t.folder}？（将自动跳过已下载文件，仅补下剩余部分）`
-                                          : `立即备份「${title}」（${t.email}）到 ${t.folder}？`;
+                                          ? `继续备份「${title}」（${t.email}）到 ${storeInfo.fullPath}？（将自动跳过已下载文件，仅补下剩余部分）`
+                                          : `立即备份「${title}」（${t.email}）到 ${storeInfo.fullPath}？`;
                                         if (window.confirm(prompt)) {
                                           act("manual", { task_id: id, version: item.version, folder: t.folder });
                                         }
@@ -2454,7 +2464,7 @@ function App() {
                                     onClick={() => {
                                       if (
                                         window.confirm(
-                                          `「重建本地基线」会扫描 iCloud 图库，并将「${t.folder}」中已存在的匹配文件重新登记到 .icloudpd-autodelete.json。\n\n此操作不会下载新照片，也不会删除任何本地或云端照片。\n\n确定开始重建基线吗？`,
+                                          `「重建本地基线」会扫描 iCloud 图库，并将「${taskStorageInfo(s, t).fullPath}」中已存在的匹配文件重新登记到 .icloudpd-autodelete.json。\n\n此操作不会下载新照片，也不会删除任何本地或云端照片。\n\n确定开始重建基线吗？`,
                                         )
                                       ) {
                                         choose(id);
@@ -2472,8 +2482,8 @@ function App() {
                                     disabled={s.writeBlocked || item.schedule?.pending || busy || !!job || !taskStorageInfo(s, t).ok}
                                     onClick={() => {
                                       const prompt = resumable
-                                        ? `继续备份「${title}」（${t.email}）到 ${t.folder}？（将自动跳过已下载文件，仅补下剩余部分）`
-                                        : `立即备份「${title}」到 ${t.folder}？`;
+                                        ? `继续备份「${title}」（${t.email}）到 ${taskStorageInfo(s, t).fullPath}？（将自动跳过已下载文件，仅补下剩余部分）`
+                                        : `立即备份「${title}」到 ${taskStorageInfo(s, t).fullPath}？`;
                                       if (window.confirm(prompt)) {
                                         act("manual", { task_id: id, version: item.version, folder: t.folder });
                                       }

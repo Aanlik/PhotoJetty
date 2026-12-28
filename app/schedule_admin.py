@@ -6,7 +6,7 @@ import re
 import sqlite3
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .config import Conflict, Invalid, Task, folder_key, task_folders
+from .config import Conflict, Invalid, Task, folders_overlap, task_folders
 from .scheduler import (
     Fixed, Interval, Manual, ScheduledTask, Scheduler,
     is_manually_paused, set_manual_pause,
@@ -88,11 +88,12 @@ class ScheduleAdmin:
     def directory_conflict(task, snap):
         if not snap.task or snap.task.identity == task.identity:
             return False
-        cur_root = getattr(task, 'archive_root', None) or 'default'
-        old_root = getattr(snap.task, 'archive_root', None) or 'default'
-        current={(cur_root, folder_key(f)) for f in task_folders(task)}
-        existing={(old_root, folder_key(f)) for f in task_folders(snap.task)}
-        return bool(current & existing)
+        return folders_overlap(
+            getattr(task, 'archive_root', None),
+            task_folders(task),
+            getattr(snap.task, 'archive_root', None),
+            task_folders(snap.task),
+        )
 
     def save(self, data):
         with self.config.lock:

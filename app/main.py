@@ -98,10 +98,13 @@ def _reset_auto_delete_baseline(old_task, new_task, volume, state) -> bool:
         active_volume = resolve_volume(getattr(new_task, 'archive_root', None), volume, state)
         active_volume.check()
         root_fd = os.open(active_volume.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            dir_fd = os.open(new_task.folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
-        finally:
-            os.close(root_fd)
+        if new_task.folder == '.':
+            dir_fd = root_fd
+        else:
+            try:
+                dir_fd = os.open(new_task.folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+            finally:
+                os.close(root_fd)
         if not _has_owner_marker(dir_fd, volume=active_volume, name=new_task.folder, valid_accounts={new_task.identity}):
             return False
         try:
@@ -618,7 +621,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                             dirs.append({
                                 'name': entry.name,
                                 'file_count': fcount,
-                                'occupied': task_config.folder_key(entry.name) in claimed,
+                                'occupied': '.' in claimed or task_config.folder_key(entry.name) in claimed,
                             })
                     dirs.sort(key=lambda d: d['name'].casefold())
                     return {
@@ -626,6 +629,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         'currentRoot': req_root,
                         'rootLabel': selected_meta['label'],
                         'rootPath': selected_meta['host_path'],
+                        'rootOccupied': '.' in claimed,
                         'permission': perm,
                         'dirs': dirs,
                     }
@@ -820,7 +824,12 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     roots_now = list_roots(volume, runner.state, archive_label)
                     root_meta = next((r for r in roots_now if r['id'] == target_root_id), None)
                     root_prefix = root_meta['host_path'] if root_meta else (f'/mnt/nas/{task.archive_root}' if task.archive_root else '/archive')
-                    return dict(path=f'{root_prefix}/{task.folder}/IMG_0001.HEIC',
+                    preview_path = (
+                        f'{root_prefix.rstrip("/")}/IMG_0001.HEIC'
+                        if task.folder == '.'
+                        else f'{root_prefix.rstrip("/")}/{task.folder}/IMG_0001.HEIC'
+                    )
+                    return dict(path=preview_path,
                                 current_folder=bool(
                                     snap.task
                                     and (getattr(snap.task, 'archive_root', None) or 'default') == (task.archive_root or 'default')

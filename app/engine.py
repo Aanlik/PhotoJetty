@@ -95,6 +95,7 @@ def _advanced_args(task, action):
         if adv.delete_list_max is not None:
             out.extend(['--delete-list-max', str(adv.delete_list_max)])
     if action in ('backup', 'xmp_only', 'rebuild_baseline'):
+        prefix = '' if task.folder == '.' else '../'
         for attr, flag in (
             ('live_photo_directory', '--live-photo-directory'),
             ('screenshot_directory', '--screenshot-directory'),
@@ -102,7 +103,7 @@ def _advanced_args(task, action):
         ):
             target = getattr(adv, attr)
             if target is not None:
-                out.extend([flag, '../' + target])
+                out.extend([flag, prefix + target])
     return out
 
 

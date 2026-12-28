@@ -3,7 +3,7 @@ from contextlib import closing
 import secrets
 
 from .notices import reminder
-from .config import Config, Conflict, folder_key, task_files, task_folders
+from .config import Config, Conflict, folders_overlap, task_files, task_folders
 from .scheduler import ScheduledTask, Scheduler
 from .schedule_admin import ScheduleAdmin, ScheduleSyncFailed
 
@@ -76,10 +76,10 @@ class Catalog:
                 yield snap.task
 
     def occupied(self,task,excluding=None):
-        root = getattr(task, 'archive_root', None) or 'default'
-        targets={(root, folder_key(f)) for f in task_folders(task)}
+        root = getattr(task, 'archive_root', None)
+        folders = task_folders(task)
         return any(
-            targets & {((getattr(t, 'archive_root', None) or 'default'), folder_key(f)) for f in task_folders(t)}
+            folders_overlap(root, folders, getattr(t, 'archive_root', None), task_folders(t))
             for t in self.tasks(excluding)
         )
 
