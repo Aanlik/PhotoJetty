@@ -34,6 +34,18 @@ def _publish_no_overwrite(
 ) -> bool:
     """Atomically publish temp_download_path without ever overwriting an existing target."""
     try:
+        if sys.platform.startswith("linux"):
+            libc = ctypes.CDLL(None, use_errno=True)
+            rename = getattr(libc, "renameat2", None)
+            if rename is None:
+                raise OSError(errno.ENOSYS, "renameat2 is required to publish without overwriting")
+            rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            rename.restype = ctypes.c_int
+            target_dir = -100 if destination_fd is None else destination_fd  # AT_FDCWD
+            if rename(-100, os.fsencode(temp_download_path), target_dir, os.fsencode(download_path), 1):  # RENAME_NOREPLACE
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error), download_path)
+            return True
         if destination_fd is None:
             os.link(temp_download_path, download_path)
         else:
@@ -46,7 +58,7 @@ def _publish_no_overwrite(
             pass
         return False
     except OSError as error:
-        if error.errno not in (
+        if sys.platform.startswith("linux") or error.errno not in (
             errno.EXDEV,
             errno.EPERM,
             errno.EOPNOTSUPP,
@@ -60,8 +72,6 @@ def _publish_no_overwrite(
             result = libc.renameatx_np(-2, os.fsencode(temp_download_path), destination_fd, os.fsencode(download_path), 4)
         elif destination_fd is None and sys.platform == "darwin" and hasattr(libc, "renamex_np"):
             result = libc.renamex_np(os.fsencode(temp_download_path), os.fsencode(download_path), 4)  # RENAME_EXCL
-        elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
-            result = libc.renameat2(-100, os.fsencode(temp_download_path), -100 if destination_fd is None else destination_fd, os.fsencode(download_path), 1)  # RENAME_NOREPLACE
         else:
             raise OSError(errno.ENOTSUP, "Filesystem cannot publish without overwriting")
         if result != 0:

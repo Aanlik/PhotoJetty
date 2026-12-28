@@ -377,15 +377,17 @@ class TestSummaryScheduleAndUpdateCheck(unittest.TestCase):
 class TestBatch2ReliabilityUpgrades(unittest.TestCase):
     def test_publish_no_overwrite_preserves_existing_file(self):
         # Extract and test _publish_no_overwrite without requiring optional engine deps in app venv.
+        import ctypes
         import errno
         import logging
+        import sys
         dl_py = Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'download.py'
         source = dl_py.read_text(encoding='utf-8')
         self.assertIn('def _publish_no_overwrite(', source)
         self.assertNotIn('os.rename(temp_download_path, download_path)\n    update_mtime', source)
         start = source.index('def _publish_no_overwrite(')
         end = source.index('\n\ndef update_mtime(')
-        ns = {'os': os, 'errno': errno, 'logging': logging}
+        ns = {'os': os, 'errno': errno, 'logging': logging, 'ctypes': ctypes, 'sys': sys}
         exec(source[start:end], ns)
         publish = ns['_publish_no_overwrite']
         log = logging.getLogger('test_publish')
@@ -634,10 +636,12 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
                 runner.close()
 
     def test_download_response_to_path_publishes_with_logger(self):
+        import ctypes
         import datetime
         import errno
         import logging
         import re
+        import sys
         from unittest import mock
 
         with tempfile.TemporaryDirectory() as td:
@@ -662,6 +666,8 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
                 dl_end = source.index('\n\ndef download_response_to_path_dry_run(')
                 ns = {
                     'os': os,
+                    'ctypes': ctypes,
+                    'sys': sys,
                     'errno': errno,
                     'logging': logging,
                     're': re,

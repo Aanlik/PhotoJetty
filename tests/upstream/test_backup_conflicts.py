@@ -1,4 +1,5 @@
 import json
+import sys
 import pytest
 from unittest import mock
 from tests.test_xmp_conflicts import sync, shared, media_writer
@@ -26,6 +27,7 @@ def test_xmp_incomplete(tmp_path,monkeypatch,media_writer):
     s=json.loads(summary.read_text())
     assert s['assets_failed']==1 and s['conflicts'][0]['reason']=='xmp'
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="exercises the macOS hard-link fallback")
 def test_no_hardlinks_does_not_clobber_a_racing_writer(tmp_path):
     import errno, logging
     from icloudpd.download import _publish_no_overwrite
@@ -37,6 +39,36 @@ def test_no_hardlinks_does_not_clobber_a_racing_writer(tmp_path):
     with mock.patch('icloudpd.download.os.link',side_effect=race):
         assert not _publish_no_overwrite(logging.getLogger(),str(staging),str(destination))
     assert destination.read_bytes()==b'other'
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="exercises Linux renameat2")
+@pytest.mark.parametrize("use_destination_fd", [False, True])
+def test_linux_publishes_by_rename_without_overwriting(tmp_path, use_destination_fd):
+    import logging
+    import os
+    from icloudpd.download import _publish_no_overwrite
+
+    destination_dir = tmp_path / "archive"
+    destination_dir.mkdir()
+    destination = destination_dir / "final.jpg"
+    staging = tmp_path / "download.part"
+    staging.write_bytes(b"verified photo")
+    inode = staging.stat().st_ino
+    directory_fd = os.open(destination_dir, os.O_RDONLY | os.O_DIRECTORY) if use_destination_fd else None
+    target = destination.name if use_destination_fd else str(destination)
+    try:
+        with mock.patch("icloudpd.download.os.link", side_effect=AssertionError("unexpected hard link")):
+            assert _publish_no_overwrite(logging.getLogger(), str(staging), target, destination_fd=directory_fd)
+            assert not staging.exists()
+            assert destination.stat().st_ino == inode
+            staging.write_bytes(b"duplicate")
+            assert not _publish_no_overwrite(logging.getLogger(), str(staging), target, destination_fd=directory_fd)
+            assert not staging.exists()
+            assert destination.stat().st_ino == inode
+            assert destination.read_bytes() == b"verified photo"
+    finally:
+        if directory_fd is not None:
+            os.close(directory_fd)
 
 
 @pytest.mark.parametrize("change",[None,"local","version","racing_destination","revoked","zone"])
