@@ -140,6 +140,7 @@ type State = {
       host_path: string;
       ok?: boolean;
       writable?: boolean;
+      needs_rebind?: boolean;
       free_bytes?: number;
       total_bytes?: number;
       reason?: string | null;
@@ -604,6 +605,27 @@ function Draft({
                     : dirPerm.reason || "请检查飞牛应用设置中的目录读写权限与挂载状态。"}
                 </small>
               </div>
+              {!dirPerm.ok && dirPerm.needs_rebind && (
+                <button
+                  type="button"
+                  className="btn-sm"
+                  disabled={checkingPerm || busy}
+                  onClick={() => {
+                    const rid = task.archive_root || "default";
+                    setCheckingPerm(true);
+                    api("rebind-root", { root_id: rid })
+                      .then(async () => {
+                        await refresh();
+                        await checkLocalPerm(rid);
+                      })
+                      .catch(() => {
+                        setCheckingPerm(false);
+                      });
+                  }}
+                >
+                  重新绑定目录
+                </button>
+              )}
             </div>
           )}
 
@@ -1235,10 +1257,14 @@ function App() {
         );
         refreshNotices();
       }
+      if (op === "rebind-root") {
+        reportStorage("目录归属标记已重新绑定，存储已恢复可用。");
+        refreshNotices();
+      }
       set(await api("state"));
 
       select(undefined);
-      if (op !== "storage-check") go(next);
+      if (op !== "storage-check" && op !== "rebind-root") go(next);
     } catch (e) {
       if (op === "answer" && s?.active) {
         setReadback({
@@ -1516,6 +1542,17 @@ function App() {
                     ? `可用 ${fmtGB(meta.free_bytes ?? 0)} / 总计 ${fmtGB(meta.total_bytes)}`
                     : meta.reason || (ok ? "挂载与权限正常" : "无法访问或只读，请检查挂载状态")}
                 </small>
+                {!ok && meta.needs_rebind && (
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    style={{ marginTop: 8 }}
+                    disabled={busy}
+                    onClick={() => act("rebind-root", { root_id: rid }, 4)}
+                  >
+                    重新绑定目录
+                  </button>
+                )}
               </div>
             );
           })}

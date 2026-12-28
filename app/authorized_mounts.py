@@ -132,6 +132,33 @@ def _save_binding(state: Path | None, root_id: str) -> None:
     os.replace(tmp, path)
 
 
+def _read_regular_marker(dir_fd: int, name: str) -> bytes | None:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 32:
+            return None
+        data = os.read(fd, 33)
+        return data if len(data) == 32 else None
+    finally:
+        os.close(fd)
+
+
+def _write_marker_nofollow(dir_fd: int, name: str, data: bytes) -> None:
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RootFault('mount')
+        os.ftruncate(fd, 0)
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
 class AuthorizedVolume:
     """An externally authorized NAS folder with persistent root-identity binding."""
 
@@ -154,6 +181,25 @@ class AuthorizedVolume:
 
     def _verify_root_marker(self, fd: int) -> None:
         marker(fd, _ROOT_MARKER, self._root_digest())
+
+    def rebind_root(self) -> None:
+        if len(self.token) != 32:
+            raise RootFault('mount')
+        try:
+            fd = os.open(self.root, DIR)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            raise RootFault('mount') from None
+        try:
+            writable(fd, root=True)
+            try:
+                _write_marker_nofollow(fd, _ROOT_MARKER, self._root_digest())
+            except PermissionError:
+                raise RootFault('readonly') from None
+            except OSError:
+                raise RootFault('mount') from None
+        finally:
+            os.close(fd)
+        _save_binding(self.state, self.root_id)
 
     def check(self):
         if len(self.token) != 32:
@@ -245,6 +291,32 @@ class AuthorizedVolume:
                             raise TargetFault('target_guard') from None
                         with os.fdopen(file, 'wb') as out:
                             out.write(owner)
+                    else:
+                        if name == '.':
+                            try:
+                                marker(child, '.owner', owner)
+                            except OSError as exc:
+                                if exc.errno is None:
+                                    existing = _read_regular_marker(child, '.owner')
+                                    if existing is not None:
+                                        candidates = [
+                                            hmac.digest(self.token, (account + ':' + self.root.name).encode(), 'sha256'),
+                                        ]
+                                        for prev_rid in _load_bindings(self.state):
+                                            candidates.append(
+                                                hmac.digest(
+                                                    self.token,
+                                                    (prev_rid + ':' + account + ':' + self.root.name).encode(),
+                                                    'sha256',
+                                                )
+                                            )
+                                        if any(hmac.compare_digest(existing, cand) for cand in candidates):
+                                            try:
+                                                _write_marker_nofollow(child, '.owner', owner)
+                                            except PermissionError:
+                                                raise TargetFault('target_readonly') from None
+                                            except OSError:
+                                                raise TargetFault('target_guard') from None
 
                 def guard():
                     if self.check() != expected:
@@ -285,12 +357,33 @@ def probe_permission(volume) -> dict:
         fd = os.open(volume.root, DIR)
     except OSError as exc:
         reason = getattr(exc, 'reason', None)
+        if reason == 'mount' and isinstance(volume, AuthorizedVolume) and volume._is_bound():
+            try:
+                fd = os.open(volume.root, DIR)
+            except OSError:
+                fd = None
+            if fd is not None:
+                try:
+                    writable(fd, root=True)
+                    fs = os.fstatvfs(fd)
+                    return {
+                        'ok': False,
+                        'writable': True,
+                        'needs_rebind': True,
+                        'free_bytes': int(fs.f_bavail * fs.f_frsize),
+                        'total_bytes': int(fs.f_blocks * fs.f_frsize),
+                        'reason': '目录中的归属标记（.photojetty-root）已缺失或变更。如确认是本人手动清理了目录，请点击「重新绑定目录」恢复。',
+                    }
+                except OSError:
+                    pass
+                finally:
+                    os.close(fd)
         msg = {
             'readonly': '目录当前为只读状态，请在飞牛「应用权限」中改为「读写」。',
             'full': '可用空间不足 512 MB，请先清理空间。',
             'mount': '目录挂载或归属标记校验失败，请检查挂载状态。',
         }.get(reason, '无法访问目录，请检查挂载与读写权限。')
-        return {'ok': False, 'writable': False, 'free_bytes': 0, 'total_bytes': 0, 'reason': msg}
+        return {'ok': False, 'writable': False, 'needs_rebind': False, 'free_bytes': 0, 'total_bytes': 0, 'reason': msg}
     try:
         fs = os.fstatvfs(fd)
         free_bytes = int(fs.f_bavail * fs.f_frsize)
@@ -299,6 +392,7 @@ def probe_permission(volume) -> dict:
         return {
             'ok': is_writable and free_bytes >= 512 * 1024**2,
             'writable': is_writable,
+            'needs_rebind': False,
             'free_bytes': free_bytes,
             'total_bytes': total_bytes,
             'reason': None if is_writable else '目录当前不可写，请在飞牛「应用权限」中授予「读写」权限。',

@@ -1,5 +1,6 @@
 import asyncio
 import fcntl
+import hmac
 import json
 import secrets
 import shutil
@@ -27,7 +28,7 @@ from .retention import load_retention, save_retention
 from .run_logs import CATEGORIES as LOG_CATEGORIES
 from .discovery import DiscoveryCache, discover_account
 from .trial_cleanup import _has_owner_marker, cleanup_trials, preview_trials
-from .authorized_mounts import NoDefaultVolume, ROOT_ID, list_roots, load_mounts, probe_permission, resolve_volume
+from .authorized_mounts import AuthorizedVolume, NoDefaultVolume, ROOT_ID, _read_regular_marker, _write_marker_nofollow, list_roots, load_mounts, probe_permission, resolve_volume
 from .update_check import check_latest_release
 from .proxy import Ingress
 from .runner import LaunchFailed, Runner
@@ -76,6 +77,46 @@ def _protected_folders_by_root(catalog) -> dict[str, set[str]]:
         for folder in task_config.task_folders(task):
             bucket.add(task_config.folder_key(folder))
     return protected
+
+
+def _migrate_owner_marker(old_task, new_task, default_volume, state) -> bool:
+    """Upgrade .owner HMAC when the same account switches archive_root/folder onto the same directory."""
+    if old_task is None or new_task is None:
+        return False
+    if old_task.identity != new_task.identity:
+        return False
+    old_root = getattr(old_task, 'archive_root', None) or 'default'
+    new_root = getattr(new_task, 'archive_root', None) or 'default'
+    if (old_root, old_task.folder) == (new_root, new_task.folder):
+        return False
+    try:
+        new_vol = resolve_volume(getattr(new_task, 'archive_root', None), default_volume, state)
+        target_path = new_vol.root if new_task.folder == '.' else new_vol.root / new_task.folder
+        dir_fd = os.open(target_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        existing = _read_regular_marker(dir_fd, '.owner')
+        if existing is None:
+            return False
+        token = default_volume.token
+        account = old_task.identity
+        candidates = [hmac.digest(token, (f'{account}:{old_task.folder}').encode(), 'sha256')]
+        if old_root != 'default':
+            candidates.append(hmac.digest(token, (f'{old_root}:{account}:{old_task.folder}').encode(), 'sha256'))
+        if not any(hmac.compare_digest(existing, cand) for cand in candidates):
+            return False
+        new_digest = (
+            hmac.digest(token, (f'{new_root}:{account}:{new_task.folder}').encode(), 'sha256')
+            if new_root != 'default'
+            else hmac.digest(token, (f'{account}:{new_task.folder}').encode(), 'sha256')
+        )
+        _write_marker_nofollow(dir_fd, '.owner', new_digest)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(dir_fd)
 
 
 def _reset_auto_delete_baseline(old_task, new_task, volume, state) -> bool:
@@ -361,6 +402,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     'host_path': r['host_path'],
                     'ok': bool(r['permission']['ok']),
                     'writable': bool(r['permission'].get('writable', False)),
+                    'needs_rebind': bool(r['permission'].get('needs_rebind', False)),
                     'free_bytes': int(r['permission'].get('free_bytes', 0)),
                     'total_bytes': int(r['permission'].get('total_bytes', 0)),
                     'reason': r['permission'].get('reason'),
@@ -412,6 +454,20 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                             runner.record_root_verified(r['id'])
                     app.state.observer.check()
                 return dict(ok=ok, roots=roots)
+            if op == 'rebind-root':
+                if not isinstance(data, dict) or set(data) != {'root_id'}:
+                    raise ValueError
+                root_id = data['root_id']
+                if not isinstance(root_id, str) or not ROOT_ID.fullmatch(root_id):
+                    raise ValueError
+                target_vol = resolve_volume(root_id, volume, runner.state)
+                if not isinstance(target_vol, AuthorizedVolume):
+                    raise ValueError
+                with runner.lock:
+                    target_vol.rebind_root()
+                    runner.record_root_verified(root_id)
+                app.state.observer.check()
+                return {'ok': True, 'roots': list_roots(volume, runner.state, archive_label)}
             if op == 'update-check':
                 if not isinstance(data, dict) or data.keys() - {'force'}:
                     raise ValueError
@@ -545,7 +601,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         'dirs': [],
                     }
                 perm = selected_meta['permission']
-                if not perm['ok'] and not perm['writable']:
+                if not perm['ok'] and (not perm['writable'] or perm.get('needs_rebind')):
                     if 'create' in data:
                         raise OSError('readonly')
                     return {
@@ -856,8 +912,10 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     key=catalog.save(plans,data,add=op=='task-add')
                     if op == 'task-add':
                         return dict(id=key)
+                    saved_task = config.read().task
+                    _migrate_owner_marker(old_task, saved_task, volume, runner.state)
                     baseline_reset = _reset_auto_delete_baseline(
-                        old_task, config.read().task, volume, runner.state
+                        old_task, saved_task, volume, runner.state
                     )
                     return {'baseline_reset': True} if baseline_reset else {}
                 elif op in ('start','manual'):

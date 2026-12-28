@@ -1205,6 +1205,65 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
                 photo.write_bytes(b'photo')
                 self.assertEqual(target.inspect(lambda: None), (1, False))
 
+    def test_owner_marker_migrates_from_parent_subfolder_to_root_dot(self):
+        from app.authorized_mounts import AuthorizedVolume
+        from app.volume import TargetFault
+
+        acct = '1' * 32
+        other_acct = '2' * 32
+        token = b'k' * 32
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            state = base / 'state'
+            state.mkdir()
+            home_dir = base / 'Home'
+            photos_dir = home_dir / 'Photos'
+            photos_dir.mkdir(parents=True)
+
+            vol_parent = AuthorizedVolume(home_dir, token, root_id='ext-111111111111', state=state)
+            with vol_parent.target('Photos', acct):
+                pass
+
+            vol_root = AuthorizedVolume(photos_dir, token, root_id='ext-222222222222', state=state)
+            with vol_root.target('.', acct):
+                self.assertTrue((photos_dir / '.owner').is_file())
+                expected = hmac.digest(token, f'ext-222222222222:{acct}:.'.encode(), 'sha256')
+                self.assertEqual((photos_dir / '.owner').read_bytes(), expected)
+
+            with self.assertRaises(TargetFault):
+                with vol_root.target('.', other_acct):
+                    pass
+
+    def test_rebind_root_recovers_after_manual_marker_deletion(self):
+        from app.authorized_mounts import AuthorizedVolume, probe_permission
+        from app.volume import RootFault
+
+        token = b'k' * 32
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            state = base / 'state'
+            state.mkdir()
+            vol_dir = base / 'Photos'
+            vol_dir.mkdir()
+            vol = AuthorizedVolume(vol_dir, token, root_id='ext-333333333333', state=state)
+            with vol.target('.', '1' * 32):
+                pass
+            (vol_dir / '.photojetty-root').unlink()
+
+            with self.assertRaises(RootFault):
+                vol.check()
+            perm_before = probe_permission(vol)
+            self.assertFalse(perm_before['ok'])
+            self.assertTrue(perm_before['writable'])
+            self.assertTrue(perm_before['needs_rebind'])
+
+            vol.rebind_root()
+            self.assertTrue((vol_dir / '.photojetty-root').is_file())
+            vol.check()
+            perm_after = probe_permission(vol)
+            self.assertTrue(perm_after['ok'])
+            self.assertFalse(perm_after['needs_rebind'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -4,6 +4,7 @@ import { AlertTriangle, CheckCircle2, Folder, FolderPlus, HardDrive, Info, Refre
 export type ArchivePermission = {
   ok: boolean;
   writable: boolean;
+  needs_rebind?: boolean;
   free_bytes: number;
   total_bytes: number;
   reason: string | null;
@@ -88,6 +89,18 @@ export function DirectoryPicker({
     }
   }
 
+  async function rebindRoot(rootId: string) {
+    setBusy(true);
+    setError("");
+    try {
+      await api("rebind-root", { root_id: rootId });
+      await load(rootId);
+    } catch {
+      setError("重新绑定目录失败，请确认目录存在且具有读写权限。");
+      setBusy(false);
+    }
+  }
+
   useEffect(() => {
     void load(selectedRoot);
   }, [selectedRoot]);
@@ -159,6 +172,16 @@ export function DirectoryPicker({
                       : perm.reason || "请在飞牛「应用权限」中检查该目录是否授予「读写」权限。"}
                   </small>
                 </div>
+                {!perm.ok && perm.needs_rebind && (
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    disabled={busy}
+                    onClick={() => void rebindRoot(selectedRoot)}
+                  >
+                    重新绑定目录
+                  </button>
+                )}
               </div>
             )}
 
