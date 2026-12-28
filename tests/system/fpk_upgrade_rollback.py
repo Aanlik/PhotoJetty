@@ -1,7 +1,9 @@
 """Force a dependency-install failure in the signed upgrade callback, offline."""
+import io
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
@@ -30,8 +32,9 @@ exit 0
         result=subprocess.run(['bash','-c',script],env=dict(os.environ,TRIM_APPDEST=str(root),
                               TRIM_PKGVAR=str(var)),timeout=10)
         assert result.returncode==17 and old.read_text()=='original environment'
-        assert not (var/'.previous-venv').exists() and not (old.parent/'bin/pip').exists()
-    print('PASS: packaged upgrade callback restored original environment after pip failure')
+        assert not list((var/'python-envs').iterdir())
+        assert not (root/'.pj-python-env').exists()
+    print('PASS: packaged upgrade callback preserved original environment after pip failure')
 
 
 def test_reuse_and_rebuild(fpk):
@@ -57,17 +60,51 @@ exit 0
         env=dict(os.environ,TRIM_APPDEST=str(root),TRIM_PKGVAR=str(var))
         def run():
             subprocess.run(['bash','-c',script],env=env,timeout=10,check=True)
+        def selection(app):
+            return (app/'.pj-python-env').read_text().strip()
+
         run()
-        (var/'venv/receipt').write_text('keep on code-only upgrade')
+        original = selection(root)
         run()
-        assert (var/'venv/receipt').is_file()
+        assert selection(root) == original
         assert (var/'calls').read_text().splitlines()==['install','sync','sync']
-        (root/'engine-requirements.txt').write_text('changed')
-        run()
-        assert (var/'.previous-venv/receipt').is_file()
-        assert not (var/'venv/receipt').exists()
-        assert (var/'calls').read_text().splitlines()==['install','sync','sync','install','sync']
-    print('PASS: code-only upgrade reuses environment; changed dependencies stage a replacement')
+
+        # A new payload gets a different selection; rolling back the payload
+        # picks up the old selection without touching the shared data.
+        new = root/'new'
+        new.mkdir()
+        for name in ('requirements.txt','engine-requirements.txt','sync.sh'):
+            shutil.copy2(root/name,new/name)
+        (new/'engine-requirements.txt').write_text('changed')
+        (var/'venv').mkdir()
+        (var/'venv/receipt').write_text('legacy')
+        (var/'.previous-venv').mkdir()
+        (var/'.previous-venv/receipt').write_text('legacy rollback')
+        new_env = dict(env, TRIM_APPDEST=str(new))
+        sync_failure = new/'sync.sh'
+        sync_failure.write_text('#!/bin/bash\nexit 19\n')
+        result = subprocess.run(['bash','-c',script],env=new_env,timeout=10)
+        assert result.returncode == 19
+        assert not (new/'.pj-python-env').exists()
+        assert sorted(p.name for p in (var/'python-envs').iterdir()) == [original]
+        shutil.copy2(root/'sync.sh',sync_failure)
+        subprocess.run(['bash','-c',script],env=new_env,timeout=10,check=True)
+        replacement = selection(new)
+        assert replacement != original
+        # A second callback after an interrupted startup must be retryable.
+        subprocess.run(['bash','-c',script],env=new_env,timeout=10,check=True)
+        assert selection(new) == replacement
+        with tarfile.open(fileobj=io.BytesIO(pkg.extractfile('app.tgz').read())) as payload:
+            helper = next(m for m in payload.getmembers() if Path(m.name) == Path('runtime_path.sh'))
+            probe = payload.extractfile(helper).read().decode()
+        for payload_env, slot in ((new_env,replacement),(env,original)):
+            resolved = subprocess.check_output(['bash','-c',probe],env=payload_env,text=True).strip()
+            assert Path(resolved) == var/'python-envs'/slot/'bin/python'
+            assert Path(resolved).is_file()
+        assert (var/'venv/receipt').read_text() == 'legacy'
+        assert (var/'.previous-venv/receipt').read_text() == 'legacy rollback'
+        assert (var/'calls').read_text().splitlines()==['install','sync','sync','install','install','sync','sync']
+    print('PASS: fresh setup, dependency reuse, interrupted retry, and payload rollback preserve each environment')
 
 
 if __name__=='__main__':

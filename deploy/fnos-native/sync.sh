@@ -13,4 +13,8 @@ fail() {
 }
 umask 077
 mkdir -p "$state" || fail
-"${TRIM_PKGVAR}/venv/bin/python" -B "${TRIM_APPDEST}/gateway_key.py" --sync-accessible-native || fail
+python="${PHOTOJETTY_SETUP_PYTHON:-}"
+if [[ -z "$python" ]]; then
+    python=$(bash "${TRIM_APPDEST}/runtime_path.sh") || fail
+fi
+"$python" -B "${TRIM_APPDEST}/gateway_key.py" --sync-accessible-native || fail

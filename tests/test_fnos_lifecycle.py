@@ -27,10 +27,12 @@ class FnOSLifecycle(unittest.TestCase):
         self.env = dict(os.environ, TRIM_APPDEST=str(self.app), TRIM_PKGVAR=str(self.var),
                         TRIM_PKGETC=str(self.etc), TRIM_UID=str(os.getuid()),
                         TRIM_TEMP_LOGFILE=str(root / 'error'))
-        self.python = self.var / 'venv/bin/python'
+        self.python = self.var / 'python-envs/env.test0001/bin/python'
         self.python.parent.mkdir(parents=True)
         self.python.symlink_to(sys.executable)
         shutil.copy(HERE / 'probe.py', self.app)
+        shutil.copy(HERE / 'runtime_path.sh', self.app)
+        (self.app / '.pj-python-env').write_text('env.test0001\n')
         self.state = self.var / 'state-v1'
 
     def run_script(self, script, *args):
@@ -52,12 +54,12 @@ class FnOSLifecycle(unittest.TestCase):
         self.assertEqual(self.run_script('main.sh', 'start'), 1)
         self.assertIn('网关', Path(self.env['TRIM_TEMP_LOGFILE']).read_text())
         self.assertFalse((self.var / 'app.pid').exists())
-        self.assertFalse(old.exists())
-        self.assertEqual((self.var/'venv/receipt').read_text(),'previous environment')
+        self.assertEqual((old/'receipt').read_text(),'previous environment')
+        self.assertTrue(self.python.is_file())
         with self.assertRaises(ProcessLookupError):
             os.kill(int(child.read_text()), 0)
 
-    def test_ready_commits_pending_environment(self):
+    def test_ready_preserves_legacy_recovery_environment(self):
         old = self.var / '.previous-venv'
         old.mkdir()
         (old/'receipt').write_text('previous environment')
@@ -65,7 +67,7 @@ class FnOSLifecycle(unittest.TestCase):
         (self.app/'native_boot.py').write_text('import time; time.sleep(60)')
         try:
             self.assertEqual(self.run_script('main.sh','start'),0)
-            self.assertFalse(old.exists())
+            self.assertEqual((old/'receipt').read_text(), 'previous environment')
             self.assertTrue(self.python.is_file())
         finally:
             self.run_script('main.sh','stop')
