@@ -4,9 +4,11 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+import tarfile
 import tomllib
 
 from PIL import Image, ImageDraw
@@ -40,13 +42,14 @@ def _write_exec(path: Path, content: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument('--version', default='1.1.0', help='Semantic version X.Y.Z')
+    parser.add_argument('--version', default=runpy.run_path(str(ROOT / 'app/deployment.py'))['APP_VERSION'], help='Semantic version X.Y.Z')
     parser.add_argument('--app-id', default='photojetty', help='fnOS appname')
     parser.add_argument(
         '--fnpack',
         default=os.environ.get('FNPACK_BIN') or str(BUILD / 'fnpack'),
         help='Path to fnpack binary',
     )
+    parser.add_argument('--signed', action='store_true', help='Build for the fnOS store using the fnpack developer certificate')
     args = parser.parse_args()
     if not re.fullmatch(r'\d+\.\d+\.\d+', args.version):
         parser.error('--version must be X.Y.Z')
@@ -111,6 +114,8 @@ desktop_applaunchname = {args.app_id}.Application
         (app_dir / 'engine-requirements.txt').write_text('\n'.join(deps) + '\n', encoding='utf-8')
         shutil.copy2(ROOT / 'deploy' / 'gateway_key.py', app_dir / 'gateway_key.py')
         shutil.copy2(HERE / 'native_boot.py', app_dir / 'native_boot.py')
+        shutil.copy2(HERE / 'probe.py', app_dir / 'probe.py')
+        _write_exec(app_dir / 'sync.sh', (HERE / 'sync.sh').read_text())
         shutil.copytree(ui_out, app_dir / 'public')
 
         # Render brand icons
@@ -155,18 +160,34 @@ desktop_applaunchname = {args.app_id}.Application
         setup_venv = r"""#!/bin/bash
 set -euo pipefail
 PY_BIN="/var/apps/python312/target/bin/python3"
-if [ ! -x "${PY_BIN}" ]; then
-    PY_BIN="$(command -v python3 || true)"
-fi
-if [ -z "${PY_BIN}" ]; then
-    echo "未找到 Python 3.12 运行时，请先在应用中心安装 Python 3.12" >&2
+if ! "${PY_BIN}" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))'; then
+    echo "请在应用中心安装或修复官方 Python 3.12 运行时。" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
     exit 1
 fi
 chmod 700 "${TRIM_APPDEST}"
 # Initialize SMTP key BEFORE creating venv so TRIM_PKGVAR is still empty on first install
 "${PY_BIN}" -B "${TRIM_APPDEST}/gateway_key.py" --fnos-install
 VENV="${TRIM_PKGVAR}/venv"
-if [ ! -x "${VENV}/bin/python" ]; then
+previous=""
+restore_venv() {
+    rc=$?
+    if [[ -n "$previous" ]]; then
+        if [[ $rc == 0 ]]; then
+            rm -rf -- "$previous"
+        else
+            rm -rf -- "$VENV"
+            mv -- "$previous/venv" "$VENV"
+            rmdir "$previous"
+        fi
+    fi
+}
+trap restore_venv EXIT
+if [[ -e "$VENV" ]]; then
+    backup_dir=$(mktemp -d "${TRIM_PKGVAR}/.previous-venv.XXXXXX")
+    mv -- "$VENV" "$backup_dir/venv"
+    previous=$backup_dir
+fi
+if [[ ! -x "$VENV/bin/python" ]]; then
     "${PY_BIN}" -m venv "${VENV}"
 fi
 PIP="${VENV}/bin/pip"
@@ -178,107 +199,26 @@ if ! "${PIP}" install --disable-pip-version-check --no-cache-dir \
         -r "${TRIM_APPDEST}/requirements.txt" \
         -r "${TRIM_APPDEST}/engine-requirements.txt"
 fi
-"${VENV}/bin/python" -B "${TRIM_APPDEST}/gateway_key.py" --sync-accessible-native || true
-exit 0
+"${TRIM_APPDEST}/sync.sh"
 """
         _write_exec(pkg / 'cmd' / 'install_callback', setup_venv)
         _write_exec(pkg / 'cmd' / 'upgrade_callback', setup_venv)
-        _write_exec(
-            pkg / 'cmd' / 'config_callback',
-            '#!/bin/bash\n'
-            'set -euo pipefail\n'
-            'VENV_PY="${TRIM_PKGVAR}/venv/bin/python"\n'
-            'if [ -x "${VENV_PY}" ]; then\n'
-            '    "${VENV_PY}" -B "${TRIM_APPDEST}/gateway_key.py" --sync-accessible-native || true\n'
-            'fi\n'
-            'exit 0\n',
-        )
-        _write_exec(
-            pkg / 'cmd' / 'main',
-            r"""#!/bin/bash
-set -euo pipefail
-LOG_FILE="${TRIM_PKGVAR}/info.log"
-PID_FILE="${TRIM_PKGVAR}/app.pid"
-VENV_PY="${TRIM_PKGVAR}/venv/bin/python"
+        _write_exec(pkg / 'cmd' / 'config_callback', (HERE / 'sync.sh').read_text())
+        _write_exec(app_dir / 'service.sh', (HERE / 'main.sh').read_text())
+        _write_exec(pkg / 'cmd' / 'main', '#!/bin/bash\nexec "${TRIM_APPDEST}/service.sh" "$@"\n')
 
-check_process() {
-    [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null
-}
-
-status() {
-    if [ -r "${PID_FILE}" ]; then
-        pid=$(tr -d '[:space:]' < "${PID_FILE}")
-        if check_process "${pid}"; then
-            return 0
-        fi
-        rm -f "${PID_FILE}"
-    fi
-    return 1
-}
-
-start_process() {
-    if status; then
-        return 0
-    fi
-    "${VENV_PY}" -B "${TRIM_APPDEST}/native_boot.py" >> "${LOG_FILE}" 2>&1 &
-    pid=$!
-    printf "%s" "${pid}" > "${PID_FILE}"
-    for _ in 1 2 3 4 5 6; do
-        sleep 0.5
-        if ! check_process "${pid}"; then
-            rm -f "${PID_FILE}"
-            return 1
-        fi
-        if [ -S "${TRIM_APPDEST}/app.sock" ]; then
-            return 0
-        fi
-    done
-    if ! check_process "${pid}"; then
-        rm -f "${PID_FILE}"
-        return 1
-    fi
-    return 0
-}
-
-stop_process() {
-    if [ -r "${PID_FILE}" ]; then
-        pid=$(tr -d '[:space:]' < "${PID_FILE}")
-        if check_process "${pid}"; then
-            kill -TERM "${pid}" 2>/dev/null || true
-            for _ in $(seq 1 10); do
-                check_process "${pid}" || break
-                sleep 1
-            done
-            if check_process "${pid}"; then
-                kill -KILL "${pid}" 2>/dev/null || true
-            fi
-        fi
-        rm -f "${PID_FILE}"
-    fi
-    if command -v pkill >/dev/null 2>&1; then
-        pkill -u "$(id -u)" -TERM -f "icloudpd.*${TRIM_PKGVAR}/state-v1" 2>/dev/null || true
-        sleep 1
-        pkill -u "$(id -u)" -KILL -f "icloudpd.*${TRIM_PKGVAR}/state-v1" 2>/dev/null || true
-    fi
-    return 0
-}
-
-case "${1:-}" in
-    start) start_process ;;
-    stop) stop_process ;;
-    status) status ;;
-    *) exit 1 ;;
-esac
-""",
-        )
-
-        build_help = subprocess.run([str(fnpack), 'build', '--help'], capture_output=True, text=True, check=False)
         build_cmd = [str(fnpack), 'build']
-        if '--nosign' in (build_help.stdout + build_help.stderr):
+        if not args.signed:
             build_cmd.append('--nosign')
         subprocess.run(build_cmd, cwd=pkg, check=True)
         built_fpk = pkg / f'{args.app_id}.fpk'
-        dest = BUILD / f'{args.app_id}-native-{args.version}.fpk'
+        if args.signed:
+            with tarfile.open(built_fpk) as archive:
+                names = {str(Path(n)) for n in archive.getnames()}
+            if not {'META-INF/signature.json', 'META-INF/checksums.json', 'META-INF/developer.crt'} <= names:
+                raise SystemExit('fnpack 未生成签名包；请检查开发者证书与 fnpack 版本')
+        suffix = '-signed' if args.signed else ''
+        dest = BUILD / f'{args.app_id}-native-{args.version}{suffix}.fpk'
         shutil.copy2(built_fpk, dest)
         size_mb = dest.stat().st_size / (1024 * 1024)
         print(f'NATIVE_FPK_OK: {dest} ({size_mb:.2f} MB)')

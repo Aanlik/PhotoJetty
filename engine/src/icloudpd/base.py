@@ -47,7 +47,7 @@ from tqdm.contrib.logging import logging_redirect_tqdm
 from tzlocal import get_localzone
 
 from foundation.core import identity, map_, partial_1_1
-from icloudpd import download, exif_datetime
+from icloudpd import download, exif_datetime, photojetty_inventory
 from icloudpd.activity import activity_log
 from icloudpd.authentication import authenticator
 from icloudpd.autodelete import autodelete_photos
@@ -81,6 +81,7 @@ from pyicloud_ipd.item_type import AssetItemType  # fmt: skip
 from pyicloud_ipd.live_photo_mov_filename_policy import LivePhotoMovFilenamePolicy
 from pyicloud_ipd.raw_policy import RawTreatmentPolicy
 from pyicloud_ipd.services.photos import (
+    missing_master_ids,
     PhotoAlbum,
     PhotoAsset,
     PhotoLibrary,
@@ -939,6 +940,7 @@ class DownloadResult(NamedTuple):
     created_paths: tuple[str, ...] = ()
     expected_paths: tuple[str, ...] = ()
     conflicts: tuple[dict[str, Any], ...] = ()
+    pending_import: bool = False
 
 
 NOT_DOWNLOADED = DownloadResult(downloaded=False, present=False)
@@ -1063,6 +1065,50 @@ def download_builder(
                               asset=photo._asset_record.get("recordName"),
                               version=photo._asset_record.get("recordChangeTag")))
 
+    inventory = photojetty_inventory.active.get()
+    pending_import = False
+    media_proofs = {}
+    def inspect_component(path, component, media):
+        resource = dict(inventory.resource(photo, component, media), candidate=os.path.abspath(path))
+        if xmp_sidecar_only and inventory.metadata_only:
+            # No filename-only association: accept only a published, unchanged media record.
+            candidates = [path]
+            if file_match_policy == FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX:
+                candidates.append(add_size_suffix(path, media.size))
+            for candidate in candidates:
+                identity = dict(resource, candidate=os.path.abspath(candidate))
+                known = inventory.trusted(identity, os.path.abspath(candidate))
+                if known and resource['version']:
+                    media_proofs[known[0]] = known[1]
+                    return known[0], True, False, None
+            conflict("unverified", path, media.size, None)
+            return path, False, False, True
+        def write(sink):
+            return download.download_media(logger, False, icloud, photo, path, media, component,
+                                           filename_builder, temp_suffix, stream_sink=sink)
+        selected, known, problem = inventory.candidate(
+            resource, path, not (set_exif_datetime or dry_run or (xmp_sidecar and not inventory.cleanup_enabled)), write, xmp_requested=xmp_sidecar)
+        saved = not known and problem is None and selected != os.path.abspath(path)
+        if problem:
+            conflicts.append(problem)
+        return selected, known or saved, saved, problem
+
+    def verify_publication(path, component, media):
+        proof = photojetty_inventory.published.get()
+        sig = photojetty_inventory.stamp(path)
+        verified = bool(media.size and sig and proof == (os.path.abspath(path), sig, media.size))
+        inventory.record(dict(inventory.resource(photo, component, media), candidate=os.path.abspath(path)), os.path.abspath(path), sig, verified)
+        if not verified:
+            conflict("unverified", path, media.size, sig[2] if sig else None)
+        return verified
+
+    def transfer_failed(path, component, media):
+        if inventory is not None:
+            sig=photojetty_inventory.stamp(path)
+            conflicts.append(dict(**inventory.resource(photo, component, media),
+                                  reason="transfer",path=os.path.abspath(path),actual=sig[2] if sig else None,
+                                  stamp=sig,xmp="unverified" if xmp_sidecar else "not_requested"))
+
     # nothing is written in --only-print-filenames mode
     present = not only_print_filenames and not inspect_only
     # --until-found counts photos, not files: with several sizes, a photo counts once when
@@ -1159,7 +1205,7 @@ def download_builder(
                     original_download_path = None
                     logger.debug("%s deduplicated", truncate_middle(download_path, 96))
                     file_exists = exists_in_run(download_path)
-                    if managed and file_exists and size_in_run(download_path) != photo_size:
+                    if managed and inventory is None and file_exists and size_in_run(download_path) != photo_size:
                         conflict("size", download_path, photo_size, size_in_run(download_path))
                         logger.error("Existing candidate %s has %d bytes; expected %d. Keeping both originals.",
                                      download_path, size_in_run(download_path), photo_size)
@@ -1170,6 +1216,24 @@ def download_builder(
             if file_exists:
                 found_existing = True
                 logger.debug("%s already exists", truncate_middle(download_path, 96))
+
+        if inventory is not None:
+            download_path, file_exists, saved, problem = inspect_component(
+                original_download_path if file_exists and original_download_path else download_path,
+                download_size, version)
+            original_download_path = None
+            if problem:
+                if isinstance(problem, dict) and problem.get("reason") == "pending_import":
+                    pending_import = True
+                else:
+                    present = False
+                found_missing = True
+                counter.reset()
+                continue
+            if saved:
+                downloaded_any = True
+                created_paths.append(download_path)
+            photojetty_inventory.published.set(None)
 
         expected_paths.append(
             original_download_path if file_exists and original_download_path else download_path
@@ -1189,17 +1253,28 @@ def download_builder(
                 truncated_path = truncate_middle(download_path, 96)
                 logger.debug("Downloading %s...", truncated_path)
 
-                download_result = download.download_media(
-                    logger,
-                    dry_run,
-                    icloud,
-                    photo,
-                    download_path,
-                    version,
-                    download_size,
-                    filename_builder,
-                    temp_suffix,
-                )
+                if inventory is not None and set_exif_datetime and filename.lower().endswith((".jpg",".jpeg")):
+                    def prepare(stage):
+                        if not exif_datetime.get_photo_exif(logger,stage):
+                            exif_datetime.set_photo_exif(logger,stage,created_date.strftime("%Y:%m:%d %H:%M:%S"))
+                    inventory.prepare=prepare
+                try:
+                    download_result = download.download_media(
+                        logger,
+                        dry_run,
+                        icloud,
+                        photo,
+                        download_path,
+                        version,
+                        download_size,
+                        filename_builder,
+                        temp_suffix,
+                    )
+                finally:
+                    if inventory is not None:
+                        inventory.prepare=None
+                if not download_result:
+                    transfer_failed(download_path, download_size, version)
                 downloaded_any = downloaded_any or download_result
                 present = present and download_result
 
@@ -1213,6 +1288,7 @@ def download_builder(
 
                     if (
                         not dry_run
+                        and inventory is None
                         and set_exif_datetime
                         and is_jpeg(filename)
                         and not exif_datetime.get_photo_exif(logger, download_path)
@@ -1225,10 +1301,12 @@ def download_builder(
                             download_path,
                             created_date.strftime("%Y:%m:%d %H:%M:%S"),
                         )
-                    if not dry_run:
+                    if not dry_run and inventory is None:
                         download.set_utime(download_path, created_date)
                     logger.info("Downloaded %s", truncated_path)
                     if not dry_run:
+                        if inventory is not None and not verify_publication(download_path, download_size, version):
+                            present = False
                         created_paths.append(download_path)
                         activity_log.record_download(download_path)
 
@@ -1238,6 +1316,21 @@ def download_builder(
                 if xmp_sidecar_only and not dry_run:
                     os.makedirs(download_dir, exist_ok=True)
                 sidecar_path = download_path + ".xmp"
+                if managed and not dry_run:
+                    state, proof = photojetty_inventory.write_sidecar(
+                        logger,sidecar_path,photo._asset_record,download_size,
+                        media_proof=media_proofs.get(download_path))
+                    if inventory is not None:
+                        resource = dict(inventory.resource(photo,download_size,version),
+                                        component="xmp:"+download_size.value,candidate=os.path.abspath(sidecar_path))
+                        inventory.record(resource,os.path.abspath(sidecar_path),proof,
+                                         state in ("created","existing"),created=state=="created")
+                    if state=="created":
+                        created_paths.append(sidecar_path)
+                    elif state!="existing":
+                        conflict(state,sidecar_path)
+                        present=False
+                    continue
                 sidecar_existed = os.path.lexists(sidecar_path)
                 # With no manifest auto-delete may only replace a file written in this run.
                 keep_existing = (
@@ -1362,7 +1455,7 @@ def download_builder(
                             lp_download_path = add_size_suffix(lp_download_path, lp_photo_size)
                             logger.debug("%s deduplicated", truncate_middle(lp_download_path, 96))
                             lp_file_exists = exists_in_run(lp_download_path)
-                            if managed and lp_file_exists and size_in_run(lp_download_path) != lp_photo_size:
+                            if managed and inventory is None and lp_file_exists and size_in_run(lp_download_path) != lp_photo_size:
                                 conflict("size", lp_download_path, lp_photo_size, size_in_run(lp_download_path))
                                 logger.error("Existing live video %s has the wrong size; keeping both originals", lp_download_path)
                                 present = False
@@ -1371,6 +1464,20 @@ def download_builder(
                     if lp_file_exists:
                         found_existing = True
                         logger.debug("%s already exists", truncate_middle(lp_download_path, 96))
+                if inventory is not None:
+                    lp_download_path, lp_file_exists, saved, problem = inspect_component(lp_download_path, lp_size, version)
+                    if problem:
+                        if isinstance(problem, dict) and problem.get("reason") == "pending_import":
+                            pending_import = True
+                        else:
+                            present = False
+                        found_missing = True
+                        counter.reset()
+                        lp_file_exists = True  # Preserve this candidate; don't download over it.
+                    elif saved:
+                        downloaded_any = True
+                        created_paths.append(lp_download_path)
+                    photojetty_inventory.published.set(None)
                 if not lp_file_exists and not inspect_only:
                     if skip_downloads:
                         present = False
@@ -1390,6 +1497,8 @@ def download_builder(
                             filename_builder,
                             temp_suffix,
                         )
+                        if not download_result:
+                            transfer_failed(lp_download_path, lp_size, version)
                         downloaded_any = downloaded_any or download_result
                         present = present and download_result
                         if download_result:
@@ -1397,6 +1506,8 @@ def download_builder(
                                 planned_download_sizes[lp_download_path] = version.size
                             logger.info("Downloaded %s", truncated_path)
                             if not dry_run:
+                                if inventory is not None and not verify_publication(lp_download_path, lp_size, version):
+                                    present = False
                                 created_paths.append(lp_download_path)
                                 activity_log.record_download(lp_download_path)
                 expected_paths.append(lp_download_path)
@@ -1408,8 +1519,9 @@ def download_builder(
         counter.increment()
 
     return DownloadResult(
-        downloaded=downloaded_any and present,
-        present=present,
+        downloaded=downloaded_any and present and not pending_import,
+        present=present and not pending_import,
+        pending_import=pending_import and present,
         created_paths=tuple(created_paths),
         conflicts=tuple(conflicts),
         expected_paths=tuple(dict.fromkeys(expected_paths)),
@@ -1421,6 +1533,7 @@ def delete_photo(
     library_object: PhotoLibrary,
     photo: PhotoAsset,
     filename_builder: Callable[[PhotoAsset], str],
+    *, require_confirmation: bool = False,
 ) -> bool:
     """Delete a photo from the iCloud account. Returns False if iCloud asked to try again later."""
     clean_filename_local = filename_builder(photo)
@@ -1448,7 +1561,7 @@ def delete_photo(
         }
     )
     try:
-        library_object.session.post(
+        response = library_object.session.post(
             url, data=post_data, headers={"Content-type": "application/json"}
         )
     except PyiCloudAPIResponseException as error:
@@ -1458,6 +1571,15 @@ def delete_photo(
             raise
         logger.error("Could not delete %s in iCloud: %s", clean_filename_local, error)
         return False
+    if require_confirmation:
+        payload = response.json()
+        rows = payload.get("records") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            return False
+        row = rows[0]
+        if (row.get("recordName") != photo._asset_record["recordName"] or row.get("serverErrorCode")
+                or row.get("fields", {}).get("isDeleted", {}).get("value") != 1):
+            return False
     logger.info("Deleted %s in iCloud", clean_filename_local)
     return True
 
@@ -2070,17 +2192,21 @@ def core_single_run(
     listing_incomplete = False
     rebuild_baseline = os.environ.get("PHOTOJETTY_REBUILD_BASELINE") == "1"
     summary_path = os.environ.get("PHOTOJETTY_SUMMARY_PATH")
-    summary_stats: dict[str, Any] = {
-        "assets_scanned": 0,
-        "assets_downloaded": 0,
-        "assets_existing": 0,
-        "assets_failed": 0,
-        "assets_filtered": 0,
-        "files_downloaded": 0,
-        "files_deleted": 0,
-        "rebuilt_bound": 0,
-        "early_stopped": False,
-    }
+    asset_results: dict[str, str] = {}
+    new_files: set[str] = set()
+    def write_summary(complete: bool) -> None:
+        if summary_path:
+            counts = {key: 0 for key in ("downloaded", "existing", "failed", "filtered", "pending_import")}
+            for result in asset_results.values():
+                if result in counts:
+                    counts[result] += 1
+            _write_run_summary(summary_path, {
+                **summary_stats,
+                **{f"assets_{key}": value for key, value in counts.items()},
+                "assets_scanned": len(asset_results), "files_downloaded": len(new_files),
+                "listing_complete": complete,
+            })
+
     retry_fd = _stream_retry_fd(global_config, user_config)
     delays = iter((5, 15))
     # Keep deletion protections across immediate retries. Each cleanup attempt
@@ -2092,7 +2218,7 @@ def core_single_run(
     sidecars: SidecarTracker | None = None
     planned_download_sizes: dict[str, int] = {}
     while True:  # retry loop (not watch - only for immediate retries)
-        summary_stats = {
+        summary_stats: dict[str, Any] = {
             "assets_scanned": 0,
             "assets_downloaded": 0,
             "assets_existing": 0,
@@ -2106,6 +2232,8 @@ def core_single_run(
         auto_delete_manifest: AutoDeleteManifest | None = None
         authenticated = False
         prune_snapshot: PruneSnapshot | None = None
+        inventory = None
+        cleanup = None
         captured_responses: List[Mapping[str, Any]] = []
 
         def append_response(captured: List[Mapping[str, Any]], response: Mapping[str, Any]) -> None:
@@ -2172,6 +2300,12 @@ def core_single_run(
                     library_object = photos_service
 
                 library_object.ensure_indexing_checked()
+                if spec := os.environ.get("PHOTOJETTY_INVENTORY"):
+                    inventory = photojetty_inventory.Inventory(json.loads(spec), library_object.zone_id)
+                    inventory_token = photojetty_inventory.active.set(inventory)
+                    if rules := json.loads(spec).get("cleanup"):
+                        from icloudpd.photojetty_cleanup import Cleanup
+                        cleanup = Cleanup(inventory,rules)
 
                 if user_config.delete_list is not None:
                     return delete_from_list(
@@ -2361,6 +2495,7 @@ def core_single_run(
                             0 if photos_count is None else photos_count
                         )
                         photos_counter = 0
+                        album_records: set[str] = set()
                         # the first listed asset, which iCloud returns again for positions
                         # past the end of the listing on some accounts (#1562)
                         first_record_name: str | None = None
@@ -2397,28 +2532,41 @@ def core_single_run(
                                 # item = next(photos_iterator)
                                 should_delete = False
 
+                                if inventory is not None:
+                                    inventory.asset(item)
                                 passer_result = passer(item)
                                 download_result = (
                                     download_photo(consecutive_files_found, item)
                                     if passer_result
                                     else NOT_DOWNLOADED
                                 )
-                                summary_stats["assets_scanned"] += 1
-                                if download_result.conflicts:
-                                    summary_stats.setdefault("conflicts", []).extend(download_result.conflicts)
-                                if download_result.conflicts and user_config.xmp_sidecar_only:
-                                    summary_stats["assets_failed"] += 1
-                                elif not passer_result:
-                                    summary_stats["assets_filtered"] += 1
-                                elif download_result.downloaded:
-                                    summary_stats["assets_downloaded"] += 1
-                                    summary_stats["files_downloaded"] += len(
-                                        download_result.created_paths
-                                    )
-                                elif download_result.present:
-                                    summary_stats["assets_existing"] += 1
-                                elif not global_config.only_print_filenames and not user_config.xmp_sidecar_only and not rebuild_baseline:
-                                    summary_stats["assets_failed"] += 1
+                                if summary_path:
+                                    record_id = item._asset_record["recordName"]
+                                    album_records.add(record_id)
+                                    new_files.update(download_result.created_paths)
+                                    if download_result.conflicts:
+                                        if inventory is None:
+                                            summary_stats.setdefault("conflicts", []).extend(download_result.conflicts)
+                                        else:
+                                            for observation in download_result.conflicts:
+                                                inventory.observe(observation)
+                                    if download_result.pending_import and all(c.get("reason")=="pending_import" for c in download_result.conflicts):
+                                        outcome = "pending_import"
+                                    elif download_result.conflicts:
+                                        outcome = "failed"
+                                    elif not passer_result:
+                                        outcome = "filtered"
+                                    elif download_result.downloaded:
+                                        outcome = "downloaded"
+                                    elif download_result.present:
+                                        outcome = "downloaded" if asset_results.get(record_id) == "downloaded" else "existing"
+                                    elif global_config.only_print_filenames or user_config.xmp_sidecar_only or rebuild_baseline:
+                                        outcome = "scanned"
+                                    else:
+                                        outcome = "failed"
+                                    asset_results[record_id] = outcome
+                                    if cleanup and passer_result:
+                                        cleanup.remember(item,outcome)
                                 if auto_delete_manifest is not None and auto_delete_complete:
                                     try:
                                         record_id = item._asset_record["recordName"]
@@ -2449,21 +2597,21 @@ def core_single_run(
                                             summary_stats["rebuilt_bound"] = rebuilt_bound
                                         else:
                                             created_set = set(download_result.created_paths)
+                                            tracked = []
+                                            for path in download_result.expected_paths:
+                                                if not os.path.isfile(path):
+                                                    continue
+                                                if sidecars and path.endswith(".xmp") and path[:-4] in sidecars.cleanup_owners:
+                                                    continue
+                                                if path in created_set or auto_delete_manifest.is_tracked_path(asset_id, path):
+                                                    tracked.append(path)
+                                                elif sidecars and path.endswith(".xmp") and path[:-4] in sidecars.failed_writes:
+                                                    # Failed sidecars can veto deletion but never establish ownership.
+                                                    tracked.append(path)
+                                                else:
+                                                    auto_delete_manifest.observe_unowned(path)
                                             auto_delete_manifest.record_active(
-                                                asset_id,
-                                                [
-                                                    path
-                                                    for path in download_result.expected_paths
-                                                    if os.path.isfile(path)
-                                                    and not (sidecars and path.endswith(".xmp") and path[:-4] in sidecars.cleanup_owners)
-                                                    and (
-                                                        path in created_set
-                                                        or auto_delete_manifest.is_tracked_path(
-                                                            asset_id, path
-                                                        )
-                                                    )
-                                                ],
-                                                failed_sidecars=sidecars.failed_writes if sidecars else (),
+                                                asset_id, tracked, failed_sidecars=sidecars.failed_writes if sidecars else (),
                                             )
                                     except (OSError, ValueError, KeyError) as error:
                                         logger.warning("Skipping auto-delete: %s", error)
@@ -2584,9 +2732,9 @@ def core_single_run(
                                             item.calculate_filename(),
                                         )
                                         should_delete = False
-                                    elif item._asset_record["recordName"] in deleted_records:
-                                        # A stale page can still list an already deleted record.
-                                        should_delete = False
+                                if should_delete and item._asset_record["recordName"] in deleted_records:
+                                    # A stale page can still list an already deleted record.
+                                    should_delete = False
                                 if should_delete:
                                     # Create filename cleaner and builder for delete operations
                                     filename_cleaner_for_delete = build_filename_cleaner(
@@ -2612,7 +2760,8 @@ def core_single_run(
                                             )
                                         except (RequestException, PyiCloudConnectionErrorException):
                                             if sidecars is None:
-                                                raise
+                                                logger.error("Cloud deletion interrupted; not replaying", exc_info=True)
+                                                return 1
                                             # Apple may have applied the change before the response failed.
                                             logger.error(
                                                 "Cannot confirm iCloud deletion of %s. Stopping without retrying.",
@@ -2622,8 +2771,8 @@ def core_single_run(
 
                                     # A dry run leaves the album offset unchanged.
                                     if deleted and not user_config.dry_run:
+                                        deleted_records.add(item._asset_record["recordName"])
                                         if sidecars is not None:
-                                            deleted_records.add(item._asset_record["recordName"])
                                             sidecars.protect_deleted(download_result.expected_paths)
                                         photo_album.increment_offset(-1)
                                         deleted_in_album += 1
@@ -2654,6 +2803,40 @@ def core_single_run(
                         listed_everything = (
                             user_config.recent is None and user_config.until_found is None
                         )
+                        if inventory is not None:
+                            summary_stats["inventory_complete"] = bool(
+                                not user_config.albums and listed_everything and photos_counter == album_size
+                                and not status_exchange.get_progress().cancel
+                                and not library_object.indexing_state_ignored
+                                and not missing_master_ids(photo_album)
+                                and len(asset_results) == album_size
+                            )
+                        missing_masters = missing_master_ids(photo_album)
+                        if missing_masters:
+                            auto_delete_complete = prune_complete = False
+                            listing_incomplete = True
+                            asset_results.update(dict.fromkeys(missing_masters, "failed"))
+                            logger.error("Incomplete listing: %d assets had no media master", len(missing_masters))
+                            write_summary(False)
+                            status_exchange.get_progress().photos_last_message = "Incomplete listing: missing media master"
+                            status_exchange.get_progress().reset()
+                            continue
+                        # Standalone icloudpd permits a persistent count discrepancy after
+                        # re-querying. A managed backup cannot certify those missing entries.
+                        target_count = min(album_size, user_config.recent) if user_config.recent is not None else album_size
+                        intentional_stop = user_config.until_found is not None and should_break(consecutive_files_found)
+                        if summary_path and (
+                            status_exchange.get_progress().cancel
+                            or len(album_records) != photos_counter
+                            or (not intentional_stop and len(album_records) != target_count)
+                        ):
+                            auto_delete_complete = prune_complete = False
+                            listing_incomplete = True
+                            logger.error("Backup listing unverified: scanned %d of %d requested items",
+                                         len(album_records), target_count)
+                            write_summary(False)
+                            status_exchange.get_progress().reset()
+                            continue
                         if archive is not None and (
                             status_exchange.get_progress().cancel
                             or (listed_everything and photos_counter != album_size)
@@ -2864,6 +3047,7 @@ def core_single_run(
                                 if status_exchange.get_progress().cancel:
                                     raise ValueError("auto-delete was cancelled")
                                 auto_delete_manifest.active_ids = active_ids
+                                auto_delete_manifest.protect_shared_files()
                                 auto_delete_manifest.validate_generation()
                                 summary_stats["files_deleted"] += autodelete_photos(
                                     logger,
@@ -2892,6 +3076,22 @@ def core_single_run(
                                     return 1
                         if rebuild_baseline and not rebuild_saved:
                             return 1
+                if cleanup and not user_config.dry_run:
+                    if listing_incomplete or not summary_stats.get('inventory_complete') and (
+                            cleanup.rules.get('auto_delete') or cleanup.rules.get('prune_orphans')):
+                        cleanup.ticket("清理范围",None,None,inventory.roots[0],"本轮清单不足以验证清理范围")
+                    else:
+                        try:
+                            cleanup.finish(library_object,summary_stats.get('inventory_complete') and
+                                           not summary_stats.get('early_stopped') and not any(
+                                           r=='filtered' for r in asset_results.values()),
+                                           partial(delete_photo, require_confirmation=True))
+                        except (OSError,ValueError,KeyError,PyiCloudException,RequestException) as err:
+                            logger.warning("Cleanup deferred: %s",type(err).__name__)
+                            cleanup.ticket("清理检查",None,None,inventory.roots[0],"无法核实清单、文件或挂载状态")
+                    summary_stats["cleanup_held"]=cleanup.held
+                    summary_stats["files_deleted"]+=cleanup.done
+                    summary_stats["files_quarantined"]=cleanup.quarantined
         except AutoDeleteLockError as error:
             logger.warning("Skipping overlapping auto-delete run: %s", error)
             return 1
@@ -2946,6 +3146,7 @@ def core_single_run(
             UnrewindableBodyError,
         ) as error:
             logger.debug(error)
+            write_summary(False)
             if archive is not None and (retry_fd is None or not authenticated):
                 return 1
             if retry_fd is not None and authenticated:
@@ -2963,6 +3164,12 @@ def core_single_run(
                     delay,
                 )
                 time.sleep(delay)
+            elif not summary_path and archive is None:
+                # Standalone CLI replays a transient listing error while retaining the
+                # confirmed-delete ledger. Do not loop forever on a broken stream.
+                if next(delays, None) is None:
+                    logger.error("Standalone stream retry budget exhausted")
+                    return 1
             elif global_config.watch_with_interval is None:
                 logger.error(
                     "Stream error (%s); stopping run because bounded retry is not active",
@@ -2976,6 +3183,9 @@ def core_single_run(
             dump_responses(logger.debug, captured_responses)
             raise
         finally:
+            if inventory is not None:
+                photojetty_inventory.active.reset(inventory_token)
+                inventory.close()
             if auto_delete_manifest is not None:
                 try:
                     auto_delete_manifest.close()
@@ -2990,11 +3200,5 @@ def core_single_run(
         # In single run mode, we don't handle watch intervals - that's done at higher level
         break
 
-    _write_run_summary(
-        summary_path,
-        {
-            **summary_stats,
-            "listing_complete": not listing_incomplete,
-        },
-    )
+    write_summary(not listing_incomplete)
     return 1 if listing_incomplete else 0

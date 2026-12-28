@@ -1,0 +1,110 @@
+"""Run after npm run build in web/: python tests/ui/test_task_storage_browser.py."""
+import asyncio
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.parse import urlsplit
+
+from playwright.async_api import async_playwright, expect
+
+
+async def verify(url):
+    permission = dict(ok=True, writable=True, free_bytes=10**10, total_bytes=10**11)
+    extra = 'ext-aaaaaaaaaaaa'
+    roots = [dict(id=key, label=key, host_path='/'+key, permission=permission) for key in ['default',extra]]
+    plan = dict(rule=dict(mode='interval',hours='6'), manual_paused=False,auth='verified', timezone='UTC',pending=False,next=None)
+    state = dict(login=True, initialized=True,storage=True, manual=True,linked=True,version='one', taskName='Album',
+                 task=dict(email='test@example.com',region='com',folder='Photos',videos=True),
+                 archiveLabel='/default',archiveRoots={r['id']:dict(label=r['label'],host_path=r['host_path'],**permission) for r in roots},
+                 schedulerEnabled=True,schedule=plan,others={},recent=[dict(id='1'*24,action='sample',stage='cancelled',started=1)],history=[],active=None)
+    writes=[]
+    pending=None
+    async def api(route):
+        nonlocal pending
+        op=urlsplit(route.request.url).path.rsplit('/',1)[1]
+        data=route.request.post_data_json or {}
+        if op=='archive-dirs':
+            if data['root']==extra and pending:
+                gate=pending
+                await gate.wait()
+                return await route.fulfill(status=503,json={})
+            root=data['root']
+            result=dict(currentRoot=root,roots=roots,rootLabel=root,permission=permission,
+                        dirs=[dict(name='Directory-'+root,file_count=2,occupied=False)])
+        elif op=='state': result=state
+        elif op=='preview': result=dict(path='/photos/a.jpg', occupied=False, schedule=plan)
+        elif op in ('manual','start','task-add','save'):
+            writes.append((op,data))
+            result={'id':'1'*24}
+        elif op=='notice-list': result=[]
+        else: result={}
+        await route.fulfill(json=result)
+    async with async_playwright() as pw:
+        browser=await pw.chromium.launch(channel='chrome')
+        page=await browser.new_page(viewport={'width':1250,'height':900})
+        page.set_default_timeout(4000)
+        page.on('pageerror',lambda e: print('page error:',e))
+        await page.route('**/api/**',api)
+        page.on('dialog',lambda dialog: dialog.accept())
+        await page.goto(url)
+        button=lambda name: page.get_by_role('button',name=name,exact=True)
+        async def accounts(): await button('Apple 账号').click()
+        async def settings():
+            await accounts()
+            await button('设置 Album').click()
+        async def retry():
+            async with page.expect_request(lambda r:'/api/start' in r.url):
+                await button('重新试备份').click()
+        await retry()
+        await page.goto(url)
+        await accounts()
+        await retry()
+        assert [(op,d['action']) for op,d in writes]==[('start','sample')]*2, writes
+        await page.goto(url)
+        await settings()
+        await expect(page.get_by_text('全局自动派发已启用。')).to_be_visible()
+        for name,enter in [('Mouse',False),('Keyboard',True)]:
+            await button('选择 / 新建目录').click()
+            input_=page.get_by_placeholder('输入新子目录名，例如 家庭相册')
+            await input_.fill(name)
+            if enter: await input_.press('Enter')
+            else: await button('新建并选中').click()
+            await expect(page.get_by_placeholder('填 . 表示根目录，或选/建子目录')).to_have_value(name)
+            assert not any(op in ('save','task-add') for op,_ in writes)
+        await button('选择 / 新建目录').click()
+        await expect(page.get_by_text('Directory-default',exact=True)).to_be_visible()
+        pending=asyncio.Event()
+        await page.get_by_role('tab',name=extra,exact=False).click()
+        await expect(page.get_by_text('正在读取目录…')).to_be_visible()
+        assert not await page.locator('.dir-row').count()
+        pending.set()
+        await expect(page.get_by_text('目录不可选，请重试。')).to_be_visible()
+        assert not await page.locator('.dir-row').count()
+        await page.get_by_role('tab',name='default',exact=False).click()
+        await expect(page.get_by_text('Directory-default',exact=True)).to_be_visible()
+        pending=asyncio.Event()
+        await page.get_by_role('tab',name=extra,exact=False).click()
+        await expect(page.get_by_text('正在读取目录…')).to_be_visible()
+        await page.get_by_role('tab',name='default',exact=False).click()
+        await expect(page.get_by_text('Directory-default',exact=True)).to_be_visible()
+        pending.set()
+        await page.get_by_text('Directory-default',exact=True).click()
+        await expect(page.get_by_placeholder('填 . 表示根目录，或选/建子目录')).to_have_value('Directory-default')
+        for enabled, paused, text in [(False,False,'全局自动派发已关闭'),(True,True,'运行计划已手动暂停')]:
+            state['schedulerEnabled']=enabled
+            plan['manual_paused']=paused
+            await page.goto(url)
+            await settings()
+            await expect(page.get_by_text(text,exact=False)).to_be_visible()
+        assert not any(op in ('save','task-add','manual') for op,_ in writes)
+        await browser.close()
+
+
+if __name__=='__main__':
+    public=Path(__file__).resolve().parents[2]/'web/dist'
+    with ThreadingHTTPServer(('127.0.0.1',0),partial(SimpleHTTPRequestHandler,directory=public)) as srv:
+        Thread(target=srv.serve_forever,daemon=True).start()
+        try: asyncio.run(verify(f'http://127.0.0.1:{srv.server_port}'))
+        finally: srv.shutdown()
+    print('PASS: sample retries, draft-only directory creation, stale root rejection, scheduler status')

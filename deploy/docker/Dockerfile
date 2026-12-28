@@ -25,6 +25,9 @@ COPY LICENSE ./
 COPY engine/LICENSE.md ./ENGINE_LICENSE.md
 COPY engine/src ./engine/src
 COPY app ./app
+ARG PHOTOJETTY_VERSION
+COPY deploy/build_version.py /tmp/build_version.py
+RUN python /tmp/build_version.py app/deployment.py "${PHOTOJETTY_VERSION:-}" && rm /tmp/build_version.py
 COPY deploy/docker/entrypoint.py ./entrypoint.py
 COPY --from=web-builder /src/web/dist ./public
 

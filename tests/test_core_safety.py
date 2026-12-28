@@ -367,8 +367,11 @@ class TestSummaryScheduleAndUpdateCheck(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         for rel in ('README.md', 'deploy/docker/README.md'):
             content = (root / rel).read_text(encoding='utf-8')
-            self.assertIn('chmod 400 smtp.key', content)
+            self.assertIn('create-smtp-key.sh', content)
             self.assertNotIn('chmod 600 smtp.key', content)
+        helper = (root / 'deploy/docker/create-smtp-key.sh').read_text()
+        self.assertIn('chown 1000:1000', helper)
+        self.assertIn('chmod 0400', helper)
 
 
 class TestBatch2ReliabilityUpgrades(unittest.TestCase):
@@ -446,8 +449,8 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
 
             runner = Runner(state, FakeVol(), fake_engine)
             try:
-                task = _make_scope_task()
-                task.advanced = None
+                from app.config import Task
+                task = Task.parse(_make_task_dict())
                 runner.db.execute(
                     'INSERT INTO sessions VALUES(?,?,?,0)',
                     (task.identity, 'gen1', int(time.time())),
@@ -610,8 +613,8 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
 
             runner = Runner(state, FakeVol(), exploding_engine)
             try:
-                task = _make_scope_task()
-                task.advanced = None
+                from app.config import Task
+                task = Task.parse(_make_task_dict())
                 runner.db.execute(
                     'INSERT INTO sessions VALUES(?,?,?,0)',
                     (task.identity, 'gen1', int(time.time())),
@@ -666,6 +669,8 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
                     'Response': object,
                     'update_mtime': lambda *a, **kw: None,
                     'DownloadSizeMismatchError': RuntimeError,
+                    'photojetty_inventory': SimpleNamespace(active=SimpleNamespace(get=lambda: None),
+                                                           authorize_publication=lambda: None),
                 }
                 exec(source[pub_start:pub_end] + '\n\n' + source[crt_start:crt_end] + '\n\n' + source[dl_start:dl_end], ns)
                 download_response_to_path = ns['download_response_to_path']
@@ -681,15 +686,10 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
         import logging
         from unittest import mock
 
-        dl_py = Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'download.py'
-        source = dl_py.read_text(encoding='utf-8')
-        self.assertIn('partial(download_response_to_path, logger=logger)', source)
-        self.assertIn('if not os.path.exists(temp_download_path):\n                        return False', source)
-
         try:
             from icloudpd.download import download_media
-        except ModuleNotFoundError:
-            return
+        except ModuleNotFoundError as error:
+            self.skipTest(f"vendored engine test environment required: {error}")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -785,11 +785,6 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
             finally:
                 notices.close()
                 runner.close()
-
-    def test_base_py_gist_prompt_removed_and_xmp_only_excluded_from_failed(self):
-        src = (Path(__file__).resolve().parents[1] / 'engine' / 'src' / 'icloudpd' / 'base.py').read_text(encoding='utf-8')
-        self.assertNotIn('Include a link to the Gist', src)
-        self.assertIn('and not user_config.xmp_sidecar_only and not rebuild_baseline:', src)
 
     def test_log_classification_reduces_download_and_delete_noise(self):
         from app.run_logs import classify_log_line

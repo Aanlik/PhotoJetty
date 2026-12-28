@@ -11,6 +11,7 @@ export type RunSummary = {
   files_downloaded?: number;
   skipped: number;
   failed_assets?: number;
+  pending_import?: number;
   conflicts?: {reason: string; path: string; expected: number | null; actual: number | null}[];
   rebuilt_bound?: number;
   deleted: number;
@@ -270,6 +271,7 @@ export function RunLogsPanel({
                       : ""}
                   </strong>
                 </div>
+                {!!summary.pending_import && <div className="coverage-metric"><span>已有资产待核验</span><strong>{summary.pending_import}</strong></div>}
                 {(summary.failed_assets ?? 0) > 0 && (
                   <div className="coverage-metric">
                     <span>失败资产</span>

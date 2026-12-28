@@ -44,7 +44,7 @@ const credential: Record<string, string> = {
 const events = [
   ["renew", "会话建议续验"],
   ["expired", "账号需要重新验证"],
-  ["storage", "严重任务异常（存储、引擎超时）"],
+  ["storage", "备份异常（停备、文件不完整、存储或引擎错误）"],
 ] as const;
 
 type SmtpPreset = {
@@ -300,7 +300,7 @@ export function Smtp({
             {s.simulator
               ? "本地模拟模式，不向外发送邮件。"
               : transportEnabled
-                ? "已接入 STARTTLS 邮件投递服务，保存凭据并启用后可发送真实告警邮件。"
+                ? "保存凭据并启用后，将通过加密连接发送邮件。"
                 : "当前未连接投递服务，仅保存配置。"}
           </small>
         </div>

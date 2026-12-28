@@ -387,6 +387,7 @@ def sync_accessible_native(env):
     lock_fd = os.open(state_dir / 'authorized-mounts.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        blocked = state_dir / 'mounts-sync-error.txt'
         forbidden = (appdest, pkgvar, pkgetc)
         share_roots = set()
         for part in env.get('TRIM_DATA_SHARE_PATHS', '').split(':'):
@@ -425,6 +426,7 @@ def sync_accessible_native(env):
                 os.replace(tmp, manifest_path)
             finally:
                 tmp.unlink(missing_ok=True)
+        blocked.unlink(missing_ok=True)
         return mounts
     finally:
         os.close(lock_fd)

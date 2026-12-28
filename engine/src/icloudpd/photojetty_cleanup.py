@@ -1,0 +1,341 @@
+"""Managed post-backup cleanup. Never grant destructive CLI flags to the download worker."""
+import datetime
+import json
+import logging
+import os
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+from icloudpd.photojetty_inventory import encode, stamp
+from icloudpd.prune import library_photo_ids, MEDIA_EXTENSIONS
+from pyicloud_ipd.services.photos import missing_master_ids
+
+
+class Cleanup:
+    def __init__(self, inv, rules):
+        self.inv, self.rules, self.db = inv, rules, inv.db
+        self.held = self.done = self.quarantined = 0
+        self.db.execute("""CREATE TEMP TABLE cleanup_candidates(
+            asset TEXT PRIMARY KEY, revision TEXT, master TEXT, name TEXT, required TEXT, outcome TEXT, age INTEGER)""")
+
+    def remember(self, item, outcome):
+        required = {}
+        for size, version in item.versions.items():
+            if size.value in ('original','alternative','adjusted'):
+                required[type(size).__name__+':'+size.value] = [version.checksum,version.size]
+        age = ((datetime.datetime.now(datetime.timezone.utc)-item.created).days
+               if item.has_asset_date else None)
+        self.db.execute("INSERT OR REPLACE INTO cleanup_candidates VALUES(?,?,?,?,?,?,?)",
+            (item._asset_record.get('recordName'),item._asset_record.get('recordChangeTag'),
+             item.id,item.filename,encode(required),outcome,age))
+
+    def ticket(self, rule, asset, rev, path, detail=None, *, require_choice=False, evidence=None):
+        """A previously disputed operation never becomes automatic just because evidence improved."""
+        inv=self.inv
+        key=encode([rule,asset,rev,str(path),inv.zone,inv.volume,inv.settings,evidence])
+        row=self.db.execute("""SELECT id,decision,excluded_run FROM backup_conflict
+            WHERE (task,account,destination)=(?,?,?) AND json_extract(observation,'$.gate')=?""",(*inv.scope,key)).fetchone()
+        if row and row[1]=='verified':
+            return False
+        if row and row[1]=='retry' and row[2]!=inv.run and not detail:
+            return row[0]
+        previous = asset and self.db.execute("""SELECT 1 FROM backup_conflict WHERE
+            (task,account,destination)=(?,?,?) AND json_extract(observation,'$.asset')=? AND
+            json_extract(observation,'$.rule')=? AND decision!='verified' LIMIT 1""",(*inv.scope,asset,rule)).fetchone()
+        if detail or require_choice or row or previous:
+            if not row:
+                obs=dict(gate=key,asset=asset,version=rev,path=str(path),reason="cleanup",
+                         detail=detail or '请确认此项清理对象',rule=rule,can_retry=True,
+                         cleanup_settings=inv.settings)
+                self.db.execute("""INSERT INTO backup_conflict(task,account,destination,observation,last_run)
+                    VALUES(?,?,?,?,?)""",(*inv.scope,encode(obs),inv.run))
+            else:
+                self.db.execute("""UPDATE backup_conflict SET last_run=?,decision=CASE
+                    WHEN decision='retry' AND ? AND excluded_run IS NOT ? THEN 'open' ELSE decision END
+                    WHERE id=?""",(inv.run,bool(detail),inv.run,row[0]))
+            self.held+=1
+            return False
+        return True
+
+    def claim_ticket(self, permit):
+        if type(permit) is int:
+            changed=self.db.execute("""UPDATE backup_conflict SET decision='running',claim=?
+                WHERE id=? AND decision='retry' AND excluded_run IS NOT ?""",(self.inv.run,permit,self.inv.run))
+            if changed.rowcount!=1:
+                self.held+=1
+                return False
+        return True
+
+    def move_group(self,permit,paths,*,remove):
+        if not self.claim_ticket(permit):
+            return
+        try:
+            for path,proof in paths:
+                self.move(path,proof,remove=remove)
+        except Exception:
+            if type(permit) is int:
+                self.db.execute("UPDATE backup_conflict SET decision='interrupted',claim=NULL WHERE id=?",(permit,))
+            raise
+        self.finish_ticket(permit)
+
+    def finish_ticket(self, permit):
+        if type(permit) is int:
+            self.db.execute("UPDATE backup_conflict SET decision='verified',claim=NULL WHERE id=?",(permit,))
+
+    def refs(self, asset, *, current=False):
+        q="""SELECT resource,path,stamp,verified FROM inventory_reference
+            WHERE (task,account,destination)=(?,?,?) AND json_extract(resource,'$.asset')=?"""
+        args=(*self.inv.scope,asset)
+        if current:
+            q+=' AND last_run=?'
+            args+= (self.inv.run,)
+        return [(json.loads(r),Path(p),json.loads(s),v) for r,p,s,v in self.db.execute(q,args)
+                if json.loads(r)['zone']==self.inv.zone and json.loads(r)['volume']==self.inv.volume]
+
+    def matches(self, path, proof):
+        return (proof and any(path.is_relative_to(root) for root in self.inv.roots)
+                and path.parent.resolve()==path.parent and stamp(path)==proof)
+
+    def cloud(self, library, candidate, rule, delete, *, list_proof=None):
+        asset,rev,master,name,required,outcome,_=candidate
+        refs=self.refs(asset,current=True)
+        def ok():
+            if list_proof and stamp(list_proof[0])!=list_proof[1]:
+                return False
+            versions=json.loads(required)
+            components={r['component']:(r,p,s) for r,p,s,v in refs if v and r['version']==rev
+                        and r['master']==master and self.matches(p,s)}
+            if not rev or not master or outcome not in ('existing','downloaded') or 'AssetVersionSize:original' not in versions:
+                return False
+            for key,(checksum,size) in versions.items():
+                if not checksum or not size or key not in components:
+                    return False
+                r,p,s=components[key]
+                if r['resource']!=checksum or s[2]!=size:
+                    return False
+                if key.startswith('AssetVersionSize:'):
+                    xmp=components.get('xmp:'+key.split(':')[1])
+                    if not xmp or xmp[1]!=Path(str(p)+'.xmp') or xmp[0]['resource']!=checksum:
+                        return False
+            return True
+        path=next((p for r,p,_,_ in refs if r['component']=='AssetVersionSize:original'),name)
+        self.inv.guard()
+        permit=self.ticket(rule,asset,rev,path,None if ok() else '原件、XMP、云端版本或实况组件未全部验证',
+                           require_choice=bool(list_proof),evidence=list_proof)
+        if not permit:
+            return
+        # Persist the exact request before sending. A lost response or crash never replays it.
+        key=encode([self.inv.scope,self.inv.zone,asset,rev])
+        sent=self.db.execute('SELECT state FROM cleanup_request WHERE identity=?',(key,)).fetchone()
+        if sent and sent[0]=='done':
+            self.finish_ticket(permit)
+            return
+        if sent and permit is True:
+            self.ticket(rule,asset,rev,path,'上次云端请求结果不明，需人工核对')
+            return
+        self.inv.guard()
+        if not ok():
+            self.ticket(rule,asset,rev,path,'执行前本地文件已变化')
+            return
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            if not self.claim_ticket(permit):
+                return
+            self.db.execute("INSERT OR REPLACE INTO cleanup_request VALUES(?,'pending')",(key,))
+        item=SimpleNamespace(_asset_record={'recordName':asset,'recordChangeTag':rev})
+        try:
+            done=delete(logging.getLogger(__name__),library,item,lambda _:name)
+        except Exception:
+            done=False
+        if done:
+            self.db.execute("UPDATE cleanup_request SET state='done' WHERE identity=?",(key,))
+            self.finish_ticket(permit)
+            self.done+=1
+        else:
+            if type(permit) is int:
+                self.db.execute("UPDATE backup_conflict SET decision='open',claim=NULL WHERE id=?",(permit,))
+            self.ticket(rule,asset,rev,path,'云端未确认删除，原请求不会自动重放')
+
+    def cloud_list(self, library, delete):
+        from icloudpd.base import read_delete_list, _asset_names, _entry_matches, _asset_size
+        path=Path(self.inv.roots[0])/self.rules['delete_list']
+        before=stamp(path)
+        if not before:
+            raise ValueError('清单不可读')
+        entries=read_delete_list(str(path),bool(self.rules.get('delete_list_allow_undated')))
+        if len(entries)>self.rules.get('delete_list_max',50):
+            raise ValueError('清单超过上限')
+        by_name={}
+        for e in entries:
+            by_name.setdefault(e.key,[]).append(e)
+        found={e.line:set() for e in entries}
+        def inspect(item):
+            if _asset_size(item) is None:
+                # A missing original could match a suffixed name; no destructive guess.
+                raise ValueError('图库含缺失原件信息的记录，无法排除清单重名')
+            for name in _asset_names(item):
+                for e in by_name.get(name,()):
+                    if _entry_matches(e,item):
+                        found[e.line].add((item._asset_record['recordName'],item._asset_record.get('recordChangeTag')))
+        library_photo_ids(library,inspect)
+        for e in entries:
+            if stamp(path)!=before:
+                raise ValueError('清单已变化')
+            if len(found[e.line])!=1:
+                self.ticket('按清单删除',None,None,f'{path.name} · 第 {e.line} 行：{e.name}','清单项没有唯一匹配的云端资产')
+                continue
+            asset,rev=next(iter(found[e.line]))
+            row=self.db.execute('SELECT * FROM cleanup_candidates WHERE asset=? AND revision=?',(asset,rev)).fetchone()
+            if row:
+                self.cloud(library,row,'按清单删除',delete,list_proof=[str(path),before,e.line])
+            else:
+                self.ticket('按清单删除',asset,rev,e.name,'不在本轮已备份范围')
+
+    def local(self, library, full):
+        inv=self.inv
+        rule='隔离孤立文件' if self.rules.get('prune_orphans') else '同步删除本地文件'
+        if not full or (rule=='隔离孤立文件' and library.library_type!='shared'):
+            self.ticket(rule,None,None,inv.roots[0],'未取得所需图库的完整清单，本轮不判断本地文件已失去引用')
+            return
+        visible={a:m for a,m in self.db.execute('SELECT asset,master FROM inventory_asset WHERE run=?',(inv.run,))}
+        active=library_photo_ids(library,expected_visible=visible)
+        deleted=set()
+        if self.rules.get('auto_delete'):
+            album=library.recently_deleted
+            n=len(album)
+            deleted={(i._asset_record['recordName'],i.id) for i in album}
+            if len(deleted)!=n or len(album)!=n or missing_master_ids(album):
+                raise ValueError('最近删除清单不完整')
+        rows=self.db.execute("""SELECT DISTINCT json_extract(resource,'$.asset') FROM inventory_reference
+            WHERE (task,account,destination)=(?,?,?)""",inv.scope).fetchall()
+        for (asset,) in rows:
+            key=encode([inv.scope,inv.zone,inv.volume,inv.settings,asset])
+            refs=self.refs(asset)
+            if asset in visible or any(r['master'] in active for r,*_ in refs):
+                self.db.execute('DELETE FROM cleanup_absence WHERE identity=?',(key,))
+                continue
+            if not refs or not any(os.path.lexists(p) for _,p,_,_ in refs):
+                continue
+            if self.rules.get('auto_delete') and not any((asset,r['master']) in deleted for r,*_ in refs):
+                continue
+            prior=self.db.execute('SELECT run FROM cleanup_absence WHERE identity=?',(key,)).fetchone()
+            self.db.execute('INSERT OR REPLACE INTO cleanup_absence VALUES(?,?)',(key,inv.run))
+            if not prior or prior[0]==inv.run:
+                continue
+            media=next(((r,p) for r,p,_,_ in refs if r['component']=='AssetVersionSize:original'),None)
+            rev=media[0]['version'] if media else None
+            paths={p:s for _,p,s,_ in refs}
+            def eligible():
+                if not rev or not media or Path(str(media[1])+'.xmp') not in paths:
+                    return False
+                for r,p,s,v in refs:
+                    if (not v or not r.get('resource') or not r.get('master') or r['version']!=rev
+                            or not self.matches(p,s)):
+                        return False
+                    # A second task, zone or asset may still require this same inode.
+                    if self.db.execute("""SELECT 1 FROM inventory_reference WHERE (path=? OR
+                        (json_extract(stamp,'$[0]')=? AND json_extract(stamp,'$[1]')=?))
+                        AND NOT ((task,account,destination)=(?,?,?) AND json_extract(resource,'$.asset')=?
+                        AND json_extract(resource,'$.zone')=json(?)) LIMIT 1""",
+                        (str(p),s[0],s[1],*inv.scope,asset,encode(inv.zone))).fetchone():
+                        return False
+                return True
+            inv.guard()
+            permit=self.ticket(rule,asset,rev,media[1] if media else refs[0][1],
+                               None if eligible() else '归属、XMP、文件状态或其他资产引用无法核实')
+            if not permit:
+                continue
+            self.move_group(permit,paths.items(),remove=rule=='同步删除本地文件')
+        if self.rules.get('prune_orphans_adopt_existing'):
+            # Adoption of an unindexed file is never automatic. Restrict to flat orphan
+            # candidates and re-enumerate all visible and hidden expected names before moving.
+            if self.rules.get('folder_structure')!='none':
+                return
+            from icloudpd.base import _asset_names
+            names=set()
+            def reserve(item):
+                for name in _asset_names(item):
+                    names.update((name.casefold(),(name+'.xmp').casefold()))
+            library_photo_ids(library,reserve,expected_visible=visible)
+            children=list(Path(inv.roots[0]).iterdir())
+            from collections import Counter
+            stems=Counter(p.stem.casefold() for p in children)
+            filenames={p.name.casefold() for p in children}
+            for p in children:
+                if p.suffix.lower() not in MEDIA_EXTENSIONS or p.name.casefold() in names:
+                    continue
+                proof=stamp(p)
+                if not proof or self.db.execute('SELECT 1 FROM inventory_reference WHERE path=?',(str(p),)).fetchone():
+                    continue
+                # Never move just one component of an unindexed Live Photo or sidecar pair.
+                siblings=stems[p.stem.casefold()]>1 or (p.name+'.xmp').casefold() in filenames
+                permit=self.ticket('隔离未认领文件',None,None,p,
+                                   '有同名组件，需要先核对归属' if siblings else None,
+                                   require_choice=True,evidence=proof)
+                if permit:
+                    self.move_group(permit,[(p,proof)],remove=False)
+
+    def move(self,path,proof,*,remove):
+        from contextlib import ExitStack
+        inv=self.inv
+        inv.guard()
+        if not self.matches(path,proof):
+            raise ValueError('本地文件发生变化')
+        root=next(Path(r) for r in inv.roots if path.is_relative_to(r))
+        flags=os.O_DIRECTORY|os.O_RDONLY|os.O_NOFOLLOW
+        with ExitStack() as stack:
+            def pin(name, parent=None):
+                fd=os.open(name,flags,dir_fd=parent)
+                stack.callback(os.close,fd)
+                return fd
+            rootfd=pin(root)
+            src=rootfd
+            for segment in path.relative_to(root).parts[:-1]:
+                src=pin(segment,src)
+            quarantine='.icloudpd-pruned'
+            try: os.mkdir(quarantine,0o700,dir_fd=rootfd)
+            except FileExistsError: pass
+            q=pin(quarantine,rootfd)
+            batch=uuid.uuid4().hex
+            os.mkdir(batch,0o700,dir_fd=q)
+            dst=pin(batch,q)
+            inv.guard()
+            info=os.stat(path.name,dir_fd=src,follow_symlinks=False)
+            if [info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns]!=proof:
+                raise ValueError('本地文件发生变化')
+            os.rename(path.name,path.name,src_dir_fd=src,dst_dir_fd=dst)
+            moved=os.stat(path.name,dir_fd=dst,follow_symlinks=False)
+            if (moved.st_dev,moved.st_ino,moved.st_size,moved.st_mtime_ns)!=tuple(proof[:4]):
+                raise ValueError('移动时文件发生变化，已保留隔离副本')
+            if remove:
+                inv.guard()
+                os.unlink(path.name,dir_fd=dst)
+                os.rmdir(batch,dir_fd=q)
+            if not remove:
+                logging.getLogger(__name__).info("Quarantined %s to %s",path,root/quarantine/batch/path.name)
+            if remove:
+                self.done+=1
+            else:
+                self.quarantined+=1
+
+    def finish(self, library, full, delete):
+        if self.rules.get('auto_delete') or self.rules.get('prune_orphans'):
+            self.local(library,full)
+        elif self.rules.get('delete_list'):
+            self.cloud_list(library,delete)
+        else:
+            days=self.rules.get('keep_icloud_recent_days')
+            for row in self.db.execute('SELECT * FROM cleanup_candidates'):
+                if self.rules.get('delete_after_download') and row[5]=='downloaded':
+                    self.cloud(library,row,'下载后删除云端原件',delete)
+                elif self.rules.get('delete_after_download') and row[5]=='existing':
+                    # A held download may now be verified. Only revisit an existing ticket.
+                    if self.db.execute("""SELECT 1 FROM backup_conflict WHERE (task,account,destination)=(?,?,?)
+                        AND json_extract(observation,'$.asset')=? AND json_extract(observation,'$.rule')=?""",
+                        (*self.inv.scope,row[0],'下载后删除云端原件')).fetchone():
+                        self.cloud(library,row,'下载后删除云端原件',delete)
+                elif days is not None and row[6] is not None and row[6]>=days:
+                    self.cloud(library,row,'按天数清理云端',delete)
+                elif self.rules.get('delete_after_download') and row[5]=='failed':
+                    self.cloud(library,row,'下载后删除云端原件',delete)

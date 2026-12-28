@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 jobs:
   backend:
@@ -42,3 +43,39 @@ jobs:
         run: |
           npm ci
           npm run build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Exercise browser interactions
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chrome
+          python tests/ui/test_task_storage_browser.py
+          python tests/ui/test_conflict_browser.py
+
+  engine-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: icloud-photos-downloader/icloud_photos_downloader
+          ref: 3801d2676c32f8c173c92e64026a8ce4e97cb677
+          path: .upstream
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Exercise PhotoJetty contracts with original upstream fixtures
+        run: |
+          python -c "import tomllib,pathlib; print('\n'.join(tomllib.loads(pathlib.Path('engine/pyproject.toml').read_text())['project']['dependencies']))" > /tmp/engine-requirements.txt
+          pip install -r requirements.txt -r /tmp/engine-requirements.txt pytest mock freezegun vcrpy pytest-timeout
+          root=$PWD
+          cd .upstream
+          TZ=Etc/UTC PYTHONPATH="$root/engine/src:$PWD:$root" python -m pytest -q "$root/tests/upstream"
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f deploy/docker/Dockerfile --build-arg PHOTOJETTY_VERSION=1.0.123 -t photojetty-ci .
+      - run: python3 tests/system/docker_smoke.py photojetty-ci 1.0.123

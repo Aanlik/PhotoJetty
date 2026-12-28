@@ -10,6 +10,7 @@ import stat
 
 from .volume import DIR, ManagedTarget, RootFault, TargetFault, marker, writable
 
+LEDGER_ID = re.compile(r'^(?:ext-[0-9a-f]{12}|[0-9a-f]{16})$')
 ROOT_ID = re.compile(r'^ext-[0-9a-f]{12}$')
 MANIFEST_NAME = 'authorized-mounts.json'
 
@@ -31,6 +32,8 @@ def _is_forbidden_mount_path(cpath: Path, state_resolved: Path) -> bool:
 def load_mounts(state: Path) -> list[dict]:
     """Read verified authorized mounts written by host-side cmd/config_callback."""
     from . import deployment
+    if getattr(deployment, 'NATIVE_HOST', False) and (state / 'mounts-sync-error.txt').exists():
+        return []
     path = state / MANIFEST_NAME
     if not path.is_file() or path.is_symlink():
         return []
@@ -110,13 +113,60 @@ _ROOT_MARKER = '.photojetty-root'
 def _load_bindings(state: Path | None) -> set[str]:
     if state is None:
         return set()
+    path = state / _BINDINGS_FILE
+    receipt = state / '.root-bindings-initialized'
     try:
-        data = json.loads((state / _BINDINGS_FILE).read_text(encoding='utf-8'))
-        if isinstance(data, list):
-            return {x for x in data if isinstance(x, str)}
+        if path.is_symlink():
+            raise ValueError
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if (not isinstance(data,list) or not data or
+                not all(isinstance(x,str) and LEDGER_ID.fullmatch(x) for x in data) or len(set(data)) != len(data)):
+            raise ValueError
+        if not receipt.exists():
+            receipt.touch(mode=0o600, exist_ok=True)
+        return set(data)
+    except FileNotFoundError:
+        if not os.path.lexists(receipt) and not os.path.lexists(path):
+            return set()
     except (OSError, ValueError):
         pass
-    return set()
+    raise RootFault('binding_ledger')
+
+
+def migrate_legacy_bindings(state, catalog, db):
+    """An upgrade without a ledger must still verify roots already configured or used."""
+    migration = state / '.root-bindings-migrated'
+    receipt = state / '.root-bindings-initialized'
+    if os.path.lexists(state / _BINDINGS_FILE):
+        if not os.path.lexists(receipt):
+            receipt.touch(mode=0o600)
+        return
+    if os.path.lexists(receipt) or migration.exists():
+        return
+    roots = {row[0] for row in db.execute("SELECT DISTINCT root FROM backup_verified")
+             if row[0] and ROOT_ID.fullmatch(row[0])}
+    for plan in catalog.items.values():
+        snap = plan.config.read()
+        if snap.repair:
+            roots.update(m['id'] for m in load_mounts(state))
+        elif snap.task and snap.task.archive_root:
+            roots.add(snap.task.archive_root)
+    if roots:
+        # Record all at once. Never touch a marker on a volume during migration.
+        _write_bindings(state, roots)
+    migration.touch(mode=0o600)
+
+
+def _write_bindings(state, bound):
+    from tempfile import NamedTemporaryFile
+    with NamedTemporaryFile(mode='w', dir=state, delete=False) as out:
+        json.dump(sorted(bound), out)
+        tmp = Path(out.name)
+    try:
+        (state / '.root-bindings-initialized').touch(mode=0o600, exist_ok=True)
+        os.replace(tmp, state / _BINDINGS_FILE)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _save_binding(state: Path | None, root_id: str) -> None:
@@ -126,10 +176,7 @@ def _save_binding(state: Path | None, root_id: str) -> None:
     if root_id in bound:
         return
     bound.add(root_id)
-    path = state / _BINDINGS_FILE
-    tmp = state / f'.{_BINDINGS_FILE}.tmp'
-    tmp.write_text(json.dumps(sorted(bound)), encoding='utf-8')
-    os.replace(tmp, path)
+    _write_bindings(state, bound)
 
 
 def _read_regular_marker(dir_fd: int, name: str) -> bytes | None:
@@ -173,6 +220,25 @@ class AuthorizedVolume:
         self.require_mount = False
         self.private = False
 
+    def _check_current_grant(self):
+        from . import deployment
+        if self.state is None or not getattr(deployment, 'NATIVE_HOST', False):
+            return
+        try:
+            if (self.state / 'mounts-sync-error.txt').exists():
+                raise RootFault('mount')
+            # Successful sync publishes a new inode. Avoid rescanning every
+            # authorized folder at every engine checkpoint when unchanged.
+            info = (self.state / MANIFEST_NAME).stat()
+            stamp = (info.st_dev, info.st_ino, info.st_ctime_ns)
+            if getattr(self, '_grant_stamp', None) != stamp:
+                if not any(m['id'] == self.root_id and Path(m['container_path']) == self.root
+                           for m in load_mounts(self.state)):
+                    raise RootFault('mount')
+                self._grant_stamp = stamp
+        except OSError:
+            raise RootFault('mount') from None
+
     def _root_digest(self) -> bytes:
         return hmac.digest(self.token, ('root:' + self.root_id).encode(), 'sha256')
 
@@ -183,6 +249,8 @@ class AuthorizedVolume:
         marker(fd, _ROOT_MARKER, self._root_digest())
 
     def rebind_root(self) -> None:
+        _load_bindings(self.state)  # do not alter a volume while its ledger is unreadable
+        self._check_current_grant()
         if len(self.token) != 32:
             raise RootFault('mount')
         try:
@@ -202,6 +270,7 @@ class AuthorizedVolume:
         _save_binding(self.state, self.root_id)
 
     def check(self):
+        self._check_current_grant()
         if len(self.token) != 32:
             raise RootFault('mount')
         try:
@@ -221,7 +290,7 @@ class AuthorizedVolume:
             os.close(fd)
 
     @contextmanager
-    def target(self, name, account, *, checkpoint=None):
+    def target(self, name, account, *, checkpoint=None, before_inspect=None):
         if name != '.' and (not name or name.startswith('.') or Path(name).name != name or '/' in name):
             raise OSError('invalid child')
         owner = hmac.digest(self.token, (self.root_id + ':' + account + ':' + name).encode(), 'sha256')
@@ -343,6 +412,8 @@ class AuthorizedVolume:
                         checkpoint()
                     guard()
 
+                if before_inspect:
+                    before_inspect(preflight)
                 target.inspect(preflight)
                 yield target
             finally:
@@ -357,7 +428,13 @@ def probe_permission(volume) -> dict:
         fd = os.open(volume.root, DIR)
     except OSError as exc:
         reason = getattr(exc, 'reason', None)
-        if reason == 'mount' and isinstance(volume, AuthorizedVolume) and volume._is_bound():
+        bound = False
+        if reason == 'mount' and isinstance(volume, AuthorizedVolume):
+            try:
+                bound = volume._is_bound()
+            except RootFault as ledger_error:
+                reason = ledger_error.reason
+        if bound:
             try:
                 fd = os.open(volume.root, DIR)
             except OSError:
@@ -382,6 +459,7 @@ def probe_permission(volume) -> dict:
             'readonly': '目录当前为只读状态，请在飞牛「应用权限」中改为「读写」。',
             'full': '可用空间不足 512 MB，请先清理空间。',
             'mount': '目录挂载或归属标记校验失败，请检查挂载状态。',
+            'binding_ledger': '目录绑定账本缺失或损坏，已停止写入。请停服务并从状态备份恢复 root-bindings.json。',
         }.get(reason, '无法访问目录，请检查挂载与读写权限。')
         return {'ok': False, 'writable': False, 'needs_rebind': False, 'free_bytes': 0, 'total_bytes': 0, 'reason': msg}
     try:

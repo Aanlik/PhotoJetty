@@ -2,6 +2,7 @@ import asyncio
 import fcntl
 import hmac
 import json
+import logging
 import secrets
 import shutil
 import sqlite3
@@ -18,6 +19,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from .destinations import Destinations
 from . import backup_conflicts
 from .gateway import Gateway, listener
 from . import deployment
@@ -29,7 +31,7 @@ from .retention import load_retention, save_retention
 from .run_logs import CATEGORIES as LOG_CATEGORIES
 from .discovery import DiscoveryCache, discover_account
 from .trial_cleanup import _has_owner_marker, cleanup_trials, preview_trials
-from .authorized_mounts import AuthorizedVolume, NoDefaultVolume, ROOT_ID, _read_regular_marker, _write_marker_nofollow, list_roots, load_mounts, probe_permission, resolve_volume
+from .authorized_mounts import AuthorizedVolume, NoDefaultVolume, migrate_legacy_bindings, ROOT_ID, _read_regular_marker, _write_marker_nofollow, list_roots, load_mounts, probe_permission, resolve_volume
 from .update_check import check_latest_release
 from .proxy import Ingress
 from .runner import LaunchFailed, Runner
@@ -40,6 +42,9 @@ from .runtime_notices import RuntimeNotices
 from .smtp_settings import SMTPSettings
 from .notice_api import notice_response
 from .volume import Volume, matches_mount, mount_id, storage_paths
+
+
+HISTORY_MAINTENANCE_SECONDS = 1800
 
 
 def _auto_delete_scope_key(task):
@@ -70,16 +75,6 @@ def _auto_delete_scope_key(task):
     )
 
 
-def _protected_folders_by_root(catalog) -> dict[str, set[str]]:
-    protected: dict[str, set[str]] = {}
-    for task in catalog.tasks():
-        rid = getattr(task, 'archive_root', None) or 'default'
-        bucket = protected.setdefault(rid, set())
-        for folder in task_config.task_folders(task):
-            bucket.add(task_config.folder_key(folder))
-    return protected
-
-
 def _migrate_owner_marker(old_task, new_task, default_volume, state) -> bool:
     """Upgrade .owner HMAC when the same account switches archive_root/folder onto the same directory."""
     if old_task is None or new_task is None:
@@ -92,6 +87,9 @@ def _migrate_owner_marker(old_task, new_task, default_volume, state) -> bool:
         return False
     try:
         new_vol = resolve_volume(getattr(new_task, 'archive_root', None), default_volume, state)
+        old_vol = resolve_volume(getattr(old_task, 'archive_root', None), default_volume, state)
+        old_bound, new_bound = old_vol.check(), new_vol.check()
+        old_path = old_vol.root / old_task.folder
         target_path = new_vol.root if new_task.folder == '.' else new_vol.root / new_task.folder
         dir_fd = os.open(target_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
@@ -112,6 +110,9 @@ def _migrate_owner_marker(old_task, new_task, default_volume, state) -> bool:
             if new_root != 'default'
             else hmac.digest(token, (f'{account}:{new_task.folder}').encode(), 'sha256')
         )
+        if (old_vol.check() != old_bound or new_vol.check() != new_bound or
+                not all(os.path.samestat(os.fstat(dir_fd), p.lstat()) for p in (old_path,target_path))):
+            return False
         _write_marker_nofollow(dir_fd, '.owner', new_digest)
         return True
     except OSError:
@@ -278,6 +279,8 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
     def identity(req):
         return admin.actor.get() if gateway_origin is not None else req.cookies.get('pj')
 
+    from .upgrade import snapshot_before_upgrade
+    snapshot_before_upgrade(root)
     runner = Runner(root, volume, engine, schedule_clock=schedule_clock)
     discovery_cache = DiscoveryCache(runner.db)
     clock=schedule_clock or UTCClock()
@@ -286,22 +289,27 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
     else:
         archive_label = '独立归档卷（/archive）'
     catalog = Catalog(root,runner,clock)
+    migrate_legacy_bindings(root, catalog, runner.db)
 
-    async def scheduler_loop():
-        ticks = 0
-        while True:
+    async def maintain_history():
+        retention = await asyncio.to_thread(load_retention, runner.state)
+        await asyncio.to_thread(runner.prune_logs, max_age_days=retention['log_retention_days'])
+        app.state.notices.prune_old(max_age_days=retention['notice_retention_days'])
+
+    async def dispatch_due():
+        await asyncio.to_thread(catalog.dispatch_once, dispatch_enabled=True)
+
+    async def periodically(stop, seconds, operation):
+        while not stop.is_set():
             try:
-                await asyncio.sleep(30)
-                ticks += 1
-                await asyncio.to_thread(catalog.dispatch_once, dispatch_enabled=True)
-                if ticks % 60 == 0:
-                    retention = await asyncio.to_thread(load_retention, runner.state)
-                    await asyncio.to_thread(runner.prune_logs, max_age_days=retention['log_retention_days'])
-                    app.state.notices.prune_old(max_age_days=retention['notice_retention_days'])
-            except asyncio.CancelledError:
-                raise
-            except Exception:
+                await asyncio.wait_for(stop.wait(), timeout=seconds)
+                return
+            except TimeoutError:
                 pass
+            try:
+                await operation()
+            except Exception:
+                logging.getLogger(__name__).exception('Periodic %s failed', operation.__name__)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -313,20 +321,17 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
         observer=RuntimeNotices(runner,catalog,app.state.notices,
                                 None if notice_factory else app.state.smtp.refresh)
         app.state.observer=observer
-        sched_task = None
         try:
             async with app.state.notices.background_delivery(), observer.running():
+                stop = asyncio.Event()
+                workers = [asyncio.create_task(periodically(stop, HISTORY_MAINTENANCE_SECONDS, maintain_history))]
                 if enable_scheduler:
-                    sched_task = asyncio.create_task(scheduler_loop())
+                    workers.append(asyncio.create_task(periodically(stop, 30, dispatch_due)))
                 try:
                     yield
                 finally:
-                    if sched_task is not None:
-                        sched_task.cancel()
-                        try:
-                            await sched_task
-                        except asyncio.CancelledError:
-                            pass
+                    stop.set()
+                    await asyncio.gather(*workers)
                     with runner.lock:
                         if runner.current:
                             runner.cancel(runner.current.id)
@@ -389,7 +394,8 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
             def attach_discovery(desc, plan):
                 snap = plan.config.read()
                 if snap.task:
-                    desc['conflicts'] = backup_conflicts.records(runner.db,plan.task_id,snap.task)
+                    desc['pendingImports'] = backup_conflicts.pending_imports(runner.db,plan.task_id,snap.task)
+                    desc['conflictCount'] = backup_conflicts.count(runner.db,plan.task_id,snap.task)
                     desc['discovery'] = discovery_cache.get(snap.task.identity)
                 else:
                     desc['discovery'] = None
@@ -437,15 +443,68 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
             raise HTTPException(401)
         try:
             data = await req.json()
-            if op=='conflict-decision':
-                if (not isinstance(data,dict) or set(data)!={'task_id','version','id','run','keep'}
-                        or type(data['id']) is not int or type(data['keep']) is not bool
-                        or not all(isinstance(data[k],str) for k in ('task_id','version','run'))):
+            if op=='conflict-list':
+                if (not isinstance(data,dict) or set(data)-{'imports'}!={'task_id','version','before'} or type(data.get('imports',False)) is not bool
+                        or not all(isinstance(data[k],str) for k in ('task_id','version'))
+                        or (data['before'] is not None and
+                            (type(data['before']) is not int or not 0<data['before']<2**63))):
                     raise ValueError
                 with runner.lock:
                     snap=catalog.lookup(data['task_id']).config.read()
-                    if not snap.task or snap.version!=data['version'] or not backup_conflicts.decide(
-                            runner.db,data['task_id'],snap.task,data['id'],data['run'],data['keep']):
+                    if not snap.task or snap.version!=data['version']:
+                        raise Conflict
+                    page=backup_conflicts.records(runner.db,data['task_id'],snap.task,data['before'],imports=data.get('imports',False))
+                    return dict(rows=page[:20],more=len(page)>20)
+            if op in ('conflict-batch','conflict-clear','dismiss-imports'):
+                fields={'task_id','version'} | ({'items','choice'} if op=='conflict-batch' else {'through','count'} if op=='dismiss-imports' else set())
+                if not isinstance(data,dict) or set(data)!=fields or not all(isinstance(data[k],str) for k in ('task_id','version')):
+                    raise ValueError
+                with runner.lock, runner.db:
+                    snap=catalog.lookup(data['task_id']).config.read()
+                    if not snap.task or snap.version!=data['version']:
+                        raise Conflict
+                    runner.db.execute('BEGIN IMMEDIATE')
+                    task=snap.task
+                    scope=(data['task_id'],task.identity,backup_conflicts.destination(task))
+                    if op=='dismiss-imports':
+                        if any(type(data[k])!=int or not 0<data[k]<2**63 for k in ('through','count')):
+                            raise ValueError
+                        cleared=backup_conflicts.dismiss_imports(runner.db,scope,data['through'])
+                        if cleared!=data['count']:
+                            raise Conflict
+                        return dict(cleared=cleared)
+                    if op=='conflict-clear':
+                        return dict(cleared=backup_conflicts.clear_history(runner.db,scope=scope))
+                    items=data['items']
+                    if not isinstance(items,list) or not 1<=len(items)<=100 or data['choice'] not in ('keep','save','open','retry'):
+                        raise ValueError
+                    for entry in items:
+                        if (not isinstance(entry,dict) or set(entry)!={'id','run','decision'} or type(entry['id'])!=int
+                                or not all(isinstance(entry[k],str) for k in ('run','decision'))):
+                            raise ValueError
+                        old=runner.db.execute('SELECT decision FROM backup_conflict WHERE id=?',(entry['id'],)).fetchone()
+                        if not old or old[0]!=entry['decision'] or not backup_conflicts.select_action(
+                                runner.db,data['task_id'],task,entry['id'],entry['run'],data['choice'],
+                                active_run=runner.current.id if runner.current else None):
+                            raise Conflict
+                    return dict(updated=len(items))
+            if op=='conflict-decision':
+                if (not isinstance(data,dict) or set(data) not in (
+                        {'task_id','version','id','run','keep'}, {'task_id','version','id','run','choice'})
+                        or type(data['id']) is not int or not all(
+                            isinstance(data[k],str) for k in ('task_id','version','run'))):
+                    raise ValueError
+                if 'keep' in data:
+                    if type(data['keep']) is not bool:
+                        raise ValueError
+                    choice = 'keep' if data['keep'] else 'open'
+                else:
+                    choice = data['choice']
+                with runner.lock:
+                    snap=catalog.lookup(data['task_id']).config.read()
+                    if not snap.task or snap.version!=data['version'] or not backup_conflicts.select_action(
+                            runner.db,data['task_id'],snap.task,data['id'],data['run'],choice,
+                            active_run=runner.current.id if runner.current else None):
                         raise Conflict
                 return {}
             if op=='storage-check':
@@ -610,7 +669,8 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         'currentRoot': req_root,
                         'rootLabel': selected_meta['label'],
                         'rootPath': selected_meta['host_path'],
-                        'permission': selected_meta['permission'],
+                        'permission': {**selected_meta['permission'], 'ok': False, 'writable': False,
+                                       'reason': '当前目录不可访问，请重新检查挂载与权限。'},
                         'dirs': [],
                     }
                 perm = selected_meta['permission']
@@ -709,12 +769,9 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     raise ValueError
                 with runner.lock:
                     known_accounts = {r[0] for r in runner.db.execute('SELECT id FROM sessions').fetchall()}
-                    protected_by_root: dict[str, set[str]] = {}
-                    try:
-                        known_accounts.update(t.identity for t in catalog.tasks())
-                        protected_by_root = _protected_folders_by_root(catalog)
-                    except Conflict:
-                        pass
+                    tasks = list(catalog.tasks())
+                    known_accounts.update(t.identity for t in tasks)
+                    destinations = Destinations(runner.state, volume)
                 merged = []
                 for r in list_roots(volume, runner.state, archive_label):
                     if not r['permission']['ok']:
@@ -724,7 +781,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         for item in preview_trials(
                             vol,
                             valid_accounts=known_accounts,
-                            protected_folders=protected_by_root.get(r['id'], set()),
+                            blocked=destinations.trial_guard(r['id'], tasks),
                         ):
                             merged.append({**item, 'root_id': r['id'], 'root_label': r['label']})
                     except OSError:
@@ -760,8 +817,9 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         if runner.current:
                             raise Conflict
                         known_accounts = {r[0] for r in runner.db.execute('SELECT id FROM sessions').fetchall()}
-                        protected_by_root = _protected_folders_by_root(catalog)
-                        known_accounts.update(t.identity for t in catalog.tasks())
+                        tasks = list(catalog.tasks())
+                        destinations = Destinations(runner.state, volume)
+                        known_accounts.update(t.identity for t in tasks)
                         log_fn = lambda msg, level='info', category='delete': runner.record_op_log(
                             log_id, msg, level=level, category=category
                         )
@@ -776,7 +834,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                                 names,
                                 log_fn=log_fn,
                                 valid_accounts=known_accounts,
-                                protected_folders=protected_by_root.get(rid, set()),
+                                blocked=destinations.trial_guard(rid, tasks),
                             )
                             for item in res['removed']:
                                 removed.append({**item, 'root_id': rid})
@@ -898,13 +956,14 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         if task.folder == '.'
                         else f'{root_prefix.rstrip("/")}/{task.folder}/IMG_0001.HEIC'
                     )
-                    return dict(path=preview_path,
+                    overlap = catalog.destination_conflict(task,None if adding else plans.task_id)
+                    return dict(path=preview_path,destinationConflict=overlap,
                                 current_folder=bool(
                                     snap.task
                                     and (getattr(snap.task, 'archive_root', None) or 'default') == (task.archive_root or 'default')
                                     and task_config.folder_key(task.folder) == task_config.folder_key(snap.task.folder)
                                 ),
-                                videos=task.videos,occupied=catalog.occupied(task,None if adding else plans.task_id),
+                                videos=task.videos,occupied=bool(overlap),
                                 directory_conflict=plans.directory_conflict(task,snap),
                                 folders=list(task_config.task_folders(task)),
                                 scope=scope,
@@ -932,8 +991,8 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     snap = config.read()
                     if not snap.task or snap.version != data['version']:
                         raise Conflict
-                    if catalog.occupied(snap.task,plans.task_id):
-                        raise Conflict
+                    if overlap := catalog.destination_conflict(snap.task,plans.task_id):
+                        raise Conflict(overlap)
                     if op == 'manual':
                         if not manual:
                             raise HTTPException(403)
@@ -950,13 +1009,15 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         target=dict(id=plans.task_id,version=snap.version)
                         if not rows or target not in rows[0].get('targets',[]):
                             raise Conflict
-                    if action == 'backup' and snap.task.advanced and snap.task.advanced.has_destructive():
-                        raise HTTPException(409, '旧任务含清理规则，请在高级设置中改为仅下载')
                     if action != 'auth' and not runner.linked(snap.task):
                         raise Conflict
                     return dict(id=runner.start(snap.task,action,task_id=plans.task_id))
             return {}
-        except (Conflict,BlockingIOError):
+        except Conflict as exc:
+            raise HTTPException(409, str(exc) or None) from None
+        except task_config.Invalid as exc:
+            raise HTTPException(422, str(exc) or None) from None
+        except BlockingIOError:
             raise HTTPException(409) from None
         except (ValueError,RecursionError):
             raise HTTPException(422) from None

@@ -1,0 +1,31 @@
+FAILED tests/test_autodelete_integration.py::test_unreadable_xmp_never_authorizes_auto_delete[truncated-recreate]
+FAILED tests/test_autodelete_integration.py::test_unreadable_xmp_never_authorizes_auto_delete[shift_jis-repair]
+FAILED tests/test_download_photos.py::DownloadPhotoTestCase::test_resume_download
+FAILED tests/test_listing_recent_photos.py::ListingRecentPhotosTestCase::test_listing_recent_photos_with_missing_downloadURL
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_complete_part_file_is_left_alone_in_a_dry_run
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_complete_part_file_is_saved_without_downloading_again
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_connection_error_when_resuming_keeps_the_partial_file
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_dropped_connection_without_data_keeps_the_partial_file
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_next_run_resumes_the_partial_file
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_next_run_resumes_with_the_same_temp_suffix
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_oversized_part_file_is_discarded_and_downloaded_again
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_oversized_part_file_is_left_alone_in_a_dry_run
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_partial_file_is_kept_when_no_more_data_arrives
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_restart_that_drops_is_then_resumed
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_resume_answered_206_without_content_range_keeps_the_partial_file
+SUBFAILED(with_content_range=True) tests/test_partial_download.py::PartialDownloadTestCase::test_resume_starts_over_when_the_whole_file_is_sent
+SUBFAILED(with_content_range=False) tests/test_partial_download.py::PartialDownloadTestCase::test_resume_starts_over_when_the_whole_file_is_sent
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_resume_with_unexpected_start_keeps_the_partial_file
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_resumed_file_with_the_wrong_size_is_not_saved
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_starts_over_only_once_when_the_range_keeps_being_ignored
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_temp_suffix
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_unreadable_content_range_on_resume_keeps_the_partial_file
+FAILED tests/test_partial_download.py::PartialDownloadTestCase::test_wrong_size_file_that_cannot_be_removed
+FAILED tests/test_xmp_conflicts.py::test_linked_xmp_keeps_independent_cleanup_baselines[False---prune-orphans]
+SKIPPED [1] tests/test_authentication.py:63: No longer support fallback to raw
+SKIPPED [1] tests/test_autodelete_manifest.py:620: native Windows path resolution
+SKIPPED [1] tests/test_autodelete_photos.py:656: Disabled when MAX_RETRIES set to 0
+SKIPPED [1] tests/test_autodelete_photos.py:467: Disabled when MAX_RETRIES set to 0
+SKIPPED [1] tests/test_download_photos.py:1145: does not run on mac
+SKIPPED [1] tests/test_download_photos_id.py:941: does not run on mac
+24 failed, 1384 passed, 6 skipped, 202 subtests passed in 29.25s

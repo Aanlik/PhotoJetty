@@ -188,6 +188,25 @@ export function AdvancedSettingsPanel({
     onChange({ ...adv, [key]: next });
   }
 
+  function confirmDangerToggle<K extends keyof Advanced>(
+    key: K,
+    checked: boolean,
+    label: string,
+    consequence: string,
+  ) {
+    if (!checked) {
+      update(key, undefined);
+      return;
+    }
+    if (
+      window.confirm(
+        `高危操作确认：\n\n开启「${label}」后将产生以下后果：\n${consequence}\n\n确定要启用吗？`,
+      )
+    ) {
+      update(key, true as Advanced[K]);
+    }
+  }
+
   async function refreshDiscovery() {
     if (!onDiscover) return;
     setDiscovering(true);
@@ -211,7 +230,7 @@ export function AdvancedSettingsPanel({
     { id: "media", label: "画质、RAW 与元数据" },
     { id: "schedule", label: "日期、性能与认证" },
     { id: "patches", label: "引擎补丁" },
-    { id: "danger", label: "清理规则", danger: true, badge: dangerCount || undefined },
+    { id: "danger", label: "高危：删除与隔离", danger: true, badge: dangerCount || undefined },
   ];
 
   return (
@@ -728,21 +747,232 @@ export function AdvancedSettingsPanel({
           </div>
         )}
 
-        {tab === "danger" && (
+        {tab === "danger" && (() => {
+          const hasCloudDelete = Boolean(
+            adv.delete_after_download ||
+              typeof adv.keep_icloud_recent_days === "number" ||
+              adv.delete_list?.trim(),
+          );
+          const hasLocalDelete = Boolean(adv.auto_delete || adv.prune_orphans);
+          return (
           <div className="adv-section">
-            <strong>{dangerCount ? "备份已暂停：旧任务含清理规则" : "普通备份只下载，不删除"}</strong>
-            {dangerCount > 0 && <>
-              <ul>{destructiveSummary(adv).map(rule => <li key={rule}>{rule}</li>)}</ul>
-              <p>保留原设置就不会启动正式备份。改为仅下载后，将按当前图库、相册和日期范围备份；原删除清单不会限制下载范围。</p>
-              <button type="button" onClick={() => {
-                if (!window.confirm("移除旧清理规则？请核对下载范围并保存后再运行。")) return;
-                const next = {...adv};
-                for (const key of ["auto_delete","prune_orphans","prune_orphans_adopt_existing","delete_after_download","keep_icloud_recent_days","delete_list","delete_list_allow_undated","delete_list_max"] as const) delete next[key];
-                onChange(next);
-              }}>改为仅下载</button>
-            </>}
+            <div className="danger-banner">
+              <AlertTriangle size={18} />
+              <div>
+                <strong>高危操作区：以下命令可能永久删除本地或 iCloud 云端照片</strong>
+                <small>
+                  冲突文件会保留，其他文件继续备份。删除前需要已验证的原件与 XMP；启用清理时会一并生成 XMP。默认全部关闭。仅在你完全理解后果、并已做好独立备份后再开启；开启前会弹出二次确认，且仅对正式备份生效。本地同步删除（--auto-delete / --prune-orphans）与删除云端选项互斥，防止双重误删。
+                </small>
+              </div>
+            </div>
+
+            <div className="danger-grid">
+              <label className={`danger-card ${adv.auto_delete ? "on" : ""}`}>
+                <input
+                  type="checkbox"
+                  disabled={!adv.auto_delete && hasCloudDelete}
+                  checked={adv.auto_delete ?? false}
+                  onChange={(e) =>
+                    confirmDangerToggle(
+                      "auto_delete",
+                      e.target.checked,
+                      "同步删除本地文件（--auto-delete）",
+                      "引擎采用两轮安全确认机制：第 1 次完整扫描仅记录基线不会删除；连续第 2 次完整扫描仍确认照片位于 iCloud「最近删除」且已不在活跃图库后，才会删除 NAS 本地对应文件（无法从本应用撤销）。",
+                    )
+                  }
+                />
+                <div>
+                  <strong>同步删除本地文件（--auto-delete）</strong>
+                  <small>
+                    需连续两轮完整扫描生效：首轮仅记录基线、次轮确认位于「最近删除」后才删除 NAS 本地文件，无法从本应用撤销。
+                    {!adv.auto_delete && hasCloudDelete ? "（与已选删云端选项互斥）" : ""}
+                  </small>
+                </div>
+              </label>
+
+              <label className={`danger-card ${adv.delete_after_download ? "on" : ""}`}>
+                <input
+                  type="checkbox"
+                  disabled={
+                    !adv.delete_after_download &&
+                    Boolean(
+                      hasLocalDelete ||
+                        typeof adv.keep_icloud_recent_days === "number" ||
+                        adv.delete_list?.trim(),
+                    )
+                  }
+                  checked={adv.delete_after_download ?? false}
+                  onChange={(e) =>
+                    confirmDangerToggle(
+                      "delete_after_download",
+                      e.target.checked,
+                      "下载后删除云端照片（--delete-after-download）",
+                      "每成功下载一张照片/视频到本地后，会立即将其移入 iCloud「最近删除」，极易造成云端空间内容清空！",
+                    )
+                  }
+                />
+                <div>
+                  <strong>下载后删除云端照片（--delete-after-download）</strong>
+                  <small>
+                    后果：每下载成功一张即从 iCloud 移入「最近删除」，属于极高风险操作。
+                    {!adv.delete_after_download && hasLocalDelete ? "（与本地同步删除互斥）" : ""}
+                  </small>
+                </div>
+              </label>
+
+              <label className={`danger-card ${adv.prune_orphans ? "on" : ""}`}>
+                <input
+                  type="checkbox"
+                  disabled={!adv.prune_orphans && hasCloudDelete}
+                  checked={adv.prune_orphans ?? false}
+                  onChange={(e) => {
+                    if (!e.target.checked) {
+                      onChange({
+                        ...adv,
+                        prune_orphans: undefined,
+                        prune_orphans_adopt_existing: undefined,
+                      });
+                    } else if (
+                      window.confirm(
+                        "高危操作确认：\n\n开启「隔离共享图库孤立文件（--prune-orphans）」后，共享图库中已消失的本地受跟踪文件会被移入 .icloudpd-pruned/ 隔离目录。\n\n确定要启用吗？",
+                      )
+                    ) {
+                      update("prune_orphans", true);
+                    }
+                  }}
+                />
+                <div>
+                  <strong>隔离共享图库孤立文件（--prune-orphans）</strong>
+                  <small>
+                    后果：共享图库中消失的本地文件会被移入 <code>.icloudpd-pruned/</code> 隔离目录。（注意：引擎要求同时在「照片库与相册」中指定目标照片库 <code>--library</code>，且不可与 <code>--delete-after-download</code> / <code>--keep-icloud-recent-days</code> 混用。）
+                    {!adv.prune_orphans && hasCloudDelete ? "（与已选删云端选项互斥）" : ""}
+                  </small>
+                </div>
+              </label>
+
+              <label className={`danger-card ${adv.prune_orphans_adopt_existing && adv.prune_orphans ? "on" : ""}`}>
+                <input
+                  type="checkbox"
+                  disabled={!adv.prune_orphans}
+                  checked={Boolean(adv.prune_orphans && adv.prune_orphans_adopt_existing)}
+                  onChange={(e) =>
+                    confirmDangerToggle(
+                      "prune_orphans_adopt_existing",
+                      e.target.checked,
+                      "接管已有目录并隔离未匹配文件（--prune-orphans-adopt-existing）",
+                      "首次运行隔离时接管当前已有目录，目录内所有未在云端匹配到的现有媒体会被直接移入隔离区（须同时开启 --prune-orphans）。",
+                    )
+                  }
+                />
+                <div>
+                  <strong>接管已有目录并隔离未匹配文件（--prune-orphans-adopt-existing）</strong>
+                  <small>后果：首次清理时接管现有目录，未匹配到的文件会被移入隔离区（需先开启 <code>--prune-orphans</code>）。</small>
+                </div>
+              </label>
+
+              <label className={`danger-card input-card ${typeof adv.keep_icloud_recent_days === "number" ? "on" : ""}`}>
+                <div style={{ width: "100%" }}>
+                  <strong>仅保留云端最近 N 天（--keep-icloud-recent-days）</strong>
+                  <small>
+                    后果：超过指定天数的云端照片在下载成功后会被从 iCloud 移入「最近删除」。留空关闭（保存时会再次确认）。
+                    {typeof adv.keep_icloud_recent_days !== "number" && hasLocalDelete ? "（与本地同步删除互斥）" : ""}
+                  </small>
+                  <input
+                    type="number"
+                    min={0}
+                    max={36500}
+                    disabled={
+                      typeof adv.keep_icloud_recent_days !== "number" &&
+                      Boolean(hasLocalDelete || adv.delete_after_download || adv.delete_list?.trim())
+                    }
+                    placeholder="留空表示关闭（不删除云端）"
+                    value={adv.keep_icloud_recent_days ?? ""}
+                    onChange={(e) => {
+                      const v = e.target.value.trim();
+                      update("keep_icloud_recent_days", v ? Number(v) : undefined);
+                    }}
+                  />
+                </div>
+              </label>
+
+              <label className={`danger-card input-card ${adv.delete_list?.trim() ? "on" : ""}`}>
+                <div style={{ width: "100%" }}>
+                  <strong>按清单批量删除（--delete-list）</strong>
+                  <small>
+                    后果：读取备份目录下指定文件名清单（仅限相对文件名，禁含路径分隔符），将列出的照片从 iCloud 删除（保存时会再次确认）。
+                    {!adv.delete_list?.trim() && hasLocalDelete ? "（与本地同步删除互斥）" : ""}
+                  </small>
+                  <input
+                    type="text"
+                    disabled={
+                      !adv.delete_list?.trim() &&
+                      Boolean(
+                        hasLocalDelete ||
+                          adv.delete_after_download ||
+                          typeof adv.keep_icloud_recent_days === "number",
+                      )
+                    }
+                    placeholder="留空表示关闭，如 delete-list.txt"
+                    value={adv.delete_list ?? ""}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      if (!next.trim()) {
+                        onChange({
+                          ...adv,
+                          delete_list: undefined,
+                          delete_list_allow_undated: undefined,
+                          delete_list_max: undefined,
+                        });
+                      } else {
+                        update("delete_list", next);
+                      }
+                    }}
+                  />
+                </div>
+              </label>
+
+              <label className={`danger-card ${adv.delete_list_allow_undated && adv.delete_list?.trim() ? "on" : ""}`}>
+                <input
+                  type="checkbox"
+                  disabled={!adv.delete_list?.trim()}
+                  checked={Boolean(adv.delete_list?.trim() && adv.delete_list_allow_undated)}
+                  onChange={(e) =>
+                    confirmDangerToggle(
+                      "delete_list_allow_undated",
+                      e.target.checked,
+                      "允许清单删除无日期照片（--delete-list-allow-undated）",
+                      "配合 --delete-list 使用，跳过创建日期校验，可能误删无日期或日期异常的资产。",
+                    )
+                  }
+                />
+                <div>
+                  <strong>允许清单删除无日期照片（--delete-list-allow-undated）</strong>
+                  <small>后果：配合 <code>--delete-list</code> 使用时跳过日期保护校验，扩大误删风险。</small>
+                </div>
+              </label>
+
+              <label className={`danger-card input-card ${typeof adv.delete_list_max === "number" && adv.delete_list?.trim() ? "on" : ""}`}>
+                <div style={{ width: "100%" }}>
+                  <strong>清单单次删除上限（--delete-list-max）</strong>
+                  <small>说明：配合 <code>--delete-list</code> 使用，限制单次运行最多允许删除的条目数（1–100000）。</small>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100000}
+                    disabled={!adv.delete_list?.trim()}
+                    placeholder={adv.delete_list?.trim() ? "留空跟随引擎默认" : "需先填写 --delete-list 文件名"}
+                    value={adv.delete_list_max ?? ""}
+                    onChange={(e) => {
+                      const v = e.target.value.trim();
+                      update("delete_list_max", v ? Number(v) : undefined);
+                    }}
+                  />
+                </div>
+              </label>
+            </div>
           </div>
-        )}
+          );
+        })()}
 
         {count > 0 && (
           <div className="adv-footer">

@@ -59,6 +59,7 @@ class AutoDeleteManifest:
         self.protected_ids: set[str] = set()
         self._unverified_sidecars: dict[str, set[str]] = {}
         self.pending_deletions: set[str] = set()
+        self._unowned: set[str] = set()
         self._locks = ExitStack()
         self._path_owners: dict[str, str | None] | None = None
         self._file_owners: dict[tuple[int, int], str | None] | None = None
@@ -270,6 +271,18 @@ class AutoDeleteManifest:
         except ValueError:
             return False
         return relative in self.files.get(asset_id, {})
+
+    def observe_unowned(self, path: str) -> None:
+        """A reference to an existing file can veto deletion, never authorize it."""
+        self._unowned.add(self._relative(path))
+
+    def protect_shared_files(self) -> None:
+        if not self._unowned:
+            return
+        identities = {identity for name in self._unowned if (identity := self._file_identity(name))}
+        for owner, paths in self.files.items():
+            if any(name in self._unowned or self._file_identity(name) in identities for name in paths):
+                self.protected_ids.add(owner)
 
     def record_active(
         self, asset_id: str, paths: Iterable[str], *, failed_sidecars: Collection[str] = ()

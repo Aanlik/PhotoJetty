@@ -107,7 +107,7 @@ def _stat_trial_dir(root_fd: int, name: str, *, volume=None,
 
 
 def preview_trials(volume, *, valid_accounts: set[str] | None = None,
-                   protected_folders: set[str] | None = None) -> list[dict]:
+                   protected_folders: set[str] | None = None, blocked=None) -> list[dict]:
     """List verifiable trial-<24hex> directories inside volume.root."""
     protected = {f.casefold() for f in (protected_folders or ())}
     root_fd = _open_verified_root(volume)
@@ -117,7 +117,7 @@ def preview_trials(volume, *, valid_accounts: set[str] | None = None,
             for entry in entries:
                 if not TRIAL_DIR.fullmatch(entry.name):
                     continue
-                if entry.name.casefold() in protected:
+                if entry.name.casefold() in protected or (blocked and blocked(entry.name)):
                     continue
                 try:
                     info = entry.stat(follow_symlinks=False)
@@ -136,7 +136,7 @@ def preview_trials(volume, *, valid_accounts: set[str] | None = None,
 
 def cleanup_trials(volume, names: list[str], *, log_fn=None,
                    valid_accounts: set[str] | None = None,
-                   protected_folders: set[str] | None = None) -> dict:
+                   protected_folders: set[str] | None = None, blocked=None) -> dict:
     """Remove only explicitly selected, verified trial-<24hex> directories."""
     if not isinstance(names, list) or not names or len(names) > 100:
         raise ValueError('invalid trial directory list')
@@ -157,7 +157,7 @@ def cleanup_trials(volume, names: list[str], *, log_fn=None,
     freed_files = 0
     try:
         for name in unique_names:
-            if name.casefold() in protected:
+            if name.casefold() in protected or (blocked and blocked(name)):
                 skipped.append(name)
                 if log_fn:
                     log_fn(f'跳过清理 {name}：目录正被正式任务引用', level='warn', category='delete')

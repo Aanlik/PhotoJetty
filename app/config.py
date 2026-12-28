@@ -300,6 +300,31 @@ class Task(BaseModel):
         return task
 
 
+def quarantine_problem(task):
+    """Also validate readable legacy tasks without modifying their configuration."""
+    a = task.advanced if task else None
+    if not a or not (a.prune_orphans or a.prune_orphans_adopt_existing):
+        return None
+    if not a.prune_orphans:
+        return 'prune_orphans_adopt_existing 需要启用 prune_orphans。'
+    if a.library in (None, 'PrimarySync'):
+        return 'prune_orphans 需要明确选择共享图库（library），不能使用默认图库。'
+    for key in ('live_photo_directory', 'screenshot_directory', 'video_directory'):
+        if getattr(a, key):
+            return f'prune_orphans 不支持分流目录 {key}。'
+    if a.prune_orphans_adopt_existing:
+        required = {'folder_structure': ('none',), 'size': (None, 'original'),
+                    'live_photo_size': (None, 'original'), 'skip_live_photos': (False,),
+                    'align_raw': (None, 'as-is'), 'file_match_policy': (None, 'name-size-dedup-with-suffix'),
+                    'live_photo_mov_filename_policy': (None, 'suffix')}
+        if not task.videos:
+            return 'prune_orphans_adopt_existing 要求包含视频与实况照片。'
+        for key, allowed in required.items():
+            if getattr(a, key) not in allowed:
+                return f'prune_orphans_adopt_existing 要求 {key} = {allowed[-1]}。'
+    return None
+
+
 def task_folders(task: Task) -> tuple[str, ...]:
     """Return the main folder plus any configured split media directories."""
     folders = [task.folder]

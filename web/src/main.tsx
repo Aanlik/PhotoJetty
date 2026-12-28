@@ -43,6 +43,7 @@ import {
   CheckCircle2,
   Clock,
   Trash2,
+  SlidersHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Sparkles,
@@ -53,8 +54,8 @@ import {
 import "./style.css";
 
 const gateway = import.meta.env.MODE === "gateway";
-const pages = ["概览", "Apple 账号", "运行日志", "系统设置"];
-const icons = [LayoutDashboard, UserRound, History, Settings];
+const pages = ["概览", "Apple 账号", "运行日志", "系统设置", "冲突处理"];
+const icons = [LayoutDashboard, UserRound, History, Settings, AlertTriangle];
 const stages: Record<string, string> = {
   completed: "运行结束",
   failed: "运行失败",
@@ -106,14 +107,21 @@ type Run = {
     percent: number;
   } | null;
 };
+type ConflictRow = {can_dismiss?:boolean;id:number; run:string; keep:boolean; decision:"open"|"keep"|"save"|"running"|"retry"|"changed"|"saved"|"interrupted"|"verified"; can_save?:boolean; can_retry?:boolean; rule?:string; detail?:string; asset?:string; version?:string; component?:string; copy_path?:string; path:string; reason:string; expected:number|null; actual:number|null};
 type State = {
-  conflicts?: {id:number; run:string; keep:boolean; path:string; reason:string; expected:number|null; actual:number|null}[];
+  lastVerified?: number | null;
+  conflictCount?: number;
+  pendingImports?: number;
   id?: string;
   others?: Record<
     string,
     Pick<
       State,
-      | "conflicts"
+      | "destinationConflict"
+      | "quarantineProblem"
+      | "lastVerified"
+      | "pendingImports"
+      | "conflictCount"
       | "recent"
       | "version"
       | "linked"
@@ -154,6 +162,8 @@ type State = {
   noDefaultShare?: boolean;
   jpegPatchAvailable?: boolean;
   schedulerEnabled?: boolean;
+  destinationConflict?: string;
+  quarantineProblem?: string;
   smtpTransportEnabled?: boolean;
   discovery?: DiscoveryInfo | null;
   writeBlocked?: boolean;
@@ -168,6 +178,11 @@ type State = {
   history: Run[];
   recent?: Run[];
 };
+function canRetry(run: Run | undefined, action: string, dismissed: string[]) {
+  return !!run && run.action === action && !dismissed.includes(run.id) &&
+    ["cancelled", "interrupted", "incomplete", "timeout"].includes(run.stage);
+}
+
 function archiveLabel(s: State) {
   return s.archiveLabel;
 }
@@ -272,8 +287,12 @@ async function request(op: string, data?: object) {
     if (gatewaySignal.aborted) throw new RequestRejected(gatewaySignal.reason);
   }
   if (res.status === 404 && op === "notice-detail") throw new NoticeNotFound();
-  if (res.status === 409 && taskWrites.includes(op))
-    throw new DraftConflict("未保存。请核对目录占用、计划状态和当前运行。");
+  if ([409, 422].includes(res.status) && (taskWrites.includes(op) || ["preview", "start", "manual"].includes(op))) {
+    const detail = (await res.clone().json().catch(() => null))?.detail;
+    if (typeof detail === "string" && /[\u3400-\u9fff]/.test(detail)) throw new DraftConflict(detail);
+    if (res.status === 409 && taskWrites.includes(op))
+      throw new DraftConflict("未保存。请核对目录占用、计划状态和当前运行。");
+  }
   if (res.status === 503 && taskWrites.includes(op)) {
     const body = await res.json().catch(() => null);
     if (
@@ -384,6 +403,7 @@ function Draft({
     schedule: Plan;
     directory_conflict: boolean;
     occupied: boolean;
+    destinationConflict?: string;
     current_folder: boolean;
     folders?: string[];
     scope?: string;
@@ -447,10 +467,10 @@ function Draft({
           .then((r) => {
             if (ok) preview(r);
           })
-          .catch(() => {
+          .catch((err) => {
             if (ok)
               setProblem(
-                "请检查邮箱、目录名和计划格式。固定时刻需填写有效时区。",
+                err instanceof DraftConflict ? err.message : "请检查邮箱、目录名和计划格式。固定时刻需填写有效时区。",
               );
           }),
       200,
@@ -673,7 +693,7 @@ function Draft({
           {directoryConflict && (
             <p role="alert" className="inline-error">
               {result?.occupied || imported?.blank
-                ? "该目录已被其他任务使用，请另选目录。"
+                ? (result?.destinationConflict || "该目录已被其他任务使用，请另选目录。")
                 : "当前目录属于另一个账号或服务区域，请更换子目录。"}
             </p>
           )}
@@ -874,10 +894,101 @@ function currentNoticeTarget(state: State, target: { id: string; version: string
 
 type AccountNotice = { version: string; event: number; expired?: boolean };
 
+function ConflictList({taskId,version,count,latest,center=false,title="",email="",pendingImports=0,imports=false,onChange}:{taskId:string;version:string;count:number;latest:string;center?:boolean;title?:string;email?:string;pendingImports?:number;imports?:boolean;onChange?:()=>void}) {
+  const [open,setOpen]=useState(center),[pages,setPages]=useState<(number|null)[]>([null]);
+  const [rows,setRows]=useState<ConflictRow[]>([]),[more,setMore]=useState(false);
+  const [busy,setBusy]=useState(false),[message,setMessage]=useState(""),[refresh,reload]=useState(0);
+  const [picked,pick]=useState<number[]>([]);
+  const before=pages[pages.length-1];
+  useEffect(()=>{
+    if (!open) return;
+    let current=true;
+    setBusy(true); pick([]); setMessage(""); setRows([]); setMore(false);
+    api("conflict-list",{task_id:taskId,version,before,...(imports?{imports:true}:{})}).then(result=>{
+      if(current){setRows(result.rows);setMore(result.more);}
+    }).catch(()=>{if(current)setMessage("无法读取异常记录，请重新展开后再试。");})
+      .finally(()=>{if(current)setBusy(false);});
+    return ()=>{current=false;};
+  },[taskId,version,open,before,refresh,count,latest,imports]);
+  async function decide(row:ConflictRow,choice:string){
+    if(choice==="retry" && !window.confirm(`下次备份将重新核对「${row.rule}」：${row.path}。核对通过后会执行该规则，继续吗？`)) return;
+    setBusy(true);
+    try {
+      await api("conflict-decision",{task_id:taskId,version,id:row.id,run:row.run,choice});
+      reload(x=>x+1); onChange?.();
+    } catch {setMessage("记录可能已变化，请重新展开并核对。");setBusy(false);}
+  }
+  const chosen=rows.filter(row=>picked.includes(row.id));
+  async function apply(choice:string){
+    if(choice==="retry" && !window.confirm(`下次备份将重新核对选中的 ${chosen.length} 项，并执行符合条件的删除或隔离规则，继续吗？`)) return;
+    if(choice==="dismiss" && !window.confirm(`隐藏此任务当前的 ${count} 条待核验提示？不会删除照片。文件、云端版本或归属发生变化时会重新提示。`)) return;
+    if(choice==="clear" && !window.confirm("只清空此任务已结束的冲突日志？待处理项和待执行选择会保留，不删除照片。")) return;
+    setBusy(true);
+    try {
+      if(choice==="dismiss") await api("dismiss-imports",{task_id:taskId,version,through:rows[0].id,count});
+      else if(choice==="clear") await api("conflict-clear",{task_id:taskId,version});
+      else await api("conflict-batch",{task_id:taskId,version,choice,items:chosen.map(({id,run,decision})=>({id,run,decision}))});
+      if(choice==="clear")setPages([null]);
+      reload(x=>x+1); onChange?.();
+    } catch {setMessage("操作未完成。请刷新后核对记录。");setBusy(false);}
+  }
+  const labels:Record<ConflictRow["decision"],string>={open:"待处理",keep:"已保留",save:"待另存",retry:"待复核",running:"执行中",changed:"条件已变化",saved:"已另存",verified:"已核实",interrupted:"待核查"};
+  const reasons=(c:ConflictRow)=>c.reason==="cleanup" ? `${c.rule}：${c.detail}` :
+    c.reason==="size" ? `大小不一致：本地 ${c.actual} 字节，云端 ${c.expected} 字节。` :
+    c.reason==="transfer" ? "下载未完成，下次备份会重试。" : c.reason==="xmp" ? "未能生成 XMP。" :
+    c.reason==="xmp_preserved" ? "现有 XMP 与本次元数据不同，原文件已保留。" : "无法确认本地文件属于这条云端记录。";
+  const body=<>
+    {message && <div className="cf-message" role="status">{message} <button onClick={()=>reload(n=>n+1)}>重新读取</button></div>}
+    {imports && before===null && rows.length>0 && <button disabled={busy} onClick={()=>apply("dismiss")}>隐藏全部 {count} 条待核验提示</button>}
+    {center && pendingImports>0 && <div className="cf-import"><ConflictList imports onChange={onChange} taskId={taskId} version={version} count={pendingImports} latest={latest}/></div>}
+    {busy && !rows.length && <div className="cf-empty">正在读取记录…</div>}
+    {!busy && !message && !rows.length && !(center && pendingImports) && <div className="cf-empty"><CheckCircle2 size={20}/>当前没有备份异常记录。</div>}
+    {center && !!rows.length && <div className={"cf-tools"+(chosen.length?" has-picks":"")}>
+      <button className="cf-select" type="button" disabled={busy} onClick={()=>pick(picked.length===rows.length?[]:rows.map(r=>r.id))}>
+        <span className={"cf-check"+(chosen.length?" filled":"")} aria-hidden="true">{chosen.length?"✓":""}</span>{picked.length===rows.length?"取消全选":"全选本页"}</button>
+      {!!chosen.length && <><span className="cf-count">已选 {chosen.length} 项</span>
+        {chosen.every(c=>c.decision==="open") && <button disabled={busy} onClick={()=>apply("keep")}>批量保留</button>}
+        {chosen.every(c=>c.decision==="open"&&c.can_save) && <button disabled={busy} onClick={()=>apply("save")}>批量另存</button>}
+        {chosen.every(c=>c.decision==="open"&&c.can_retry) && <button disabled={busy} onClick={()=>apply("retry")}>批量复核清理</button>}
+        {chosen.every(c=>["save","keep","retry"].includes(c.decision)) && <button disabled={busy} onClick={()=>apply("open")}>批量撤回</button>}
+        {!chosen.every(c=>c.decision==="open") && !chosen.every(c=>["save","keep","retry"].includes(c.decision)) && <span className="cf-count">请选择相同状态的记录</span>}
+      </>}
+    </div>}
+    {rows.map(c=><div className={"cf-row"+(picked.includes(c.id)?" picked":"")} key={c.id}>
+      {center && <input type="checkbox" className="cf-box" aria-label={`选择记录 ${c.id}`} checked={picked.includes(c.id)} disabled={busy} onChange={e=>pick(e.target.checked?[...picked,c.id]:picked.filter(i=>i!==c.id))}/>}
+      <div className="cf-content">
+        <div className="cf-title"><strong>{c.path.split("/").filter(Boolean).pop()||c.path}</strong><span className={"cf-state state-"+c.decision}>{labels[c.decision]}</span></div>
+        <p className="cf-reason">{reasons(c)}</p>
+        <details className="cf-info"><summary>查看文件详情</summary><dl><dt>本地路径</dt><dd>{c.path}</dd>
+          {c.asset && <><dt>云端记录</dt><dd>{c.asset}{c.version && ` · ${c.version}`}</dd></>}
+          {c.component && <><dt>组件</dt><dd>{c.component}</dd></>}{c.copy_path && <><dt>另存位置</dt><dd>{c.copy_path}</dd></>}</dl></details>
+        <div className="cf-actions">
+          {(imports || c.can_dismiss) && <button disabled={busy} onClick={()=>decide(c,"dismiss")}>保留文件，隐藏提示</button>}
+          {!imports && c.decision==="open" && <button disabled={busy} onClick={()=>decide(c,"keep")}>保留，下次复查</button>}
+          {c.decision==="open" && c.can_save && <button disabled={busy} onClick={()=>decide(c,"save")}>保留旧文件，下次另存一份</button>}
+          {c.decision==="open" && c.can_retry && <button disabled={busy} onClick={()=>decide(c,"retry")}>下次复核并按规则处理</button>}
+          {["save","keep","retry"].includes(c.decision) && <button disabled={busy} onClick={()=>decide(c,"open")}>撤回选择</button>}
+        </div>
+      </div>
+    </div>)}
+    {(pages.length>1||more) && <div className="cf-pages"><span>第 {pages.length} 页</span><div>
+      {pages.length>1 && <button disabled={busy} onClick={()=>setPages(p=>p.slice(0,-1))}>上一页</button>}
+      {more && <button disabled={busy||!rows.length} onClick={()=>setPages(p=>[...p,rows[rows.length-1].id])}>下一页</button>}</div></div>}
+  </>;
+  if(center) return <div className="cf-panel"><div className="cf-task"><span className="cf-task-icon"><FolderOpen size={21}/></span>
+    <div className="cf-task-name"><h2>{title}<span>{count}</span></h2><small>{email}</small></div>
+    <button className="cf-clear" disabled={busy||!count} onClick={()=>apply("clear")}><Trash2 size={15}/>清空已结束日志</button></div>{body}</div>;
+  return <details className="cf-account" open={open} onToggle={e=>{if(e.target===e.currentTarget)setOpen(e.currentTarget.open)}}>
+      <summary>{imports ? `已有文件待核验 · ${count} 项` : `备份异常记录（${count}）`}</summary>{imports && <p>这些文件已保留，不必逐项处理。同名、同大小不能证明归属；不会据此覆盖或删除。</p>}{body}</details>;
+
+}
+
 function App() {
   const [imported, select] = useState<NewTaskDraft>();
 
+  const [conflictFilter,setConflictFilter]=useState("");
   const [storageResult, reportStorage] = useState("");
+  const [stateRevision,refreshState]=useState(0);
   const [noticeKey, bump] = useState(0);
   const [offline, setOffline] = useState(false);
   const [raw, set] = useState<State>(),
@@ -1195,7 +1306,7 @@ function App() {
       live = false;
       clearTimeout(timer);
     };
-  }, [s?.active?.id, s?.active?.stage, s?.login, busy, readback, readAttempt, fragment, accountNotice, selected]);
+  }, [s?.active?.id, s?.active?.stage, s?.login, busy, readback, readAttempt, fragment, accountNotice, selected,stateRevision]);
   async function refreshDraft() {
     wait(true);
     error("");
@@ -1384,7 +1495,7 @@ function App() {
           <section>
             <h2>初始化管理员</h2>
             <p>请在部署目录的交互终端执行，完成后页面自动更新。</p>
-            <code>docker compose exec app python -m app.admin</code>
+            <code>docker compose exec photojetty python -m app.admin</code>
           </section>
         )}
       </div>
@@ -1660,11 +1771,12 @@ function App() {
               {sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
             </button>
           </div>
-          <nav>
-            {icons.map((Icon, i) => (
+          <nav aria-label="主导航">
+            {[0, 1, 4, 2, 3].map(i => { const Icon = icons[i]; return (
               <button
                 key={i}
                 title={pages[i]}
+                aria-current={page === i ? "page" : undefined}
                 className={page === i ? "selected" : ""}
                 onClick={() => {
                   if (imported && i === 1) return;
@@ -1676,7 +1788,7 @@ function App() {
                 <Icon size={18} />
                 <span className="nav-label">{pages[i]}</span>
               </button>
-            ))}
+            ); })}
           </nav>
           {!gateway && <button title="退出" onClick={() => act("logout")}>
             <LogOut size={16} />
@@ -1961,12 +2073,8 @@ function App() {
                               ? job.task_id === id
                               : job.account && job.account === t.email && job.region === t.region),
                         );
-                        const resumable = Boolean(
-                          !taskActive &&
-                            last?.action === "backup" &&
-                            !dismissedRuns.includes(last.id) &&
-                            ["cancelled", "interrupted", "incomplete", "timeout"].includes(last.stage),
-                        );
+                        const resumable = !taskActive && canRetry(last, "backup", dismissedRuns);
+                        const retrySample = !taskActive && canRetry(last, "sample", dismissedRuns);
                         const authTone = !item.linked
                           ? "warn"
                           : item.reminder === "expired"
@@ -2105,12 +2213,18 @@ function App() {
                                 </>
                               ) : (
                                 <>
+                                  {retrySample && item.linked && (
+                                    <button type="button" className="btn-sm" disabled={s.writeBlocked || busy || !!job || !storeInfo.ok}
+                                      onClick={() => {
+                                        if (window.confirm("重新试备份最近 3 项到新的临时目录？"))
+                                          act("start", { action: "sample", task_id: id, version: item.version });
+                                      }}>重新试备份</button>
+                                  )}
                                   {item.linked && s.manual ? (
                                     <button
                                       type="button"
                                       disabled={s.writeBlocked || item.schedule?.pending || busy || !!job || !storeInfo.ok}
                                       onClick={() => {
-                                        if (destructiveSummary(t.advanced).length) { window.alert("旧任务含清理规则，正式备份已暂停。请在高级设置中改为仅下载。"); return; }
                                       const prompt = resumable
                                           ? `继续备份「${title}」（${t.email}）到 ${storeInfo.fullPath}？（将自动跳过已下载文件，仅补下剩余部分）`
                                           : `立即备份「${title}」（${t.email}）到 ${storeInfo.fullPath}？`;
@@ -2415,11 +2529,8 @@ function App() {
                           const t = item.task!;
                           const title = item.taskName || item.taskAlias || t.folder;
                           const last = item.recent?.[0];
-                          const resumable = Boolean(
-                            last?.action === "backup" &&
-                              !dismissedRuns.includes(last.id) &&
-                              ["cancelled", "interrupted", "incomplete", "timeout"].includes(last.stage),
-                          );
+                          const resumable = canRetry(last, "backup", dismissedRuns);
+                          const retrySample = canRetry(last, "sample", dismissedRuns);
                           const remMap: Record<string, string> = {
                             expired: "需要重新认证",
                             late: "建议立即续验",
@@ -2432,7 +2543,7 @@ function App() {
                               <div className="account-card-head">
                                 <div>
                                   <div className="account-card-title">{title}</div>
-                                  {destructiveSummary(t.advanced).length > 0 && <strong>备份已暂停：旧任务含清理规则</strong>}
+                                  {destructiveSummary(t.advanced).length > 0 && <strong>已启用高危规则 · 冲突文件不会自动处理</strong>}
                                   <small>{t.email}</small>
                                 </div>
                                 <button
@@ -2445,14 +2556,8 @@ function App() {
                                   <Settings size={16} />
                                 </button>
                               </div>
-                              {!!item.conflicts?.length && <details><summary>备份异常记录（{item.conflicts.length}）</summary>
-                                {item.conflicts.map(c => <p key={c.id}><strong>{c.path}</strong><br/>
-                                  {c.reason === "size" ? `本地 ${c.actual} 字节，云端应为 ${c.expected} 字节。` : "未能确认 XMP 写入。"}
-                                  {c.keep ? "已选择保留原件。" : "未处理，两端保留。"}
-                                  <button type="button" disabled={busy} onClick={() => act("conflict-decision", {task_id:id,version:item.version,id:c.id,run:c.run,keep:!c.keep})}>
-                                    {c.keep ? "撤回选择" : "保留原件"}</button>
-                                </p>)}
-                              </details>}
+                              {<ConflictList onChange={()=>refreshState(n=>n+1)} taskId={id} version={item.version}
+                                count={item.conflictCount ?? 0} latest={item.recent?.[0]?.id+":"+item.recent?.[0]?.stage} />}
                               <dl className="account-card-meta">
                                 <dt>状态</dt>
                                 <dd>
@@ -2462,11 +2567,14 @@ function App() {
                                 </dd>
                                 <dt>区域</dt>
                                 <dd>{t.region === "cn" ? "中国大陆" : "国际区"}</dd>
+                                <dt>最近完整备份</dt><dd>{item.lastVerified ? new Date(item.lastVerified * 1000).toLocaleString() : "暂无验证记录"}</dd>
                                 <dt>NAS 目录</dt>
                                 <dd>
                                   <code>{taskStorageInfo(s, t).fullPath}</code>
                                   {!taskStorageInfo(s, t).ok && <span className="pill bad" style={{ marginLeft: 6 }}>目录异常</span>}
                                 </dd>
+                                {item.destinationConflict && <dd role="alert">{item.destinationConflict}</dd>}
+                                {item.quarantineProblem && <dd role="alert">{item.quarantineProblem}</dd>}
                                 <dt>媒体范围</dt>
                                 <dd>{t.videos ? "照片、视频与实况" : "仅静态照片"}</dd>
                                 <dt>最近结果</dt>
@@ -2501,7 +2609,7 @@ function App() {
                                       }
                                     }}
                                   >
-                                    试备份
+                                    {retrySample ? "重新试备份" : "试备份"}
                                   </button>
                                 )}
                                 {item.linked && s.manual && (
@@ -2510,7 +2618,6 @@ function App() {
                                     className="btn-sm"
                                     disabled={s.writeBlocked || item.schedule?.pending || busy || !!job || !taskStorageInfo(s, t).ok}
                                     onClick={() => {
-                                      if (destructiveSummary(t.advanced).length) { window.alert("旧任务含清理规则，正式备份已暂停。请在高级设置中改为仅下载。"); return; }
                                       const prompt = resumable
                                         ? `继续备份「${title}」（${t.email}）到 ${taskStorageInfo(s, t).fullPath}？（将自动跳过已下载文件，仅补下剩余部分）`
                                         : `立即备份「${title}」到 ${taskStorageInfo(s, t).fullPath}？`;
@@ -2604,7 +2711,7 @@ function App() {
                                   className="light"
                                   disabled={s.writeBlocked || !taskStorageInfo(s, task).ok || busy || !!job}
                                   onClick={() => {
-                                    if (window.confirm("仅写入 XMP 侧车元数据，不会下载照片或视频。确定运行一次？"))
+                                    if (window.confirm("仅为已验证的本地副本写入 XMP。无法匹配的旧照片会跳过，不会下载或覆盖照片。确定运行一次？"))
                                       start("xmp_only");
                                   }}
                                 >
@@ -2619,7 +2726,7 @@ function App() {
                     )}
                     {s.schedule && (
                       <section className="card">
-                        <PlanSummary plan={s.schedule} />
+                        <PlanSummary plan={s.schedule} enabled={!!s.schedulerEnabled} />
                         {(s.schedule.rule.mode !== "manual" || s.schedule.sync_required) && (
                           <div className="row" style={{ marginTop: 12 }}>
                             {s.schedule.rule.mode !== "manual" && (
@@ -2706,6 +2813,18 @@ function App() {
               )}
             </section>
           )}
+          {page === 4 && (() => {
+            const tasks=Object.entries({primary:raw!,...raw?.others}).filter(([,item])=>item.task);
+            const shown=tasks.filter(([key])=>!conflictFilter||key===conflictFilter);
+            const visible=shown.filter(([,item])=>!!conflictFilter||!!item.conflictCount||!!item.pendingImports);
+            return <div className="conflict-center">
+              <div className="cf-bar"><div><h2>异常记录</h2><p>未处理的文件会保留，其他文件继续备份。</p></div>
+                <label className="cf-filter"><SlidersHorizontal size={16}/><select aria-label="按任务筛选" value={conflictFilter} onChange={e=>setConflictFilter(e.target.value)}>
+                  <option value="">全部任务</option>{tasks.map(([key,item])=><option key={key} value={key}>{item.taskName||item.taskAlias} · {item.task!.email}</option>)}</select></label></div>
+              {!visible.length && <div className="cf-panel cf-empty"><CheckCircle2 size={21}/>当前没有备份异常记录。</div>}
+              {visible.map(([key,item])=><ConflictList onChange={()=>refreshState(n=>n+1)} key={key} center taskId={key} title={item.taskName||item.taskAlias||item.task!.folder}
+                email={item.task!.email} pendingImports={item.pendingImports} count={item.conflictCount??0} version={item.version} latest={item.recent?.[0]?.id+":"+item.recent?.[0]?.stage}/>)}</div>;
+          })()}
           {page === 3 && alertView && storagePanel}
           {page === 2 && (() => {
             const activeRunId = selectedRunLog || alertView?.runId || s.active?.id || s.history[0]?.id || "";
@@ -2722,7 +2841,7 @@ function App() {
                         ? "重建基线"
                         : "小批试备份";
             async function clearOneRun(rid: string) {
-              if (!window.confirm("删除这条运行记录及其明细日志？不会删除已备份照片。")) return;
+              if (!window.confirm("删除这条运行记录及其明细日志？已结束的冲突日志也会清空；待处理决定和照片会保留。")) return;
               setClearingLogs(true);
               try {
                 await api("run-logs-clear", { run_id: rid });
@@ -2736,7 +2855,7 @@ function App() {
               }
             }
             async function clearAllLogs() {
-              if (!window.confirm("清空所有已结束的运行记录、详细日志和失败计数？不会删除已备份照片。")) return;
+              if (!window.confirm("清空所有已结束的运行记录、详细日志和失败计数？已结束的冲突日志也会清空；待处理决定和照片会保留。")) return;
               setClearingLogs(true);
               try {
                 await api("run-logs-clear", {});

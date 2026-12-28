@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
 from typing import BinaryIO, TypedDict
 
-from pyicloud_ipd.services.photos import PhotoAsset, PhotoLibrary
+from pyicloud_ipd.services.photos import PhotoAsset, PhotoLibrary, missing_master_ids
 
 MEDIA_EXTENSIONS = {
     ".3g2",
@@ -141,7 +141,7 @@ def library_photo_ids(
             inventory.add(asset_id)
             if inspect is not None:
                 inspect(photo)
-        if len(records) != expected:
+        if missing_master_ids(album) or len(records) != expected:
             raise ValueError("Incomplete or changing library listing")
         if index == 0 and expected_visible is not None and records != expected_visible:
             raise ValueError("Visible library changed during the download scan")

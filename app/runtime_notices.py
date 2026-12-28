@@ -34,22 +34,23 @@ class RuntimeNotices:
             holds = [(key,snap.task) for key,plan in self.catalog.items.items()
                      if (snap:=plan.config.read()).task]
             observations=self.runner.db.execute(
-                'SELECT seq,reason,account_id,task_id,occurred,destination,run_id,root_id FROM volume_observation ORDER BY seq LIMIT 100').fetchall()
+                'SELECT seq,reason,account_id,task_id,occurred,destination,run_id,root_id,coverage FROM volume_observation ORDER BY seq LIMIT 100').fetchall()
             sessions=[Session(row[0],row[1],row[2],bool(row[3])) for row in self.runner.db.execute(
                 'SELECT id,generation,refreshed,needs_auth FROM sessions') if row[0] in targets]
         # Never hold the runner lock across credential lookup or delivery.
-        if (sessions or observations or any(t.advanced and t.advanced.has_destructive() for _,t in holds)) and self.refresh:
+        if (sessions or observations) and self.refresh:
             self.refresh()
         for key,task in holds:
             self.notices.cleanup_hold(f'{task.identity}:{key}:backup',task.email,task_alias(key),
-                                     bool(task.advanced and task.advanced.has_destructive()))
-        for seq,reason,account,key,occurred,destination,run_id,root_id in observations:
+                                     False)
+        for seq,reason,account,key,occurred,destination,run_id,root_id,coverage in observations:
             location='target:'+destination if destination else None
             archive_scope=f'archive:{root_id or "default"}'
             action='backup' if destination else 'sample'
-            scope=f'{account}:{key}:{action}'
+            scope=f'{account}:{key}:{coverage or "unverified-scope"}:{action}'
             if reason=='verified':
-                if key:
+                if key and coverage:
+                    self.notices.retire_previous_scopes(account,key,action,scope)
                     self.notices.resolve_engine_faults(scope)
                 for fault in STORAGE:
                     self.notices.recover(archive_scope,fault,verified=True)
@@ -61,8 +62,8 @@ class RuntimeNotices:
                 known=key=='primary' or re.fullmatch(r'[0-9a-f]{32}',key or '')
                 label=task_alias(key) if known else '任务未记录'
                 alias=targets[account].alias if account in targets else ('账号 '+account[:8] if re.fullmatch(r'[0-9a-f]{32}',account or '') else '账号未记录')
-                if reason=='incomplete':
-                    self.notices.incomplete(scope,alias,label,action,occurred,run_id=run_id)
+                if reason in ('incomplete','listing_incomplete','many_incomplete','cleanup_conflict','unverified','not_started'):
+                    self.notices.incomplete(scope,alias,label,action,occurred,run_id=run_id,detail=reason)
                 elif reason=='stream_exhausted':
                     self.notices.exhausted(scope,alias,label,action,occurred,run_id=run_id)
                 elif reason=='deadline':

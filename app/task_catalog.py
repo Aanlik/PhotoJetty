@@ -1,9 +1,13 @@
 """Task TOMLs share a single Runner. Caller holds runner.lock for mutations."""
 from contextlib import closing
 import secrets
+import json
 
 from .notices import reminder
-from .config import Config, Conflict, folders_overlap, task_files, task_folders
+from .config import Config, Conflict, task_files, quarantine_problem
+from .authorized_mounts import resolve_volume
+from .config import task_folders
+from .destinations import Destinations
 from .scheduler import ScheduledTask, Scheduler
 from .schedule_admin import ScheduleAdmin, ScheduleSyncFailed
 
@@ -55,6 +59,10 @@ class Catalog:
         return self.items[key]
 
     def tasks(self,excluding=None):
+        for _, task in self.named_tasks(excluding):
+            yield task
+
+    def named_tasks(self,excluding=None):
         for key,plan in self.items.items():
             if key==excluding:
                 continue
@@ -62,7 +70,7 @@ class Catalog:
             if snap.repair or (not snap.task and key!='primary'):
                 raise Conflict
             if snap.task:
-                yield snap.task
+                yield key, snap.task
 
         # Reserve externally added folders without registering or scheduling
         # new tasks until startup.
@@ -73,23 +81,34 @@ class Catalog:
                 snap=Config(path,ScheduledTask).read()
                 if not snap.task:
                     raise Conflict
-                yield snap.task
+                yield key, snap.task
 
     def occupied(self,task,excluding=None):
-        root = getattr(task, 'archive_root', None)
-        folders = task_folders(task)
-        return any(
-            folders_overlap(root, folders, getattr(t, 'archive_root', None), task_folders(t))
-            for t in self.tasks(excluding)
-        )
+        return bool(self.destination_conflict(task, excluding))
+
+    def destination_conflict(self, task, excluding=None):
+        destinations = Destinations(self.runner.state, self.runner.volume)
+        for key, peer in self.named_tasks(excluding):
+            paths = destinations.overlap(task, peer)
+            if paths:
+                own, other = paths
+                return f'目录「{own}」与{peer.display_name or task_alias(key)}的「{other}」重叠，请更换目录。'
+        return None
 
     def save(self,plan,data,*,add=False):
         snap=plan.config.read()
         if snap.repair or data['version']!=snap.version:
             raise Conflict
         task=plan.draft(dict(data,intent='add') if add else data,snap)
-        if self.occupied(task,None if add else plan.task_id):
-            raise Conflict
+        message = self.destination_conflict(task,None if add else plan.task_id)
+        if message:
+            raise Conflict(message)
+        if (add or not snap.task or task.archive_root != snap.task.archive_root
+                or task_folders(task) != task_folders(snap.task)):
+            try:
+                resolve_volume(task.archive_root, self.runner.volume, self.runner.state).check()
+            except OSError:
+                raise Conflict('目标目录未获授权或存储检查未通过，请重新检查。') from None
         if not add:
             plan.save(data)
             return plan.task_id
@@ -145,7 +164,17 @@ class Catalog:
                 for run in (*recent,*history):
                     if run['action']=='backup' and run['id']==pending[0]:
                         run['needs_review']=True
-        return dict(taskAlias=task_alias(plan.task_id),
+        try:
+            overlap = self.destination_conflict(snap.task, plan.task_id) if snap.task else None
+        except Conflict:
+            overlap = '其他任务配置不可读，无法核对目标目录。'
+        verified = self.runner.db.execute(
+            'SELECT at FROM backup_verified WHERE account=? AND task_id=? AND root=? AND folders=? AND coverage=?',
+            (snap.task.identity,plan.task_id,snap.task.archive_root or 'default',
+             json.dumps(task_folders(snap.task)),self.runner.current_coverage(snap.task))).fetchone() if snap.task else None
+        return dict(lastVerified=verified[0] if verified else None,destinationConflict=overlap,
+                    quarantineProblem=quarantine_problem(snap.task),
+                    taskAlias=task_alias(plan.task_id),
                     taskName=(snap.task.display_name if snap.task and snap.task.display_name else task_alias(plan.task_id)),
                     accountAlias='账号 '+snap.task.identity[:8] if snap.task else None,
                     reminder=reminder(self.clock.now,*row) if row else None,

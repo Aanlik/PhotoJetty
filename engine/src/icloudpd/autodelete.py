@@ -5,7 +5,7 @@ import os
 from typing import Callable
 
 from icloudpd.autodelete_manifest import AutoDeleteManifest
-from pyicloud_ipd.services.photos import PhotoAlbum, PhotoLibrary
+from pyicloud_ipd.services.photos import PhotoAlbum, PhotoLibrary, missing_master_ids
 
 
 def delete_file(logger: logging.Logger, path: str) -> bool:
@@ -43,6 +43,8 @@ def autodelete_photos(
     album = library_object.recently_deleted
     expected_count = len(album)
     recently_deleted = list(iter(album))
+    if missing_master_ids(album):
+        raise ValueError("Incomplete Recently Deleted listing: missing media master")
     record_names = {media._asset_record["recordName"] for media in recently_deleted}
     count_after = len(album)
     # Say which check failed and with which numbers (#1562): a count that changed points to

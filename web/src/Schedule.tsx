@@ -90,7 +90,7 @@ export function ScheduleFields({
     </>
   );
 }
-export function PlanSummary({ plan }: { plan: Plan }) {
+export function PlanSummary({ plan, enabled }: { plan: Plan; enabled: boolean }) {
   const r = plan.rule;
   return (
     <div aria-live="polite" style={{ overflowWrap: "anywhere" }}>
@@ -129,7 +129,7 @@ export function PlanSummary({ plan }: { plan: Plan }) {
       ) : (
         plan.auth === "unverified" && <p>账号尚未验证</p>
       )}
-      {r.mode !== "manual" && <p>自动派发已关闭，计划时间仅供预览。</p>}
+      {r.mode !== "manual" && (!enabled ? <p>全局自动派发已关闭，计划时间仅供预览。</p> : !plan.manual_paused && <p>全局自动派发已启用。</p>)}
     </div>
   );
 }

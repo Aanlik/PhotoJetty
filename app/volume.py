@@ -94,7 +94,7 @@ class ManagedTarget:
     def inspect(self,check):
         count=0
         incomplete=False
-        def scan(cur_fd, depth):
+        def scan(cur_fd, depth, quarantined=False):
             nonlocal count, incomplete
             with os.scandir(cur_fd) as entries:
                 for index,entry in enumerate(entries):
@@ -104,14 +104,15 @@ class ManagedTarget:
                     if stat.S_ISDIR(info.st_mode):
                         if depth == 0 and _TRIAL_DIR_RE.fullmatch(entry.name):
                             continue
-                        if depth >= 4:
+                        in_quarantine = quarantined or (depth == 0 and entry.name == '.icloudpd-pruned')
+                        if depth >= (6 if in_quarantine else 4):
                             raise TargetFault('target_guard')
                         try:
                             sub_fd = os.open(entry.name, DIR, dir_fd=cur_fd)
                         except OSError:
                             raise TargetFault('target_guard') from None
                         try:
-                            scan(sub_fd, depth + 1)
+                            scan(sub_fd, depth + 1, in_quarantine)
                         finally:
                             os.close(sub_fd)
                         continue
@@ -123,6 +124,8 @@ class ManagedTarget:
                     ):
                         continue
                     if entry.name in ('.DS_Store', 'Thumbs.db', 'desktop.ini') or entry.name.startswith('._'):
+                        continue
+                    if quarantined:
                         continue
                     count+=1
                     if entry.name.endswith(('.partial', '.part', '.download')) or not info.st_size:
@@ -167,7 +170,7 @@ class Volume:
             os.close(fd)
 
     @contextmanager
-    def target(self, name, account, *, checkpoint=None):
+    def target(self, name, account, *, checkpoint=None, before_inspect=None):
         if name != '.' and (not name or name.startswith('.') or Path(name).name != name or '/' in name):
             raise OSError('invalid child')
         owner = hmac.digest(self.token, (account + ':' + name).encode(), 'sha256')
@@ -248,6 +251,8 @@ class Volume:
                     guard()
 
                 # Permit the engine to resume partial downloads.
+                if before_inspect:
+                    before_inspect(preflight)
                 target.inspect(preflight)
                 yield target
             finally:

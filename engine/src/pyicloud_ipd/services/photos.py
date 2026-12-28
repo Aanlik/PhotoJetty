@@ -784,6 +784,12 @@ class PhotosService(PhotoLibrary):
         return f"{self._service_root}/database/1/com.apple.photos.cloud/production/{library_type}"
 
 
+def missing_master_ids(album: object) -> set[str]:
+    """Known missing assets on a paged iCloud listing (plain iterables have none)."""
+    missing = getattr(album, "missing_masters", None)
+    return missing if isinstance(missing, set) else set()
+
+
 class PhotoAlbum:
     def __init__(
         self,
@@ -842,6 +848,7 @@ class PhotoAlbum:
 
     @property
     def photos(self) -> Generator["PhotoAsset", Any, None]:
+        self.missing_masters: set[str] = set()
         previous_master_records: Dict[str, Any] = {}
         while True:
             request = self.photos_request()
@@ -882,11 +889,12 @@ class PhotoAlbum:
                 )
                 break
             for asset_record in asset_records:
-                master_id = asset_record["fields"]["masterRef"]["value"]["recordName"]
+                master_id = asset_record.get("fields", {}).get("masterRef", {}).get("value", {}).get("recordName")
                 master_record = master_records.get(master_id) or previous_master_records.get(
                     master_id
                 )
                 if master_record is None:
+                    self.missing_masters.add(asset_record["recordName"])
                     logger.warning(
                         "Skipping asset %s: its master record %s was not returned",
                         asset_record.get("recordName"),

@@ -1,8 +1,7 @@
 import inspect
 import json
 import logging
-import typing
-from typing import Any, Callable, Dict, Mapping, NoReturn, Sequence
+from typing import Any, Callable, Mapping, NoReturn
 
 from requests import Response, Session
 from typing_extensions import override
@@ -120,17 +119,13 @@ class PyiCloudSession(Session):
 
         if isinstance(data, dict):
             if data.get("hasError"):
-                errors: Sequence[Dict[str, Any]] | None = typing.cast(
-                    Sequence[Dict[str, Any]] | None, data.get("service_errors")
-                )
-                # service_errors returns a list of dict
-                #    dict includes the keys: code, title, message, supressDismissal
-                # Assuming a single error for now
-                # May need to revisit to capture and handle multiple errors
-                if errors:
-                    code = errors[0].get("code")
-                    reason = errors[0].get("message")
-                self._raise_error(code or "Unknown", reason or "Unknown")
+                errors = data.get("service_errors")
+                detail = errors[0] if isinstance(errors, list) and errors else {}
+                if not isinstance(detail, dict):
+                    detail = {}
+                code = detail.get("code") or data.get("errorCode") or data.get("serverErrorCode")
+                reason = detail.get("message") or data.get("errorMessage") or data.get("reason")
+                self._raise_error(str(code or "Unknown"), str(reason or "Unknown reason"))
             elif not data.get("success"):
                 reason = data.get("errorMessage")
                 reason = reason or data.get("reason")

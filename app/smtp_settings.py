@@ -93,6 +93,8 @@ class SMTPSettings:
     def __init__(self, root, admin, key, prepare, notices):
         self.config = Config(root/'smtp.toml',MailConfig)
         self.vault = SMTPVault(root,key,admin) if key is not None else None
+        from .smtp_transport import prepare_starttls
+        self.simulator = prepare is not None and prepare is not prepare_starttls
         self.prepare, self.notices = prepare, notices
         self.review_version = None
 
@@ -129,7 +131,7 @@ class SMTPSettings:
             self._bind(cfg,active,credential.revision)
         return dict(settings=settings,version=snap.version,
                     status=status,revision=credential.revision,repair=snap.repair,
-                    active=active, simulator=self.prepare is not None)
+                    active=active, simulator=self.simulator)
 
     def _bind(self, cfg, active, revision):
         self.notices.enabled = active
@@ -137,7 +139,7 @@ class SMTPSettings:
             k for k in ('renew','expired','storage','test')
             if active and (k == 'test' or getattr(cfg,k)))
         if 'storage' in self.notices.subscriptions:
-            self.notices.subscriptions |= {'deadline','stream_exhausted','incomplete','cleanup_hold'}
+            self.notices.subscriptions |= {'deadline','stream_exhausted','incomplete','cleanup_hold','recovered'}
         self.notices.send = None
         if active:
             def prepare():
@@ -223,7 +225,7 @@ class SMTPSettings:
                 if not state['active'] or self.notices is None:
                     raise Conflict
                 event = self.notices._record('smtp-test',data.get('request_id') or secrets.token_hex(12),
-                        Message('test','PhotoJetty · 本地测试','仅检查本地替身投递流程。'))
+                        Message('test','PhotoJetty · 邮件通知测试','这是一封由 PhotoJetty 提交的测试通知。'))
                 return event
             try:
                 if op == 'smtp-review':

@@ -20,7 +20,7 @@ TARGET = {
     'target_readonly': '任务目录不可写',
     'target_not_empty': '目标目录非空且缺少归属标记',
 }
-STORAGE = {'full':'空间不足', 'mount':'挂载丢失或身份不符', 'readonly':'目录不可写'}
+STORAGE = {'binding_ledger':'目录绑定账本损坏或缺失，请从状态备份恢复', 'full':'空间不足', 'mount':'挂载丢失或身份不符', 'readonly':'目录不可写'}
 
 
 @dataclass(frozen=True)
@@ -105,6 +105,8 @@ class Notices:
         kind = message.kind
         delivery = 'sending' if kind in self.subscriptions else 'local'
         with self.db:
+            if kind in ('incomplete','deadline','stream_exhausted'):
+                self.db.execute("UPDATE notice SET closed=? WHERE kind='recovered' AND scope=? AND closed IS NULL",(self.clock.now,scope))
             if kind in ('renew','expired'):
                 self._close_previous(scope,detail,kind == 'expired')
             new = self.db.execute("""
@@ -242,12 +244,12 @@ class Notices:
                         record['firstTask']=first_task
                     if kind in ('deadline','stream_exhausted','incomplete'):
                         record.update(source='正式备份' if scope.endswith(':backup') else '小批试备份',
-                                      reason='引擎超过时限，已中止' if kind=='deadline' else '有文件未核实，请查看运行记录' if kind=='incomplete' else '流传输重试耗尽，任务已中止')
+                                      reason='引擎超过时限，已中止' if kind=='deadline' else {'not_started':'任务未启动，无法核实归档目录','unverified':'任务中断或失败，结果未核实','listing_incomplete':'云端清单不完整','many_incomplete':'至少十项资产未完成','cleanup_conflict':'有清理项已跳过，其他文件继续备份'}.get(detail,'有文件未核实，请查看运行记录') if kind=='incomplete' else '流传输重试耗尽，任务已中止')
                     else:
                         record.update(source='任务目录' if detail in TARGET else '归档存储',
                                       reason=TARGET.get(detail) or STORAGE.get(detail,'存储检查未通过'))
                 elif kind=='cleanup_hold':
-                    record.update(source='正式备份', reason='旧任务含清理规则，需改为仅下载或保持暂停')
+                    record.update(source='正式备份', reason='升级前的任务暂停记录；当前按任务设置逐项核对清理')
                     record['firstTask']=first_task
                 elif kind in ('renew','expired') and re.fullmatch(r'[0-9a-f]{32}',scope):
                     record['source']='账号 '+scope[:8]
@@ -325,10 +327,11 @@ class Notices:
             self.db.execute("UPDATE notice SET closed=? WHERE kind='cleanup_hold' AND scope=? AND closed IS NULL",
                             (self.clock.now,scope))
 
-    def incomplete(self,scope,alias,label,action,occurred,*,run_id=None):
+    def incomplete(self,scope,alias,label,action,occurred,*,run_id=None,detail="incomplete"):
+        reason = {"not_started":"任务没有启动：归档目录重叠或其他任务目录不能核实","unverified":"任务中断或失败，无法确认结果","listing_incomplete":"云端清单不完整","many_incomplete":"至少十项资产未完成","cleanup_conflict":"有清理项已跳过，其他文件继续备份"}.get(detail,"有文件未能验证或下载未完成")
         message=Message('incomplete', f'{alias} · 备份未完整完成',
-                        f'{label} 有文件未能验证或下载未完成。请查看运行记录，不要据此清理原件。')
-        return self._record(scope,'incomplete',message,occurred=occurred,first_task=label,run_id=run_id)
+                        f'{label}：{reason}。请到侧边栏「冲突处理」查看对应任务；未处理的文件继续保留。')
+        return self._record(scope,detail,message,occurred=occurred,first_task=label,run_id=run_id)
 
     def exhausted(self,scope,alias,label,action,occurred,*,run_id=None):
         name='正式备份' if action=='backup' else '小批试备份'
@@ -338,10 +341,22 @@ class Notices:
                         '请查看运行记录，检查网络连接后重新运行任务。')
         return self._record(scope,'stream',message,occurred=occurred,first_task=label,run_id=run_id)
 
+    def retire_previous_scopes(self,account,task,action,current):
+        # Old-scope incidents are history, not evidence of a recovered backup.
+        prefix = f'{account}:{task}:'
+        with self.db:
+            self.db.execute("""UPDATE notice SET closed=? WHERE closed IS NULL
+                AND kind IN ('incomplete','deadline','stream_exhausted') AND scope!=?
+                AND substr(scope,1,?)=? AND (scope=? OR scope LIKE ?)""",
+                (self.clock.now,current,len(prefix),prefix,prefix+action,'%:'+action))
+
     def resolve_engine_faults(self,scope):
         with self.db:
-            self.db.execute("""UPDATE notice SET closed=? WHERE kind IN ('deadline','stream_exhausted','incomplete')
+            closed = self.db.execute("""UPDATE notice SET closed=? WHERE kind IN ('deadline','stream_exhausted','incomplete')
                             AND scope=? AND closed IS NULL""",(self.clock.now,scope))
+
+        if closed.rowcount:
+            self._record(scope,str(self.clock.now),Message('recovered','备份已恢复','下次运行已经完成，可在任务页查看最近完整备份时间。'))
 
     def storage(self, location, reason, audience, *, aborted, occurred=None, run_id=None):
         if reason in TARGET:

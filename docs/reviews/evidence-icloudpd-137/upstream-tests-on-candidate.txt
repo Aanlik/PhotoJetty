@@ -1,0 +1,716 @@
+....................FFFFFFFFF.F.F....................................... [ 28%]
+........................................................................ [ 57%]
+...................................FF.....F................... [ 82%]
+............................................   [100%]
+=================================== FAILURES ===================================
+_ test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_SIZE_DEDUP_WITH_SUFFIX-order0-delete0] _
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del0')
+delete = ('--delete-after-download',), order = (0, 1)
+policy = <FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX: 'name-size-dedup-with-suffix'>
+caplog = <_pytest.logging.LogCaptureFixture object at 0x1093c93a0>
+
+    @pytest.mark.parametrize(
+        "delete", [("--delete-after-download",), ("--keep-icloud-recent-days", "30")]
+    )
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+    @pytest.mark.parametrize("policy", list(FileMatchPolicy))
+    def test_retry_after_confirmed_delete_preserves_the_first_xmp(
+        tmp_path: Path,
+        delete: tuple[str, ...],
+        order: tuple[int, int],
+        policy: FileMatchPolicy,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        items = shared(order)
+        current = library(*items)
+    
+        def interrupted() -> Iterator[PhotoAsset]:
+            yield items[0]
+            # The next listing no longer includes the successfully deleted asset.
+            current.all.__len__.return_value = 1
+            raise ChunkedEncodingError("next page interrupted")
+    
+        current.all.__iter__.side_effect = [interrupted(), iter(items[1:])]
+        with mock.patch("icloudpd.base.delete_photo", return_value=True) as remove:
+>           assert (
+                sync(
+                    tmp_path,
+                    items,
+                    "--xmp-sidecar",
+                    "--file-match-policy",
+                    policy.value,
+                    *delete,
+                    current=current,
+                )
+                == 0
+            )
+E           AssertionError: assert 1 == 0
+E            +  where 1 = sync(PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del0'), [<PhotoAsset: id=M0>, <PhotoAsset: id=M0>], '--xmp-sidecar', '--file-match-policy', 'name-size-dedup-with-suffix', *('--delete-after-download',), current=<MagicMock spec='PhotoLibrary' id='4468786816'>)
+E            +    where 'name-size-dedup-with-suffix' = <FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX: 'name-size-dedup-with-suffix'>.value
+
+tests/test_xmp_conflicts.py:206: AssertionError
+----------------------------- Captured stderr call -----------------------------
+Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+------------------------------ Captured log call -------------------------------
+ERROR    tests.test_xmp_conflicts:base.py:2930 Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+_ test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_SIZE_DEDUP_WITH_SUFFIX-order0-delete1] _
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del1')
+delete = ('--keep-icloud-recent-days', '30'), order = (0, 1)
+policy = <FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX: 'name-size-dedup-with-suffix'>
+caplog = <_pytest.logging.LogCaptureFixture object at 0x10a57ede0>
+
+    @pytest.mark.parametrize(
+        "delete", [("--delete-after-download",), ("--keep-icloud-recent-days", "30")]
+    )
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+    @pytest.mark.parametrize("policy", list(FileMatchPolicy))
+    def test_retry_after_confirmed_delete_preserves_the_first_xmp(
+        tmp_path: Path,
+        delete: tuple[str, ...],
+        order: tuple[int, int],
+        policy: FileMatchPolicy,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        items = shared(order)
+        current = library(*items)
+    
+        def interrupted() -> Iterator[PhotoAsset]:
+            yield items[0]
+            # The next listing no longer includes the successfully deleted asset.
+            current.all.__len__.return_value = 1
+            raise ChunkedEncodingError("next page interrupted")
+    
+        current.all.__iter__.side_effect = [interrupted(), iter(items[1:])]
+        with mock.patch("icloudpd.base.delete_photo", return_value=True) as remove:
+>           assert (
+                sync(
+                    tmp_path,
+                    items,
+                    "--xmp-sidecar",
+                    "--file-match-policy",
+                    policy.value,
+                    *delete,
+                    current=current,
+                )
+                == 0
+            )
+E           AssertionError: assert 1 == 0
+E            +  where 1 = sync(PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del1'), [<PhotoAsset: id=M0>, <PhotoAsset: id=M0>], '--xmp-sidecar', '--file-match-policy', 'name-size-dedup-with-suffix', *('--keep-icloud-recent-days', '30'), current=<MagicMock spec='PhotoLibrary' id='4468493728'>)
+E            +    where 'name-size-dedup-with-suffix' = <FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX: 'name-size-dedup-with-suffix'>.value
+
+tests/test_xmp_conflicts.py:206: AssertionError
+----------------------------- Captured stderr call -----------------------------
+Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+------------------------------ Captured log call -------------------------------
+ERROR    tests.test_xmp_conflicts:base.py:2930 Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+_ test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_SIZE_DEDUP_WITH_SUFFIX-order1-delete0] _
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del2')
+delete = ('--delete-after-download',), order = (1, 0)
+policy = <FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX: 'name-size-dedup-with-suffix'>
+caplog = <_pytest.logging.LogCaptureFixture object at 0x10a33a5d0>
+
+    @pytest.mark.parametrize(
+        "delete", [("--delete-after-download",), ("--keep-icloud-recent-days", "30")]
+    )
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+    @pytest.mark.parametrize("policy", list(FileMatchPolicy))
+    def test_retry_after_confirmed_delete_preserves_the_first_xmp(
+        tmp_path: Path,
+        delete: tuple[str, ...],
+        order: tuple[int, int],
+        policy: FileMatchPolicy,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        items = shared(order)
+        current = library(*items)
+    
+        def interrupted() -> Iterator[PhotoAsset]:
+            yield items[0]
+            # The next listing no longer includes the successfully deleted asset.
+            current.all.__len__.return_value = 1
+            raise ChunkedEncodingError("next page interrupted")
+    
+        current.all.__iter__.side_effect = [interrupted(), iter(items[1:])]
+        with mock.patch("icloudpd.base.delete_photo", return_value=True) as remove:
+>           assert (
+                sync(
+                    tmp_path,
+                    items,
+                    "--xmp-sidecar",
+                    "--file-match-policy",
+                    policy.value,
+                    *delete,
+                    current=current,
+                )
+                == 0
+            )
+E           AssertionError: assert 1 == 0
+E            +  where 1 = sync(PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del2'), [<PhotoAsset: id=M0>, <PhotoAsset: id=M0>], '--xmp-sidecar', '--file-match-policy', 'name-size-dedup-with-suffix', *('--delete-after-download',), current=<MagicMock spec='PhotoLibrary' id='4466124528'>)
+E            +    where 'name-size-dedup-with-suffix' = <FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX: 'name-size-dedup-with-suffix'>.value
+
+tests/test_xmp_conflicts.py:206: AssertionError
+----------------------------- Captured stderr call -----------------------------
+Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+------------------------------ Captured log call -------------------------------
+ERROR    tests.test_xmp_conflicts:base.py:2930 Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+_ test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_SIZE_DEDUP_WITH_SUFFIX-order1-delete1] _
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del3')
+delete = ('--keep-icloud-recent-days', '30'), order = (1, 0)
+policy = <FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX: 'name-size-dedup-with-suffix'>
+caplog = <_pytest.logging.LogCaptureFixture object at 0x10a5f7f50>
+
+    @pytest.mark.parametrize(
+        "delete", [("--delete-after-download",), ("--keep-icloud-recent-days", "30")]
+    )
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+    @pytest.mark.parametrize("policy", list(FileMatchPolicy))
+    def test_retry_after_confirmed_delete_preserves_the_first_xmp(
+        tmp_path: Path,
+        delete: tuple[str, ...],
+        order: tuple[int, int],
+        policy: FileMatchPolicy,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        items = shared(order)
+        current = library(*items)
+    
+        def interrupted() -> Iterator[PhotoAsset]:
+            yield items[0]
+            # The next listing no longer includes the successfully deleted asset.
+            current.all.__len__.return_value = 1
+            raise ChunkedEncodingError("next page interrupted")
+    
+        current.all.__iter__.side_effect = [interrupted(), iter(items[1:])]
+        with mock.patch("icloudpd.base.delete_photo", return_value=True) as remove:
+>           assert (
+                sync(
+                    tmp_path,
+                    items,
+                    "--xmp-sidecar",
+                    "--file-match-policy",
+                    policy.value,
+                    *delete,
+                    current=current,
+                )
+                == 0
+            )
+E           AssertionError: assert 1 == 0
+E            +  where 1 = sync(PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del3'), [<PhotoAsset: id=M0>, <PhotoAsset: id=M0>], '--xmp-sidecar', '--file-match-policy', 'name-size-dedup-with-suffix', *('--keep-icloud-recent-days', '30'), current=<MagicMock spec='PhotoLibrary' id='4466421024'>)
+E            +    where 'name-size-dedup-with-suffix' = <FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX: 'name-size-dedup-with-suffix'>.value
+
+tests/test_xmp_conflicts.py:206: AssertionError
+----------------------------- Captured stderr call -----------------------------
+Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+------------------------------ Captured log call -------------------------------
+ERROR    tests.test_xmp_conflicts:base.py:2930 Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+_ test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_ID7-order0-delete0] _
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del4')
+delete = ('--delete-after-download',), order = (0, 1)
+policy = <FileMatchPolicy.NAME_ID7: 'name-id7'>
+caplog = <_pytest.logging.LogCaptureFixture object at 0x10a271190>
+
+    @pytest.mark.parametrize(
+        "delete", [("--delete-after-download",), ("--keep-icloud-recent-days", "30")]
+    )
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+    @pytest.mark.parametrize("policy", list(FileMatchPolicy))
+    def test_retry_after_confirmed_delete_preserves_the_first_xmp(
+        tmp_path: Path,
+        delete: tuple[str, ...],
+        order: tuple[int, int],
+        policy: FileMatchPolicy,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        items = shared(order)
+        current = library(*items)
+    
+        def interrupted() -> Iterator[PhotoAsset]:
+            yield items[0]
+            # The next listing no longer includes the successfully deleted asset.
+            current.all.__len__.return_value = 1
+            raise ChunkedEncodingError("next page interrupted")
+    
+        current.all.__iter__.side_effect = [interrupted(), iter(items[1:])]
+        with mock.patch("icloudpd.base.delete_photo", return_value=True) as remove:
+>           assert (
+                sync(
+                    tmp_path,
+                    items,
+                    "--xmp-sidecar",
+                    "--file-match-policy",
+                    policy.value,
+                    *delete,
+                    current=current,
+                )
+                == 0
+            )
+E           AssertionError: assert 1 == 0
+E            +  where 1 = sync(PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del4'), [<PhotoAsset: id=M0>, <PhotoAsset: id=M0>], '--xmp-sidecar', '--file-match-policy', 'name-id7', *('--delete-after-download',), current=<MagicMock spec='PhotoLibrary' id='4465302256'>)
+E            +    where 'name-id7' = <FileMatchPolicy.NAME_ID7: 'name-id7'>.value
+
+tests/test_xmp_conflicts.py:206: AssertionError
+----------------------------- Captured stderr call -----------------------------
+Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+------------------------------ Captured log call -------------------------------
+ERROR    tests.test_xmp_conflicts:base.py:2930 Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+_ test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_ID7-order0-delete1] _
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del5')
+delete = ('--keep-icloud-recent-days', '30'), order = (0, 1)
+policy = <FileMatchPolicy.NAME_ID7: 'name-id7'>
+caplog = <_pytest.logging.LogCaptureFixture object at 0x10a400a40>
+
+    @pytest.mark.parametrize(
+        "delete", [("--delete-after-download",), ("--keep-icloud-recent-days", "30")]
+    )
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+    @pytest.mark.parametrize("policy", list(FileMatchPolicy))
+    def test_retry_after_confirmed_delete_preserves_the_first_xmp(
+        tmp_path: Path,
+        delete: tuple[str, ...],
+        order: tuple[int, int],
+        policy: FileMatchPolicy,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        items = shared(order)
+        current = library(*items)
+    
+        def interrupted() -> Iterator[PhotoAsset]:
+            yield items[0]
+            # The next listing no longer includes the successfully deleted asset.
+            current.all.__len__.return_value = 1
+            raise ChunkedEncodingError("next page interrupted")
+    
+        current.all.__iter__.side_effect = [interrupted(), iter(items[1:])]
+        with mock.patch("icloudpd.base.delete_photo", return_value=True) as remove:
+>           assert (
+                sync(
+                    tmp_path,
+                    items,
+                    "--xmp-sidecar",
+                    "--file-match-policy",
+                    policy.value,
+                    *delete,
+                    current=current,
+                )
+                == 0
+            )
+E           AssertionError: assert 1 == 0
+E            +  where 1 = sync(PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del5'), [<PhotoAsset: id=M0>, <PhotoAsset: id=M0>], '--xmp-sidecar', '--file-match-policy', 'name-id7', *('--keep-icloud-recent-days', '30'), current=<MagicMock spec='PhotoLibrary' id='4466909088'>)
+E            +    where 'name-id7' = <FileMatchPolicy.NAME_ID7: 'name-id7'>.value
+
+tests/test_xmp_conflicts.py:206: AssertionError
+----------------------------- Captured stderr call -----------------------------
+Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+------------------------------ Captured log call -------------------------------
+ERROR    tests.test_xmp_conflicts:base.py:2930 Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+_ test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_ID7-order1-delete0] _
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del6')
+delete = ('--delete-after-download',), order = (1, 0)
+policy = <FileMatchPolicy.NAME_ID7: 'name-id7'>
+caplog = <_pytest.logging.LogCaptureFixture object at 0x10a3fa480>
+
+    @pytest.mark.parametrize(
+        "delete", [("--delete-after-download",), ("--keep-icloud-recent-days", "30")]
+    )
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+    @pytest.mark.parametrize("policy", list(FileMatchPolicy))
+    def test_retry_after_confirmed_delete_preserves_the_first_xmp(
+        tmp_path: Path,
+        delete: tuple[str, ...],
+        order: tuple[int, int],
+        policy: FileMatchPolicy,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        items = shared(order)
+        current = library(*items)
+    
+        def interrupted() -> Iterator[PhotoAsset]:
+            yield items[0]
+            # The next listing no longer includes the successfully deleted asset.
+            current.all.__len__.return_value = 1
+            raise ChunkedEncodingError("next page interrupted")
+    
+        current.all.__iter__.side_effect = [interrupted(), iter(items[1:])]
+        with mock.patch("icloudpd.base.delete_photo", return_value=True) as remove:
+>           assert (
+                sync(
+                    tmp_path,
+                    items,
+                    "--xmp-sidecar",
+                    "--file-match-policy",
+                    policy.value,
+                    *delete,
+                    current=current,
+                )
+                == 0
+            )
+E           AssertionError: assert 1 == 0
+E            +  where 1 = sync(PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del6'), [<PhotoAsset: id=M0>, <PhotoAsset: id=M0>], '--xmp-sidecar', '--file-match-policy', 'name-id7', *('--delete-after-download',), current=<MagicMock spec='PhotoLibrary' id='4466902848'>)
+E            +    where 'name-id7' = <FileMatchPolicy.NAME_ID7: 'name-id7'>.value
+
+tests/test_xmp_conflicts.py:206: AssertionError
+----------------------------- Captured stderr call -----------------------------
+Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+------------------------------ Captured log call -------------------------------
+ERROR    tests.test_xmp_conflicts:base.py:2930 Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+_ test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_ID7-order1-delete1] _
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del7')
+delete = ('--keep-icloud-recent-days', '30'), order = (1, 0)
+policy = <FileMatchPolicy.NAME_ID7: 'name-id7'>
+caplog = <_pytest.logging.LogCaptureFixture object at 0x10a5f69c0>
+
+    @pytest.mark.parametrize(
+        "delete", [("--delete-after-download",), ("--keep-icloud-recent-days", "30")]
+    )
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+    @pytest.mark.parametrize("policy", list(FileMatchPolicy))
+    def test_retry_after_confirmed_delete_preserves_the_first_xmp(
+        tmp_path: Path,
+        delete: tuple[str, ...],
+        order: tuple[int, int],
+        policy: FileMatchPolicy,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        items = shared(order)
+        current = library(*items)
+    
+        def interrupted() -> Iterator[PhotoAsset]:
+            yield items[0]
+            # The next listing no longer includes the successfully deleted asset.
+            current.all.__len__.return_value = 1
+            raise ChunkedEncodingError("next page interrupted")
+    
+        current.all.__iter__.side_effect = [interrupted(), iter(items[1:])]
+        with mock.patch("icloudpd.base.delete_photo", return_value=True) as remove:
+>           assert (
+                sync(
+                    tmp_path,
+                    items,
+                    "--xmp-sidecar",
+                    "--file-match-policy",
+                    policy.value,
+                    *delete,
+                    current=current,
+                )
+                == 0
+            )
+E           AssertionError: assert 1 == 0
+E            +  where 1 = sync(PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_after_confirmed_del7'), [<PhotoAsset: id=M0>, <PhotoAsset: id=M0>], '--xmp-sidecar', '--file-match-policy', 'name-id7', *('--keep-icloud-recent-days', '30'), current=<MagicMock spec='PhotoLibrary' id='4468992160'>)
+E            +    where 'name-id7' = <FileMatchPolicy.NAME_ID7: 'name-id7'>.value
+
+tests/test_xmp_conflicts.py:206: AssertionError
+----------------------------- Captured stderr call -----------------------------
+Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+------------------------------ Captured log call -------------------------------
+ERROR    tests.test_xmp_conflicts:base.py:2930 Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+______________ test_retry_does_not_delete_a_replayed_record_twice ______________
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_does_not_delete_a_r0')
+
+    def test_retry_does_not_delete_a_replayed_record_twice(tmp_path: Path) -> None:
+        items = shared((0, 1))
+        items[1]._asset_record["fields"]["assetDate"]["value"] += 86_400_000
+        current = library(*items)
+    
+        def interrupted() -> Iterator[PhotoAsset]:
+            yield items[0]
+            raise ChunkedEncodingError("retry with a stale first page")
+    
+        current.all.__iter__.side_effect = [interrupted(), iter(items)]
+        with mock.patch("icloudpd.base.delete_photo", return_value=True) as remove:
+>           assert (
+                sync(
+                    tmp_path, items, "--xmp-sidecar", "--keep-icloud-recent-days", "30", current=current
+                )
+                == 0
+            )
+E           AssertionError: assert 1 == 0
+E            +  where 1 = sync(PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_retry_does_not_delete_a_r0'), [<PhotoAsset: id=M0>, <PhotoAsset: id=M0>], '--xmp-sidecar', '--keep-icloud-recent-days', '30', current=<MagicMock spec='PhotoLibrary' id='4470683936'>)
+
+tests/test_xmp_conflicts.py:237: AssertionError
+----------------------------- Captured stderr call -----------------------------
+Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+------------------------------ Captured log call -------------------------------
+ERROR    tests.test_xmp_conflicts:base.py:2930 Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+_____ test_repeated_asset_rechecks_its_xmp_before_deletion[removed-retry] ______
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_repeated_asset_rechecks_i1')
+listing = 'retry', change = 'removed'
+
+    @pytest.mark.parametrize("listing", ["albums", "retry"])
+    @pytest.mark.parametrize("change", ["removed", "edited"])
+    def test_repeated_asset_rechecks_its_xmp_before_deletion(
+        tmp_path: Path, listing: str, change: str
+    ) -> None:
+        item = shared((1,))[0]
+        item._asset_record["recordChangeTag"] = "first-revision"
+        current = library(item)
+        selection: tuple[str, ...]
+        if listing == "albums":
+            current.albums = {"First": album(item), "Second": album(item)}
+            selection = ("--album", "First", "--album", "Second")
+        else:
+    
+            def interrupted() -> Iterator[PhotoAsset]:
+                yield item
+                raise ChunkedEncodingError("listing interrupted after a refused deletion")
+    
+            current.all.__iter__.side_effect = [interrupted(), iter((item,))]
+            selection = ()
+    
+        attempts = 0
+    
+        current.params = {}
+        current.service_endpoint = "https://example.invalid"
+        current.session = mock.MagicMock()
+    
+        def delete_after_xmp_change(*_args: object, **_kwargs: object) -> Response:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                (sidecar,) = tmp_path.rglob("*.xmp")
+                if change == "removed":
+                    sidecar.unlink()
+                else:
+                    sidecar.write_bytes(b"edited outside icloudpd")
+                raise PyiCloudAPIResponseException("retry later", "TRY_AGAIN_LATER")
+            (sidecar,) = tmp_path.rglob("*.xmp")
+            assert sidecar.is_file()
+            assert ElementTree.parse(sidecar).findtext(".//{*}Rating") is None
+            return Response()
+    
+        current.session.post.side_effect = delete_after_xmp_change
+>       assert (
+            sync(
+                tmp_path,
+                [item],
+                "--xmp-sidecar",
+                "--keep-icloud-recent-days",
+                "1",
+                *selection,
+                current=current,
+            )
+            == 0
+        )
+E       AssertionError: assert 1 == 0
+E        +  where 1 = sync(PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_repeated_asset_rechecks_i1'), [<PhotoAsset: id=M0>], '--xmp-sidecar', '--keep-icloud-recent-days', '1', *(), current=<MagicMock spec='PhotoLibrary' id='4479453040'>)
+
+tests/test_xmp_conflicts.py:289: AssertionError
+----------------------------- Captured stderr call -----------------------------
+Could not delete test.jpg in iCloud: retry later (TRY_AGAIN_LATER)
+Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+------------------------------ Captured log call -------------------------------
+ERROR    tests.test_xmp_conflicts:base.py:1426 Could not delete test.jpg in iCloud: retry later (TRY_AGAIN_LATER)
+ERROR    tests.test_xmp_conflicts:base.py:2930 Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+______ test_repeated_asset_rechecks_its_xmp_before_deletion[edited-retry] ______
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_repeated_asset_rechecks_i3')
+listing = 'retry', change = 'edited'
+
+    @pytest.mark.parametrize("listing", ["albums", "retry"])
+    @pytest.mark.parametrize("change", ["removed", "edited"])
+    def test_repeated_asset_rechecks_its_xmp_before_deletion(
+        tmp_path: Path, listing: str, change: str
+    ) -> None:
+        item = shared((1,))[0]
+        item._asset_record["recordChangeTag"] = "first-revision"
+        current = library(item)
+        selection: tuple[str, ...]
+        if listing == "albums":
+            current.albums = {"First": album(item), "Second": album(item)}
+            selection = ("--album", "First", "--album", "Second")
+        else:
+    
+            def interrupted() -> Iterator[PhotoAsset]:
+                yield item
+                raise ChunkedEncodingError("listing interrupted after a refused deletion")
+    
+            current.all.__iter__.side_effect = [interrupted(), iter((item,))]
+            selection = ()
+    
+        attempts = 0
+    
+        current.params = {}
+        current.service_endpoint = "https://example.invalid"
+        current.session = mock.MagicMock()
+    
+        def delete_after_xmp_change(*_args: object, **_kwargs: object) -> Response:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                (sidecar,) = tmp_path.rglob("*.xmp")
+                if change == "removed":
+                    sidecar.unlink()
+                else:
+                    sidecar.write_bytes(b"edited outside icloudpd")
+                raise PyiCloudAPIResponseException("retry later", "TRY_AGAIN_LATER")
+            (sidecar,) = tmp_path.rglob("*.xmp")
+            assert sidecar.is_file()
+            assert ElementTree.parse(sidecar).findtext(".//{*}Rating") is None
+            return Response()
+    
+        current.session.post.side_effect = delete_after_xmp_change
+>       assert (
+            sync(
+                tmp_path,
+                [item],
+                "--xmp-sidecar",
+                "--keep-icloud-recent-days",
+                "1",
+                *selection,
+                current=current,
+            )
+            == 0
+        )
+E       AssertionError: assert 1 == 0
+E        +  where 1 = sync(PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_repeated_asset_rechecks_i3'), [<PhotoAsset: id=M0>], '--xmp-sidecar', '--keep-icloud-recent-days', '1', *(), current=<MagicMock spec='PhotoLibrary' id='4468992016'>)
+
+tests/test_xmp_conflicts.py:289: AssertionError
+----------------------------- Captured stderr call -----------------------------
+Could not delete test.jpg in iCloud: retry later (TRY_AGAIN_LATER)
+Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+------------------------------ Captured log call -------------------------------
+ERROR    tests.test_xmp_conflicts:base.py:1426 Could not delete test.jpg in iCloud: retry later (TRY_AGAIN_LATER)
+ERROR    tests.test_xmp_conflicts:base.py:2930 Stream error (ChunkedEncodingError); stopping run because bounded retry is not active
+__________ test_linked_xmp_with_two_conflicting_active_owners[False] ___________
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_linked_xmp_with_two_confl0')
+prune = False
+caplog = <_pytest.logging.LogCaptureFixture object at 0x10a33b260>
+
+    @pytest.mark.parametrize("prune", [False, True])
+    def test_linked_xmp_with_two_conflicting_active_owners(
+        tmp_path: Path, prune: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        hidden, visible, newcomer = distinct_masters((1, 0, 2))
+        visible._asset_record["fields"]["isFavorite"]["value"] = 0
+        flags = (
+            "--library",
+            "SharedSync-test",
+            "--xmp-sidecar",
+            "--auto-delete",
+            *(("--prune-orphans",) if prune else ()),
+        )
+        assert sync(tmp_path, [hidden, visible], *flags) == 0
+        (target,) = tmp_path.rglob("*.xmp")
+        # A hidden owner still counts as active but misses the visible owner's refresh.
+        visible._asset_record["fields"]["isFavorite"]["value"] = 1
+        current = library(visible)
+        current.hidden = album(hidden)
+        assert sync(tmp_path, [visible], *flags, current=current) == 0
+        peer = link_sidecar(target, False)
+        before = target.read_bytes()
+        key = str(target.relative_to(tmp_path))
+        for generation in (3, 4):
+            assert sync(tmp_path, [newcomer], *flags) == 0
+            assert target.read_bytes() == before
+            manifest = json.loads((tmp_path / AutoDeleteManifest.filename).read_text())
+            assert manifest["generation"] == generation
+>           assert key not in manifest["files"]["M2"]
+                              ^^^^^^^^^^^^^^^^^^^^^^^
+E           KeyError: 'M2'
+
+tests/test_xmp_conflicts.py:1361: KeyError
+----------------------------- Captured stderr call -----------------------------
+Could not prepare XMP sidecar /private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_linked_xmp_with_two_confl0/2023/05/10/test.JPG.xmp: conflicting saved XMP fingerprints for 2023/05/10/test.JPG.xmp
+------------------------------ Captured log call -------------------------------
+WARNING  tests.test_xmp_conflicts:xmp_sidecar.py:251 Could not prepare XMP sidecar /private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_linked_xmp_with_two_confl0/2023/05/10/test.JPG.xmp: conflicting saved XMP fingerprints for 2023/05/10/test.JPG.xmp
+___________ test_linked_xmp_with_two_conflicting_active_owners[True] ___________
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_linked_xmp_with_two_confl1')
+prune = True, caplog = <_pytest.logging.LogCaptureFixture object at 0x10a72e360>
+
+    @pytest.mark.parametrize("prune", [False, True])
+    def test_linked_xmp_with_two_conflicting_active_owners(
+        tmp_path: Path, prune: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        hidden, visible, newcomer = distinct_masters((1, 0, 2))
+        visible._asset_record["fields"]["isFavorite"]["value"] = 0
+        flags = (
+            "--library",
+            "SharedSync-test",
+            "--xmp-sidecar",
+            "--auto-delete",
+            *(("--prune-orphans",) if prune else ()),
+        )
+        assert sync(tmp_path, [hidden, visible], *flags) == 0
+        (target,) = tmp_path.rglob("*.xmp")
+        # A hidden owner still counts as active but misses the visible owner's refresh.
+        visible._asset_record["fields"]["isFavorite"]["value"] = 1
+        current = library(visible)
+        current.hidden = album(hidden)
+        assert sync(tmp_path, [visible], *flags, current=current) == 0
+        peer = link_sidecar(target, False)
+        before = target.read_bytes()
+        key = str(target.relative_to(tmp_path))
+        for generation in (3, 4):
+            assert sync(tmp_path, [newcomer], *flags) == 0
+            assert target.read_bytes() == before
+            manifest = json.loads((tmp_path / AutoDeleteManifest.filename).read_text())
+            assert manifest["generation"] == generation
+>           assert key not in manifest["files"]["M2"]
+                              ^^^^^^^^^^^^^^^^^^^^^^^
+E           KeyError: 'M2'
+
+tests/test_xmp_conflicts.py:1361: KeyError
+----------------------------- Captured stderr call -----------------------------
+Could not prepare XMP sidecar /private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_linked_xmp_with_two_confl1/2023/05/10/test.JPG.xmp: conflicting saved XMP fingerprints for 2023/05/10/test.JPG.xmp
+------------------------------ Captured log call -------------------------------
+WARNING  tests.test_xmp_conflicts:xmp_sidecar.py:251 Could not prepare XMP sidecar /private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_linked_xmp_with_two_confl1/2023/05/10/test.JPG.xmp: conflicting saved XMP fingerprints for 2023/05/10/test.JPG.xmp
+__ test_linked_xmp_keeps_independent_cleanup_baselines[False---prune-orphans] __
+
+tmp_path = PosixPath('/private/var/folders/sv/tt4gcn7j46g92dvbtpmtd46m0000gn/T/pytest-of-alink/pytest-0/test_linked_xmp_keeps_independ1')
+baseline = '--prune-orphans', filtered = False
+
+    @pytest.mark.parametrize("baseline", ["--auto-delete", "--prune-orphans"])
+    @pytest.mark.parametrize("filtered", [False, True])
+    def test_linked_xmp_keeps_independent_cleanup_baselines(
+        tmp_path: Path, baseline: str, filtered: bool
+    ) -> None:
+        old, new = distinct_masters()
+        flags = ("--library", "SharedSync-test", "--xmp-sidecar")
+        assert sync(tmp_path, [old], *flags, baseline) == 0
+        (target,) = tmp_path.rglob("*.xmp")
+        peer = link_sidecar(target, False)
+        original = file_record(peer)
+        manifest = tmp_path / AutoDeleteManifest.filename
+        before = manifest.read_bytes() if manifest.exists() else None
+        limit = ("--recent", "1") if filtered else ()
+        assert sync(tmp_path, [new], *flags, "--auto-delete", "--prune-orphans", *limit) == 0
+        assert target.samefile(peer) and file_record(peer) == original
+        key = str(target.relative_to(tmp_path))
+        snapshot = json.loads((tmp_path / PruneSnapshot.filename).read_text())
+        tracked = snapshot["files"].get("M0", {}).get(key)
+        assert tracked == (original if baseline == "--prune-orphans" else None)
+        if filtered:
+            assert (manifest.read_bytes() if manifest.exists() else None) == before
+        else:
+>           assert json.loads(manifest.read_text())["files"]["M0"][key] == original
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           KeyError: 'M0'
+
+tests/test_xmp_conflicts.py:1416: KeyError
+=========================== short test summary info ============================
+FAILED tests/test_xmp_conflicts.py::test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_SIZE_DEDUP_WITH_SUFFIX-order0-delete0]
+FAILED tests/test_xmp_conflicts.py::test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_SIZE_DEDUP_WITH_SUFFIX-order0-delete1]
+FAILED tests/test_xmp_conflicts.py::test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_SIZE_DEDUP_WITH_SUFFIX-order1-delete0]
+FAILED tests/test_xmp_conflicts.py::test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_SIZE_DEDUP_WITH_SUFFIX-order1-delete1]
+FAILED tests/test_xmp_conflicts.py::test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_ID7-order0-delete0]
+FAILED tests/test_xmp_conflicts.py::test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_ID7-order0-delete1]
+FAILED tests/test_xmp_conflicts.py::test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_ID7-order1-delete0]
+FAILED tests/test_xmp_conflicts.py::test_retry_after_confirmed_delete_preserves_the_first_xmp[NAME_ID7-order1-delete1]
+FAILED tests/test_xmp_conflicts.py::test_retry_does_not_delete_a_replayed_record_twice
+FAILED tests/test_xmp_conflicts.py::test_repeated_asset_rechecks_its_xmp_before_deletion[removed-retry]
+FAILED tests/test_xmp_conflicts.py::test_repeated_asset_rechecks_its_xmp_before_deletion[edited-retry]
+FAILED tests/test_xmp_conflicts.py::test_linked_xmp_with_two_conflicting_active_owners[False]
+FAILED tests/test_xmp_conflicts.py::test_linked_xmp_with_two_conflicting_active_owners[True]
+FAILED tests/test_xmp_conflicts.py::test_linked_xmp_keeps_independent_cleanup_baselines[False---prune-orphans]
+14 failed, 236 passed, 1 warning, 36 subtests passed in 3.77s

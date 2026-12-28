@@ -8,7 +8,6 @@ import os
 import re
 import stat
 import sys
-import tempfile
 import time
 from functools import partial
 from typing import Callable
@@ -19,7 +18,7 @@ from requests.exceptions import ConnectionError as RequestsConnectionError
 from tzlocal import get_localzone
 
 # Import the constants object so that we can mock WAIT_SECONDS in tests
-from icloudpd import constants
+from icloudpd import constants, photojetty_inventory
 from pyicloud_ipd.asset_version import AssetVersion, calculate_version_filename
 from pyicloud_ipd.base import PyiCloudService
 from pyicloud_ipd.exceptions import (
@@ -31,11 +30,14 @@ from pyicloud_ipd.version_size import VersionSize
 
 
 def _publish_no_overwrite(
-    logger: logging.Logger, temp_download_path: str, download_path: str
+    logger: logging.Logger, temp_download_path: str, download_path: str, *, destination_fd: int | None = None
 ) -> bool:
     """Atomically publish temp_download_path without ever overwriting an existing target."""
     try:
-        os.link(temp_download_path, download_path)
+        if destination_fd is None:
+            os.link(temp_download_path, download_path)
+        else:
+            os.link(temp_download_path, download_path, dst_dir_fd=destination_fd, follow_symlinks=False)
     except FileExistsError:
         logger.warning("Destination already exists, refusing to overwrite: %s", download_path)
         try:
@@ -54,10 +56,12 @@ def _publish_no_overwrite(
             raise
         # A check followed by rename can overwrite a file another writer just created.
         libc = ctypes.CDLL(None, use_errno=True)
-        if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        if destination_fd is not None and sys.platform == "darwin" and hasattr(libc,"renameatx_np"):
+            result = libc.renameatx_np(-2, os.fsencode(temp_download_path), destination_fd, os.fsencode(download_path), 4)
+        elif destination_fd is None and sys.platform == "darwin" and hasattr(libc, "renamex_np"):
             result = libc.renamex_np(os.fsencode(temp_download_path), os.fsencode(download_path), 4)  # RENAME_EXCL
         elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
-            result = libc.renameat2(-100, os.fsencode(temp_download_path), -100, os.fsencode(download_path), 1)  # RENAME_NOREPLACE
+            result = libc.renameat2(-100, os.fsencode(temp_download_path), -100 if destination_fd is None else destination_fd, os.fsencode(download_path), 1)  # RENAME_NOREPLACE
         else:
             raise OSError(errno.ENOTSUP, "Filesystem cannot publish without overwriting")
         if result != 0:
@@ -102,7 +106,7 @@ def _validate_or_discard_partial(
         if not dry_run:
             os.unlink(temp_download_path)
         return False, 0
-    return True, st.st_size
+    return st.st_size > 0, st.st_size
 
 
 def update_mtime(created: datetime.datetime, download_path: str) -> None:
@@ -213,9 +217,21 @@ def download_response_to_path(
             remove_error = error
         raise DownloadSizeMismatchError(downloaded_size, expected_size, remove_error)
     log = logger or logging.getLogger("icloudpd")
+    inventory = photojetty_inventory.active.get()
+    if inventory is not None:
+        if inventory.prepare is not None:
+            inventory.prepare(temp_download_path)
+        update_mtime(created_date, temp_download_path)
+    before = photojetty_inventory.stamp(temp_download_path) if inventory is not None else None
+    photojetty_inventory.authorize_publication()
     if not _publish_no_overwrite(log, temp_download_path, download_path):
         return False
-    update_mtime(created_date, download_path)
+    if inventory is None:
+        update_mtime(created_date, download_path)
+    if before:
+        after = photojetty_inventory.stamp(download_path)
+        if after and after[:4] == before[:4]:
+            photojetty_inventory.published.set((os.path.abspath(download_path), after, downloaded_size))
     return True
 
 
@@ -266,10 +282,11 @@ def download_media(
     if not mkdirs_local(logger, download_path):
         return False
 
-    # Only resume bytes written by this invocation. Never consume or remove a
-    # pre-existing partial from the archive, even when its name and size match.
+    # Only continue partial responses from this invocation. An old file in a
+    # shared destination is not proof of provenance, even with the right name.
     if not dry_run:
-        with tempfile.TemporaryDirectory(prefix=".photojetty-", dir=os.path.dirname(download_path) or ".") as staging:
+        from icloudpd.photojetty_stage import staging as private_stage
+        with private_stage(os.path.dirname(download_path) or ".", ".photojetty-", "media" + temp_suffix) as staging:
             return _download_to_temp(logger, dry_run, icloud, photo, download_path, version,
                                      size, filename_builder, os.path.join(staging, "media" + temp_suffix))
     return _download_to_temp(logger, dry_run, icloud, photo, download_path, version,
@@ -280,8 +297,7 @@ def _download_to_temp(logger, dry_run, icloud, photo, download_path, version, si
                       filename_builder, temp_download_path):
     download_local = (
         partial(download_response_to_path_dry_run, logger)
-        if dry_run
-        else partial(download_response_to_path, logger=logger)
+        if dry_run else download_response_to_path
     )
 
     retries = 0
@@ -311,6 +327,13 @@ def _download_to_temp(logger, dry_run, icloud, photo, download_path, version, si
                     # A resume asks for bytes=N-, but iCloud's CDN sometimes ignores that and sends the
                     # whole file; appending it to the partial file would corrupt it, so start over
                     body_start = content_range_start(photo_response)
+                    range_response = photo_response.status_code == 206 or isinstance(
+                        photo_response.headers.get("Content-Range"), str
+                    )
+                    if not append_mode and range_response and body_start != 0:
+                        logger.error("Got %s from byte %s instead of 0; discarding this response",
+                                     download_path, body_start if body_start is not None else "unknown")
+                        break
                     if append_mode and body_start != current_size:
                         # Start over only once per call: a CDN that keeps ignoring the range on a
                         # connection that keeps dropping would otherwise download forever

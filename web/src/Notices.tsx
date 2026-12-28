@@ -6,7 +6,7 @@ type Status = "sent" | "sending" | "failed" | "unknown" | "local" | "skipped";
 type RecordRow = {
   id: number;
   kind:
-    "cleanup_hold" | "incomplete" | "stream_exhausted" | "deadline" | "storage" | "renew" | "expired" | "test";
+    "recovered" | "cleanup_hold" | "incomplete" | "stream_exhausted" | "deadline" | "storage" | "renew" | "expired" | "test";
   delivery: Status;
   occurred: number;
   resolved: boolean;
@@ -38,6 +38,7 @@ const status = {
 };
 const kind = {
   test: "本地投递测试",
+  recovered: "备份已恢复",
   cleanup_hold: "旧任务已暂停",
   incomplete: "备份未完整完成",
   storage: "严重存储异常",
@@ -77,7 +78,7 @@ export function Notices({
   // undefined: paginated list; null: lookup without a result.
   const [found, setFound] = useState<RecordRow | null>();
   const [enabled, setEnabled] = useState<boolean>();
-  const visibleRows = enabled === true ? rows.filter((r) => r.delivery !== "local") : [];
+  const visibleRows = rows;
   const displayed = found === undefined ? visibleRows : found ? [found] : [];
   const [more, setMore] = useState(false);
   const [busy, setBusy] = useState(true);
@@ -162,7 +163,7 @@ export function Notices({
   }
   function clearAll() {
     if (busy) return;
-    if (!window.confirm("清空所有已完结的邮件通知记录？（发送中和未关闭的告警会保留）")) return;
+    if (!window.confirm("清空所有已完结的通知记录？（发送中和未关闭的告警会保留）")) return;
     void perform(async () => {
       const res = await api("notice-clear", {});
       setPending({});
@@ -259,7 +260,7 @@ export function Notices({
         <div>
           <h2 className="row" style={{ gap: 8 }}>
             <Mail size={19} />
-            邮件通知记录
+            通知记录
             {enabled !== undefined && (
               <span className={`pill ${enabled ? "ok" : "muted"}`}>
                 {enabled ? "已启用" : "未启用"}
@@ -267,7 +268,7 @@ export function Notices({
             )}
           </h2>
           <small style={{ marginTop: 4 }}>
-            仅在启用 SMTP 邮件通知后记录邮件投递历史；中继已接受不代表一定进入收件箱。
+            未启用邮件时，异常仍保留在这里。
           </small>
         </div>
         <div className="btn-group">
@@ -284,11 +285,11 @@ export function Notices({
         </div>
       </div>
       {noticeMsg && <p role="status" className="status-note ok">{noticeMsg}</p>}
-      {enabled === false && !initialId ? (
+      {enabled === false && !initialId && !rows.length ? (
         <div className="notice-empty">
           <Mail size={26} />
           <strong>邮件通知尚未启用</strong>
-          <small>启用并配置 SMTP 后，告警和邮件投递记录才会显示在这里。</small>
+          <small>目前没有站内告警。配置 SMTP 后，也可以通过邮件接收提醒。</small>
           {onOpenSmtp && (
             <button type="button" className="btn-sm" onClick={onOpenSmtp}>
               前往配置邮件通知

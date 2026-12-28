@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import select
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -48,7 +49,7 @@ def _advanced_args(task, action):
         out.append('--skip-live-photos')
     if adv.skip_screenshots:
         out.append('--skip-screenshots')
-    if adv.xmp_sidecar:
+    if adv.xmp_sidecar or (action=='backup' and adv.has_destructive()):
         out.append('--xmp-sidecar')
     if adv.set_exif_datetime and action not in ('xmp_only', 'list_names', 'rebuild_baseline'):
         out.append('--set-exif-datetime')
@@ -120,8 +121,6 @@ def preview_options(task, action='backup'):
 def command(task, action, session):
     if action == 'rebuild_baseline':
         raise ValueError('自动清理停用期间不能重新认领旧文件')
-    if action == 'backup' and task.advanced and task.advanced.has_destructive():
-        raise ValueError('旧任务包含清理规则，请明确改为仅下载后再运行')
     common = ['--domain', task.region, '--cookie-directory', str(session)]
     if action == 'verify':
         return cli_policy.validate_argv(
@@ -194,14 +193,20 @@ def drain(proc):
         time.sleep(.05)
 
 
+class EngineExit(Stop):
+    """Child exited nonzero; structured incomplete evidence may refine the result."""
+
+
 EXHAUSTED = b'{"version":1,"result":"stream_exhausted"}\n'
 
 
-def exchange(proc, task, action, job, report=None, *, timeout=None):
+def exchange(proc, task, action, job, report=None, *, timeout=None, guard_socket=None):
     streams = {proc.stdout: b'', proc.stderr: b''}
     line_bufs = {proc.stdout: b'', proc.stderr: b''}
     if report is not None:
         streams[report] = b''
+    if guard_socket is not None:
+        streams[guard_socket] = b''
     evidence = b''
     limit = {'verify':60,'auth':360,'sample':600,'backup':86400,
              'xmp_only':3600,'list_names':600,'rebuild_baseline':14400}[action]
@@ -232,6 +237,12 @@ def exchange(proc, task, action, job, report=None, *, timeout=None):
                     emit_line(line_bufs[stream])
                     line_bufs[stream] = b''
                 del streams[stream]
+                continue
+            if stream is guard_socket:
+                if chunk != b'?':
+                    raise Stop('unknown')
+                job.check()
+                guard_socket.sendall(b'!')
                 continue
             if stream is report:
                 # Drain even oversized reports, retaining one byte beyond the exact frame.
@@ -297,7 +308,7 @@ def exchange(proc, task, action, job, report=None, *, timeout=None):
         if log_fn is not None:
             log_fn(f'引擎异常退出（action={action}, exit={code}）', level='error', category='error')
         job.emit('engine_nonzero')
-        raise Stop('failed')
+        raise EngineExit('failed')
     if action == 'verify':
         validate_result(result)
         job.emit("session_valid")
@@ -310,11 +321,16 @@ def exchange(proc, task, action, job, report=None, *, timeout=None):
 
 def execute(task, action, session, job, folder):
     job.check()
-    bounded_retry = action in ('backup','sample') and task.bounded_retry
+    bounded_retry = action in ('backup','sample') and task.bounded_retry and not (action=='backup' and task.advanced and task.advanced.has_destructive())
     if bounded_retry and not config.BOUNDED_RETRY_AVAILABLE:
+        raise Stop('failed')
+    if action=='backup' and task.advanced and task.advanced.has_destructive() and not (
+            getattr(job,'guard_publication',False) and getattr(job,'inventory',{}).get('cleanup')):
         raise Stop('failed')
     args = command(task, action, session)
     env = {k:os.environ[k] for k in ("PYTHONPATH","HOME","TZ","PYTHONDONTWRITEBYTECODE","PYTHONUNBUFFERED") if k in os.environ}
+    if getattr(job,'scratch_db',None) and action in ('backup','sample','xmp_only'):
+        env['PHOTOJETTY_STAGE_DB'] = job.scratch_db
     if task.advanced is not None and task.advanced.archive_timezone:
         env['TZ'] = task.advanced.archive_timezone
     else:
@@ -331,6 +347,15 @@ def execute(task, action, session, job, folder):
             sink = stack.enter_context(os.fdopen(writer, 'wb', buffering=0))
             pass_fds = (writer,)
             env['PHOTOJETTY_RETRY_FD'] = str(writer)
+        guard_socket = child_socket = None
+        if action in ('backup','sample','xmp_only') and getattr(job, 'guard_publication', False):
+            guard_socket, child_socket = socket.socketpair()
+            stack.enter_context(guard_socket)
+            stack.enter_context(child_socket)
+            pass_fds += (child_socket.fileno(),)
+            env['PHOTOJETTY_GUARD_FD'] = str(child_socket.fileno())
+            if action in ('backup','xmp_only'):
+                env['PHOTOJETTY_INVENTORY'] = json.dumps(dict(job.inventory, guard_fd=child_socket.fileno()))
         summary_file = None
         if action in ('backup', 'sample', 'xmp_only', 'rebuild_baseline') and session is not None:
             summary_file = Path(session) / '.photojetty-summary.json'
@@ -342,13 +367,22 @@ def execute(task, action, session, job, folder):
             args, cwd=folder or session, start_new_session=True, env=env, pass_fds=pass_fds,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             bufsize=0, close_fds=True))
+        failure = None
         try:
             if report is not None:
                 sink.close()
             if action == 'verify':
                 proc.stdin.write(task.email.encode() + b'\n')
                 proc.stdin.close()
-            exchange(proc, task, action, job, report)
+            if child_socket is not None:
+                child_socket.close()
+                exchange(proc, task, action, job, report, guard_socket=guard_socket)
+            else:
+                exchange(proc, task, action, job, report)
+        except EngineExit as error:
+            failure = error
+        finally:
+            drain(proc)
             if summary_file is not None and summary_file.is_file() and not summary_file.is_symlink():
                 try:
                     parsed = json.loads(summary_file.read_text(encoding='utf-8'))
@@ -356,9 +390,14 @@ def execute(task, action, session, job, folder):
                         job.engine_summary = parsed
                 except (OSError, ValueError):
                     pass
-            if summary_file is not None and (not isinstance(job.engine_summary, dict)
+        if failure is not None:
+            evidence=job.engine_summary
+            if (summary_file is not None and isinstance(evidence,dict)
+                    and type(evidence.get('assets_failed')) is int
+                    and (evidence.get('listing_complete') is False or evidence['assets_failed']>0)):
+                raise Stop('incomplete')
+            raise failure
+        if summary_file is not None and (not isinstance(job.engine_summary, dict)
                     or job.engine_summary.get('listing_complete') is not True
                     or type(job.engine_summary.get('assets_failed')) is not int):
-                raise Stop('incomplete')
-        finally:
-            drain(proc)
+            raise Stop('incomplete')

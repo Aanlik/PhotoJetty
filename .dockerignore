@@ -8,6 +8,7 @@
 !engine/src/
 !engine/src/**
 !deploy/
+!deploy/build_version.py
 !deploy/docker/
 !deploy/docker/entrypoint.py
 !web/

@@ -12,7 +12,8 @@ import time
 import uuid
 from pathlib import Path
 
-from . import backup_conflicts
+from . import backup_conflicts, scratch
+from .backup_scope import coverage
 from .config import task_folders
 from .authorized_mounts import resolve_volume
 from .volume import RootFault, TargetFault
@@ -186,8 +187,10 @@ def build_run_summary(
         'duration_sec': max(0, int(finished) - int(started)),
         'completed_traversal': scope != 'incomplete',
     }
+    if engine_summary and engine_summary.get('assets_pending_import'):
+        result['pending_import'] = int(engine_summary['assets_pending_import'])
     if engine_summary and engine_summary.get('conflicts'):
-        result['conflicts'] = engine_summary['conflicts']
+        result['conflict_count'] = len(engine_summary['conflicts'])
     if rebuilt_bound is not None:
         result['rebuilt_bound'] = rebuilt_bound
     return result
@@ -203,6 +206,8 @@ def _decode_run(row) -> dict:
             item['summary'] = None
     elif not isinstance(raw, dict):
         item['summary'] = None
+    if isinstance(item.get('summary'),dict) and 'conflicts' in item['summary']:
+        item['summary']['conflict_count'] = len(item['summary'].pop('conflicts'))
     return item
 
 
@@ -292,9 +297,13 @@ class Runner:
                 id TEXT PRIMARY KEY, action TEXT, started INTEGER, stage TEXT, files INTEGER);
             CREATE TABLE IF NOT EXISTS volume_observation(
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, reason TEXT NOT NULL, account_id TEXT);
+            CREATE TABLE IF NOT EXISTS backup_verified(
+                account TEXT, task_id TEXT, root TEXT, folders TEXT, at INTEGER NOT NULL,
+                PRIMARY KEY(account,task_id,root,folders));
             CREATE TABLE IF NOT EXISTS sessions(
                 id TEXT PRIMARY KEY, generation TEXT, refreshed INTEGER, needs_auth INTEGER);
         """)
+        scratch.init(self.db)
         backup_conflicts.init(self.db)
         run_cols = {row[1] for row in self.db.execute('PRAGMA table_info(runs)')}
         if 'summary' not in run_cols:
@@ -310,6 +319,23 @@ class Runner:
             self.db.execute('ALTER TABLE volume_observation ADD COLUMN run_id TEXT')
         if 'root_id' not in columns:
             self.db.execute('ALTER TABLE volume_observation ADD COLUMN root_id TEXT')
+        if 'coverage' not in columns:
+            self.db.execute('ALTER TABLE volume_observation ADD COLUMN coverage TEXT')
+        if 'coverage' not in run_cols:
+            self.db.execute('ALTER TABLE runs ADD COLUMN coverage TEXT')
+        if 'coverage' not in {r[1] for r in self.db.execute('PRAGMA table_info(backup_verified)')}:
+            self.db.execute('ALTER TABLE backup_verified ADD COLUMN coverage TEXT')
+        pk = [r[1] for r in self.db.execute('PRAGMA table_info(backup_verified)') if r[5]]
+        if 'coverage' not in pk:
+            with self.db:
+                self.db.execute('BEGIN IMMEDIATE')
+                self.db.execute('ALTER TABLE backup_verified RENAME TO backup_verified_old')
+                self.db.execute("""CREATE TABLE backup_verified(account TEXT, task_id TEXT, root TEXT,
+                    folders TEXT, at INTEGER NOT NULL, coverage TEXT,
+                    PRIMARY KEY(account,task_id,root,folders,coverage))""")
+                self.db.execute("""INSERT INTO backup_verified SELECT account,task_id,root,folders,at,coverage
+                    FROM backup_verified_old""")
+                self.db.execute('DROP TABLE backup_verified_old')
         init_schedule(self.db)
         # Upgrade sessions invalidated before the scheduler was connected.
         self.db.execute('INSERT OR IGNORE INTO schedule_pause SELECT id,? FROM sessions WHERE needs_auth=1',
@@ -318,7 +344,12 @@ class Runner:
         self.logs_db = sqlite3.connect(state/'run_logs.db', check_same_thread=False, isolation_level=None)
         self.logs_db.row_factory = sqlite3.Row
         self.run_logs = RunLogStore(self.logs_db)
-        self.db.execute("UPDATE runs SET stage='interrupted' WHERE stage='running'")
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            self.db.execute("""INSERT INTO volume_observation(reason,account_id,task_id,occurred,destination,run_id,coverage)
+                SELECT 'unverified',e.account_id,e.task_id,?, 'interrupted',r.id,r.coverage FROM runs r JOIN run_events e
+                ON r.id=e.run_id AND e.code='running' WHERE r.stage='running' AND r.action='backup'""",(self._now(),))
+            self.db.execute("UPDATE runs SET stage='interrupted' WHERE stage='running'")
         self._prune_orphan_sessions()
 
     def _remove_session_dir(self, generation: str | None) -> None:
@@ -376,6 +407,7 @@ class Runner:
             else:
                 logs_deleted = self.run_logs.clear()
                 events_deleted = self.log.clear()
+            backup_conflicts.clear_history(self.db,run=run_id)
             return {'cleared': logs_deleted, 'events_cleared': events_deleted}
 
     def clear_events(self):
@@ -453,6 +485,14 @@ class Runner:
                             progress=self.current.progress)
             return next(iter(self.history()), {})
 
+    def current_coverage(self, task):
+        try:
+            vol = resolve_volume(task.archive_root, self.volume, self.state)
+            identity = vol.check() if vol is not None else None
+        except OSError:
+            identity = None
+        return coverage(task, identity) if identity is not None else None
+
     def linked(self, task):
         with self.lock:
             return bool(task and self.db.execute(
@@ -475,7 +515,12 @@ class Runner:
                                 (claim,)).fetchone()
             if not row:
                 raise BlockingIOError
-            check_destination(self.state,row['task_id'],task)
+            try:
+                check_destination(self.state,row['task_id'],task,self.volume)
+            except BlockingIOError:
+                self.db.execute("""INSERT INTO volume_observation(reason,account_id,task_id,occurred,destination,coverage)
+                    VALUES('not_started',?,?,?,'blocked',?)""",(task.identity,row['task_id'],self._now(), self.current_coverage(task)))
+                raise
             return self._start(task,'backup',claim,task_id=row['task_id'])
         finally:
             self.lock.release()
@@ -705,6 +750,13 @@ class Runner:
                 record_auth(self.db, task.identity, self._now(), verified=False)
             if job.action == 'backup' and job.engine_summary and job.engine_summary.get('conflicts'):
                 backup_conflicts.observe(self.db,job.task_id or 'primary',task,job.id,job.engine_summary['conflicts'])
+            if job.action == 'backup':
+                # Completeness concerns this configured scope, not proof of absence from iCloud.
+                backup_conflicts.finish_scan(self.db,job.id,status,bool(
+                    status=='completed' and job.engine_summary
+                    and job.engine_summary.get('inventory_complete') is True
+                    and job.engine_summary.get('listing_complete') is True
+                    and not job.engine_summary.get('assets_filtered')))
             summary = build_run_summary(
                 task,
                 job.action,
@@ -720,6 +772,20 @@ class Runner:
             )
             verified=(job.action=='backup' and status=='completed') or (
                 job.action=='sample' and status in ('completed','empty'))
+            scope = getattr(job,'coverage',None)
+            if job.action == 'backup' and status == 'completed' and scope is not None:
+                self.db.execute('INSERT OR REPLACE INTO backup_verified(account,task_id,root,folders,at,coverage) VALUES(?,?,?,?,?,?)',
+                                (task.identity,job.task_id or 'primary',task.archive_root or 'default',
+                                 json.dumps(task_folders(task)),self._now(),scope))
+            if not fault and job.action in ('backup','sample') and status not in ('completed','empty','cancelled','needs_auth'):
+                fault = 'unverified'
+            if fault == 'incomplete' and job.engine_summary:
+                if job.engine_summary.get('listing_complete') is False:
+                    fault = 'listing_incomplete'
+                elif job.engine_summary.get('cleanup_held') and not job.engine_summary.get('assets_failed'):
+                    fault = 'cleanup_conflict'
+                elif (job.engine_summary.get('assets_failed') or 0) >= 10:
+                    fault = 'many_incomplete'
             if fault or verified:
                 # The opening event also captures the task bound by a scheduled claim.
                 destination=None
@@ -729,9 +795,9 @@ class Runner:
                     destination=uuid.uuid5(uuid.UUID(task.identity), dest_key).hex
                 root_id = getattr(task, 'archive_root', None) or 'default'
                 self.db.execute("""
-                    INSERT INTO volume_observation(reason,account_id,occurred,destination,run_id,root_id,task_id)
-                    VALUES(?,?,?,?,?,?,(SELECT task_id FROM run_events WHERE run_id=? AND code='running'))
-                """,(fault or 'verified',task.identity,self._now(),destination,job.id,root_id,job.id))
+                    INSERT INTO volume_observation(reason,account_id,occurred,destination,run_id,root_id,coverage,task_id)
+                    VALUES(?,?,?,?,?,?,?,(SELECT task_id FROM run_events WHERE run_id=? AND code='running'))
+                """,(fault or 'verified',task.identity,self._now(),destination,job.id,root_id,scope,job.id))
 
     def download(self, task, job, session):
         with self.lock:
@@ -745,7 +811,14 @@ class Runner:
             raise Stop('needs_auth')
         shutil.copytree(source, session)
         active_volume = resolve_volume(getattr(task, 'archive_root', None), self.volume, self.state)
-        active_volume.check()
+        bound_identity = active_volume.check()
+        job.coverage = coverage(task,bound_identity) if bound_identity is not None else None
+        with self.lock:
+            self.db.execute('UPDATE runs SET coverage=? WHERE id=?',(job.coverage,job.id))
+        def check_root():
+            if active_volume.check() != bound_identity:
+                raise RootFault('mount')
+        job.guard = check_root
         self.engine(task, 'verify', session, job, None)
         if job.action == 'list_names':
             candidate = active_volume.root if task.folder == '.' else active_volume.root / task.folder
@@ -756,14 +829,33 @@ class Runner:
         sample = job.action == 'sample'
         folders = ('trial-' + job.id,) if sample else task_folders(task)
         with ExitStack() as stack:
-            guards = [stack.enter_context(active_volume.target(f, task.identity, checkpoint=job.check))
+            # A former worker may have stopped between publication and temp cleanup.
+            # The current root grant must still match before removing its pinned scratch file.
+            def recover_writer(folder, check):
+                with self.lock:
+                    scratch.recover(self.db, [(active_volume.root/folder).absolute()], check)
+            job.scratch_db = str(self.state/'runtime.db')
+            guards = [stack.enter_context(active_volume.target(f, task.identity, checkpoint=job.check,
+                       before_inspect=lambda guard, folder=f: recover_writer(folder, guard)))
                       for f in folders]
             def guard_all():
+                check_root()
                 for g in guards:
                     g()
             job.guard = guard_all
+            job.guard_publication = True
             job.check()
             dest = active_volume.root if folders[0] == '.' else active_volume.root / folders[0]
+            if job.action in ('backup','xmp_only'):
+                if job.action == 'backup':
+                    with self.lock:
+                        backup_conflicts.begin_scan(self.db,job.task_id or 'primary',task,job.id)
+                job.inventory = dict(db=str(self.state/'runtime.db'),run=job.id,volume=active_volume.check(),
+                                     roots=[str((active_volume.root / f).absolute()) for f in folders])
+                if job.action=='backup' and task.advanced and task.advanced.has_destructive():
+                    job.inventory['cleanup']=task.advanced.model_dump(exclude_defaults=True)
+                if job.action == 'xmp_only':
+                    job.inventory['metadata_scope'] = [job.task_id or 'primary',task.identity,backup_conflicts.destination(task)]
             self.engine(task, job.action, session, job, dest)
             job.check()
             count = 0
@@ -777,7 +869,7 @@ class Runner:
             if isinstance(job.engine_summary, dict):
                 failed_assets = int(job.engine_summary.get('assets_failed', 0))
                 listing_ok = job.engine_summary.get('listing_complete', True)
-                if failed_assets > 0 or listing_ok is False:
+                if failed_assets > 0 or listing_ok is False or job.engine_summary.get('cleanup_held'):
                     self.record_log(
                         job,
                         f'本次运行存在 {failed_assets} 项云端资产下载失败或遍历未完成，已标记为部分文件不完整',

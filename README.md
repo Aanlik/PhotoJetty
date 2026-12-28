@@ -46,7 +46,7 @@ PhotoJetty 为家庭与个人 NAS 提供开箱即用的 **iCloud 照片单向备
 - 默认采用 `Asia/Shanghai` 时区、按年月目录结构（`{:%Y/%m}`）及 `name-size-dedup-with-suffix` 去重匹配策略；**支持直接接入已有照片的非空目录**（`icloudpd` 自动跳过本地已存在文件）。
 - 分类标签页组织全部高级参数：目录与命名、照片库与相册、画质/RAW 与元数据、日期/性能与认证。
 - **内置引擎扩展**：支持按任务开关 `--preserve-original-jpeg-extension`（保留 `public.jpeg` 原图原始 `.JPEG`/`.jpeg` 扩展名，默认关闭）。
-- **高危选项隔离保护**：删除/隔离相关选项（如 `--auto-delete`、`--prune-orphans`、`--delete-after-download` 等）默认全部关闭，须在独立标签页中明确勾选并完成二次确认后方可保存。
+- **备份与清理分开**：正式备份先下载，再按已保存的高危规则逐项核对。冲突默认保留，不阻塞后续备份。覆盖升级不会替你开启或清除规则。
 
 ### 日志、邮件通知与保留策略
 - 结构化运行日志与明细分类筛选（支持按账号筛选、按记录或全部清理、文本 / JSONL 导出）。
@@ -94,7 +94,7 @@ docker compose exec photojetty python -m app.admin
 
 > **提示**
 > - 如需将 `/state`、`/archive` 改为宿主机目录 bind mount，请先执行 `mkdir -p state archive && chown 1000:1000 state archive`。
-> - 如需启用 SMTP 密码加密密钥，可执行 `head -c 32 /dev/urandom > smtp.key && chmod 400 smtp.key`，并在 `volumes` 中只读挂载到 `/run/secrets/photojetty-smtp:ro`。
+> - 如需启用 SMTP 密码加密密钥，在 Linux 宿主机的 `deploy/docker` 下执行 `sudo sh ./create-smtp-key.sh`，并在 `volumes` 中只读挂载到 `/run/secrets/photojetty-smtp:ro`。
 > - 更多细节见 [deploy/docker/README.md](deploy/docker/README.md)。
 
 ### 2. 飞牛纯原生 FPK 安装与构建
@@ -104,10 +104,10 @@ docker compose exec photojetty python -m app.admin
 如需自行从源码构建，请准备 Node.js、Python 3.12 环境及飞牛打包工具 `.build/fnpack`：
 
 ```bash
-python -B deploy/fnos-native/build.py --version 1.1.1
+python -B deploy/fnos-native/build.py
 ```
 
-产出轻量化原生安装包 `.build/photojetty-native-1.1.1.fpk`（约 `0.5 MB`）。更多说明见 [deploy/fnos-native/README.md](deploy/fnos-native/README.md)。
+默认产出不带商店签名的侧载包 `.build/photojetty-native-<版本>.fpk`（约 `0.5 MB`）。更多说明见 [deploy/fnos-native/README.md](deploy/fnos-native/README.md)。
 
 ---
 
@@ -133,13 +133,17 @@ npm run build:gateway
 
 # 构建飞牛纯原生 FPK
 cd ..
-python -B deploy/fnos-native/build.py --version 1.1.1
+python -B deploy/fnos-native/build.py
 ```
 
 ## 安全说明
 
 - 请勿将开启 `PHOTOJETTY_ALLOW_HTTP=1` 的实例直接暴露到公网；公网访问请配置 HTTPS 反向代理。
-- 涉及删除/隔离的高危高级参数仅建议在完全理解作用范围后手动启用。
+- 1.5.3：在「已有文件待核验」内可隐藏单条或本任务当前全部提示。隐藏只影响列表，不认领、不覆盖、不删除文件；后续发现的变化或清理冲突另行提示。
+- 1.5.2：从 icloudpd 切换或覆盖升级后，正式备份扫描到同名同大小、但尚无归属证据的已有文件时，在「冲突处理」按任务折叠汇总，不计下载失败。不需要重新下载；汇总不代表文件已核验，也不授权删除。大小异常、归属冲突及无法安全执行的清理仍单列。
+- 1.5.1：在侧边栏「冲突处理」按任务查看原因，批量保留、另存、复核或撤回。批量选择限当前任务和本页，不会选中隐藏记录。清空已结束日志不会删除照片、资产索引、未处理冲突或尚待执行的决定。
+- 高危规则只对正式备份生效。清理使用已验证的本地副本及 XMP；本地同步删除还要求连续两轮确认不在完整图库，并在最近删除中匹配。按清单删除首次匹配需要确认到具体云端记录。试备份不清理。如果已在旧版手动保存为「仅下载」，请只重新开启确实需要的规则。
+
 - 升级或迁移时请妥善保留状态卷与加密密钥文件（如 `smtp.key` / `volume.key`），切勿随意删除或重建。
 
 ## 开源协议与声明
@@ -155,3 +159,5 @@ python -B deploy/fnos-native/build.py --version 1.1.1
 <div align="center">
   <img src="assets/sponsor.jpg" alt="赞赏码" width="240" />
 </div>
+
+**仅写 XMP** 只为正式备份已验证、且本地未被替换的媒体写侧车。文件名和大小相同也不能证明是同一张照片；没有对应记录时会保留原文件并报告未完成。首次使用请先运行正式备份。[目录绑定告警与恢复](deploy/fnos-native/README.md#目录绑定告警怎么处理)

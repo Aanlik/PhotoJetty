@@ -53,11 +53,16 @@ export function DirectoryPicker({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  const [loadedRoot, setLoadedRoot] = useState<string | null>(null);
+  const ready = !busy && loadedRoot === selectedRoot;
   const reqIdRef = useRef(0);
 
   async function load(rootId: string, create?: string) {
     const reqId = ++reqIdRef.current;
     setBusy(true);
+    setLoadedRoot(null);
+    setDirs([]);
+    setPerm(null);
     setError("");
     try {
       const payload: Record<string, string> = { root: rootId };
@@ -68,13 +73,13 @@ export function DirectoryPicker({
       if (typeof res.currentRoot === "string" && res.currentRoot && res.currentRoot !== rootId) {
         setSelectedRoot(res.currentRoot);
       }
+      setLoadedRoot(res.currentRoot || null);
       setRootLabel(res.rootLabel || "");
       setRootOccupied(Boolean(res.rootOccupied));
       if (res.permission) setPerm(res.permission);
       setDirs(res.dirs ?? []);
-      if (create) {
-        const chosenRoot = typeof res.currentRoot === "string" && res.currentRoot ? res.currentRoot : rootId;
-        onSelect(create, chosenRoot === "default" ? undefined : chosenRoot);
+      if (create && res.currentRoot === rootId && res.permission?.ok) {
+        onSelect(create, rootId === "default" ? undefined : rootId);
         onClose();
       }
     } catch {
@@ -90,20 +95,24 @@ export function DirectoryPicker({
   }
 
   async function rebindRoot(rootId: string) {
+    const reqId = ++reqIdRef.current;
     setBusy(true);
+    setLoadedRoot(null);
     setError("");
     try {
       await api("rebind-root", { root_id: rootId });
-      await load(rootId);
+      if (reqId === reqIdRef.current) await load(rootId);
     } catch {
+      if (reqId !== reqIdRef.current) return;
       setError("重新绑定目录失败，请确认目录存在且具有读写权限。");
       setBusy(false);
     }
   }
 
   useEffect(() => {
-    void load(selectedRoot);
-  }, [selectedRoot]);
+    void load(currentRoot || "default");
+    return () => { ++reqIdRef.current; };
+  }, []);
 
   return (
     <div className="modal" role="dialog" aria-label="选择 NAS 本地目录">
@@ -132,7 +141,7 @@ export function DirectoryPicker({
                 role="tab"
                 aria-selected={selectedRoot === r.id}
                 className={`root-tab ${selectedRoot === r.id ? "active" : ""}`}
-                onClick={() => setSelectedRoot(r.id)}
+                onClick={() => { setSelectedRoot(r.id); void load(r.id); }}
               >
                 <span className="root-tab-top">
                   <HardDrive size={14} />
@@ -147,7 +156,8 @@ export function DirectoryPicker({
           </div>
         )}
 
-        {!busy && roots.length === 0 ? (
+        {error && <p className="inline-error">{error}</p>}
+        {!busy && !error && roots.length === 0 ? (
           <div className="auth-guide">
             <h3>尚未授权任何 NAS 目录</h3>
             <p className="hint" style={{ margin: "4px 0 8px" }}>
@@ -192,33 +202,29 @@ export function DirectoryPicker({
               </small>
             </div>
 
-            {perm?.ok && (
-              <form
-                className="dir-create"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const trimmed = newName.trim();
-                  if (!trimmed) return;
-                  void load(selectedRoot, trimmed);
-                }}
-              >
+            {ready && perm?.ok && (
+              <div className="dir-create">
                 <input
                   type="text"
                   placeholder="输入新子目录名，例如 家庭相册"
                   value={newName}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      if (!e.nativeEvent.isComposing && newName.trim()) void load(selectedRoot, newName.trim());
+                    }
+                  }}
                   maxLength={64}
                   onChange={(e) => setNewName(e.target.value)}
                 />
-                <button type="submit" disabled={busy || !newName.trim() || perm?.writable === false}>
+                <button type="button" onClick={() => void load(selectedRoot, newName.trim())} disabled={busy || !newName.trim() || perm?.writable === false}>
                   <FolderPlus size={15} /> 新建并选中
                 </button>
-              </form>
+              </div>
             )}
 
-            {error && <p className="inline-error">{error}</p>}
-
             <div className="dir-list">
-              {perm?.ok && (() => {
+              {ready && perm?.ok && (() => {
                 const isRootCurrent = Boolean(
                   selectedRoot === (currentRoot || "default") && current === ".",
                 );
@@ -244,7 +250,7 @@ export function DirectoryPicker({
                 );
               })()}
               {dirs.length === 0 ? (
-                <p className="empty-note">{busy ? "正在读取目录…" : "当前根目录下还没有子目录，请在上方新建。"}</p>
+                <p className="empty-note">{busy ? "正在读取目录…" : error ? "目录不可选，请重试。" : "当前根目录下还没有子目录，请在上方新建。"}</p>
               ) : (
                 dirs.map((d) => {
                   const isCurrent = Boolean(
@@ -257,7 +263,7 @@ export function DirectoryPicker({
                     <button
                       key={d.name}
                       type="button"
-                      disabled={blocked}
+                      disabled={!ready || blocked}
                       className={`dir-row ${isCurrent ? "active" : ""}`}
                       onClick={() => {
                         onSelect(d.name, selectedRoot === "default" ? undefined : selectedRoot);

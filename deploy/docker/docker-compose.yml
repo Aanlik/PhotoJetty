@@ -30,8 +30,8 @@ services:
       # - ./archive:/archive
       # 如需在网页里切换其他照片根目录，取消注释并同步配置上方 PHOTOJETTY_EXTRA_ROOTS
       # - /path/to/family-photos:/mnt/nas/FamilyPhotos
-    # 如需使用 SMTP 邮件通知加密密钥，取消注释并挂载一个 32 字节只读密钥文件：
-    # - ./smtp.key:/run/secrets/photojetty-smtp:ro
+      # 首次启用邮件：在本目录运行 sudo sh ./create-smtp-key.sh，再取消下一行注释。
+      # - ./smtp.key:/run/secrets/photojetty-smtp:ro
 
 volumes:
   photojetty_state: {}

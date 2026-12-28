@@ -1,5 +1,6 @@
-"""Durable observations. A decision here never grants permission to change a file."""
+"""Durable observations and revocable, next-backup-only repair decisions."""
 import json
+from pathlib import Path
 
 
 def init(db):
@@ -7,6 +8,7 @@ def init(db):
         id INTEGER PRIMARY KEY, task TEXT NOT NULL, account TEXT NOT NULL,
         destination TEXT NOT NULL, observation TEXT NOT NULL, last_run TEXT NOT NULL,
         keep INTEGER NOT NULL DEFAULT 0, UNIQUE(task,account,destination,observation))""")
+    setup_inventory(db)
 
 
 def destination(task):
@@ -21,14 +23,166 @@ def observe(db, task_id, task, run_id, observations):
                    (task_id, task.identity, destination(task), json.dumps(observation, sort_keys=True), run_id))
 
 
-def records(db, task_id, task):
-    return [dict(id=row[0], run=row[1], keep=bool(row[2]), **json.loads(row[3]))
-            for row in db.execute("""SELECT id,last_run,keep,observation FROM backup_conflict
-               WHERE task=? AND account=? AND destination=? ORDER BY keep,id DESC""",
-               (task_id,task.identity,destination(task)))]
+VISIBLE = "(archived=0 OR decision NOT IN ('changed','verified','saved'))"
+
+
+def clear_history(db, *, scope=None, run=None):
+    query = "UPDATE backup_conflict SET archived=1 WHERE archived=0 AND decision IN ('changed','verified','saved')"
+    args = []
+    if scope is not None:
+        query += ' AND (task,account,destination)=(?,?,?)'
+        args.extend(scope)
+    if run is not None:
+        query += ' AND last_run=?'
+        args.append(run)
+    return db.execute(query,args).rowcount
+
+
+def count(db, task_id, task):
+    return db.execute(f"""SELECT count(*) FROM backup_conflict WHERE grouped!=1 AND {VISIBLE} AND task=? AND account=? AND destination=?""",
+                      (task_id,task.identity,destination(task))).fetchone()[0]
+
+
+def pending_imports(db, task_id, task):
+    return db.execute("""SELECT count(*) FROM backup_conflict WHERE grouped=1 AND archived=0 AND decision='open'
+                         AND task=? AND account=? AND destination=?""",
+                      (task_id,task.identity,destination(task))).fetchone()[0]
+
+
+def dismiss_imports(db, scope, through):
+    """Dismiss only existing observations, never future rows or execution decisions."""
+    return db.execute("""UPDATE backup_conflict SET archived=1 WHERE grouped=1 AND archived=0
+        AND decision='open' AND (task,account,destination)=(?,?,?) AND id<=?""",
+        (*scope,through)).rowcount
+
+
+def records(db, task_id, task, before=None, limit=21, *, imports=False):
+    scope=(task_id,task.identity,destination(task))
+    visibility="grouped=1 AND archived=0 AND decision='open'" if imports else f"grouped!=1 AND {VISIBLE}"
+    fields=('asset','version','path','expected','actual','reason','component','can_save','xmp','copy_path','detail','rule','can_retry')
+    rows=db.execute(f"""SELECT id,last_run,keep,observation,decision,grouped FROM backup_conflict
+               WHERE {visibility} AND task=? AND account=? AND destination=? AND id<? ORDER BY id DESC LIMIT ?""",
+               (*scope,before if before is not None else 2**63-1,limit))
+    result=[]
+    for key,run,keep,raw,decision,grouped in rows:
+        obs=json.loads(raw)
+        if decision=='saved':
+            source=Path(obs['path'])
+            obs['copy_path']=str(source.with_name(f'PJ-copy-{key}{source.suffix}'))
+        result.append(dict(can_dismiss=(imports or (decision=="keep" and grouped==0 and obs.get("reason")=="unverified" and bool(obs.get("actual")) and obs.get("actual")==obs.get("expected"))),id=key,run=run,keep=bool(keep),decision=decision,
+                           **{k:obs[k] for k in fields if k in obs}))
+    return result
 
 
 def decide(db, task_id, task, key, run, keep):
-    return db.execute("""UPDATE backup_conflict SET keep=? WHERE id=? AND last_run=? AND task=?
-                        AND account=? AND destination=?""",
-                      (keep,key,run,task_id,task.identity,destination(task))).rowcount == 1
+    return select_action(db,task_id,task,key,run,"keep" if keep else "open")
+
+
+def setup_inventory(db):
+    columns = {r[1] for r in db.execute("PRAGMA table_info(backup_conflict)")}
+    if 'decision' not in columns:
+        db.execute("ALTER TABLE backup_conflict ADD COLUMN decision TEXT NOT NULL DEFAULT 'open'")
+        db.execute("UPDATE backup_conflict SET decision='keep' WHERE keep=1")
+    if 'grouped' not in columns:
+        db.execute('ALTER TABLE backup_conflict ADD COLUMN grouped INTEGER NOT NULL DEFAULT 0')
+    if 'archived' not in columns:
+        db.execute('ALTER TABLE backup_conflict ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
+    if 'claim' not in columns:
+        db.execute("ALTER TABLE backup_conflict ADD COLUMN claim TEXT")
+    if 'excluded_run' not in columns:
+        db.execute("ALTER TABLE backup_conflict ADD COLUMN excluded_run TEXT")
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS cleanup_absence(identity TEXT PRIMARY KEY, run TEXT);
+        CREATE TABLE IF NOT EXISTS cleanup_request(identity TEXT PRIMARY KEY, state TEXT);
+        CREATE TABLE IF NOT EXISTS inventory_scan(
+            run TEXT PRIMARY KEY, task TEXT, account TEXT, destination TEXT, settings TEXT,
+            state TEXT NOT NULL DEFAULT 'interrupted', full_scan INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS inventory_asset(
+            run TEXT, zone TEXT, asset TEXT, master TEXT, revision TEXT,
+            PRIMARY KEY(run,zone,asset));
+        CREATE TABLE IF NOT EXISTS inventory_local(
+            path TEXT, stamp TEXT, source TEXT NOT NULL, PRIMARY KEY(path,stamp));
+        CREATE TABLE IF NOT EXISTS inventory_reference(
+            task TEXT, account TEXT, destination TEXT, resource TEXT, path TEXT, stamp TEXT,
+            verified INTEGER NOT NULL, last_run TEXT,
+            PRIMARY KEY(task,account,destination,resource,path));
+        CREATE INDEX IF NOT EXISTS conflict_group ON backup_conflict(task,account,destination,grouped,decision);
+        CREATE INDEX IF NOT EXISTS grouped_path ON backup_conflict(json_extract(observation,'$.path')) WHERE grouped=1;
+        CREATE INDEX IF NOT EXISTS conflict_page ON backup_conflict(task,account,destination,id);
+        CREATE INDEX IF NOT EXISTS conflict_component ON backup_conflict(
+            task,account,destination,json_extract(observation,'$.asset'),json_extract(observation,'$.component'));
+        CREATE INDEX IF NOT EXISTS inventory_ref_path ON inventory_reference(path);
+    """)
+    db.execute("CREATE INDEX IF NOT EXISTS ref_asset_scope ON inventory_reference(task,account,destination,json_extract(resource,'$.asset'))")
+    db.execute("CREATE INDEX IF NOT EXISTS ref_inode ON inventory_reference(json_extract(stamp,'$[0]'),json_extract(stamp,'$[1]'))")
+    db.execute("CREATE INDEX IF NOT EXISTS conflict_gate ON backup_conflict(task,account,destination,json_extract(observation,'$.gate'))")
+    scan_columns={r[1] for r in db.execute("PRAGMA table_info(inventory_scan)")}
+    if 'zone' not in scan_columns:
+        db.execute("ALTER TABLE inventory_scan ADD COLUMN zone TEXT")
+    if 'membership_retained' not in scan_columns:
+        db.execute("ALTER TABLE inventory_scan ADD COLUMN membership_retained INTEGER NOT NULL DEFAULT 1")
+    db.execute("UPDATE inventory_scan SET state='interrupted' WHERE state='scanning'")
+    db.execute("UPDATE backup_conflict SET decision='interrupted',claim=NULL WHERE decision='running'")
+
+
+def _prune_incomplete_members(db, run):
+    # A conflict owns its evidence in backup_conflict, not in the per-run member list.
+    # Keep the newest attempt and the last complete baseline, never every failed night.
+    stale = """SELECT old.run FROM inventory_scan old JOIN inventory_scan new ON
+        (old.task,old.account,old.destination)=(new.task,new.account,new.destination)
+        WHERE new.run=? AND old.rowid<new.rowid AND old.full_scan=0 AND old.membership_retained=1"""
+    db.execute('DELETE FROM inventory_asset WHERE run IN (' + stale + ')',(run,))
+    db.execute('UPDATE inventory_scan SET membership_retained=0 WHERE run IN (' + stale + ')',(run,))
+
+
+def begin_scan(db, task_id, task, run):
+    settings = json.dumps(task.model_dump(exclude={'display_name'}), sort_keys=True)
+    db.execute("""INSERT INTO inventory_scan(run,task,account,destination,settings,state)
+               VALUES(?,?,?,?,?,'scanning')""", (run,task_id,task.identity,destination(task),settings))
+    _prune_incomplete_members(db, run)
+    return settings
+
+
+def finish_scan(db, run, status, full_scan):
+    db.execute("UPDATE inventory_scan SET state=?,full_scan=? WHERE run=?", (status,full_scan,run))
+    _prune_incomplete_members(db, run)
+    if full_scan:
+        # Keep the newest complete membership set per task/account/destination/configuration.
+        # Incomplete and partial scans never replace a complete membership set.
+        db.execute("""DELETE FROM inventory_asset WHERE run IN (
+            SELECT old.run FROM inventory_scan old JOIN inventory_scan new ON
+              (old.task,old.account,old.destination,old.settings,old.zone)=(new.task,new.account,new.destination,new.settings,new.zone)
+            WHERE new.run=? AND old.run!=new.run AND old.full_scan=1 AND old.membership_retained=1)""",(run,))
+        db.execute("""UPDATE inventory_scan SET membership_retained=0
+            WHERE full_scan=1 AND membership_retained=1 AND run!=? AND (task,account,destination,settings,zone)=
+            (SELECT task,account,destination,settings,zone FROM inventory_scan WHERE run=?)""",(run,run))
+    db.execute("""UPDATE backup_conflict SET decision='interrupted', claim=NULL
+               WHERE claim=? AND decision='running'""", (run,))
+
+
+def select_action(db, task_id, task, key, run, choice, *, active_run=None):
+    if choice=='dismiss':
+        return db.execute("""UPDATE backup_conflict SET archived=1,grouped=1,decision='open',keep=0
+            WHERE id=? AND last_run=? AND (task,account,destination)=(?,?,?) AND archived=0 AND
+            ((decision='open' AND grouped=1) OR (decision='keep' AND grouped=0 AND
+            json_extract(observation,'$.reason')='unverified' AND json_extract(observation,'$.actual')>0
+            AND json_extract(observation,'$.actual')=json_extract(observation,'$.expected')))""",
+            (key,run,task_id,task.identity,destination(task))).rowcount==1
+    if choice not in ('open','keep','save','retry'):
+        return False
+    row = db.execute("""SELECT observation, decision FROM backup_conflict WHERE NOT (grouped=1 AND archived=1) AND id=? AND last_run=?
+                     AND task=? AND account=? AND destination=?""",
+                     (key,run,task_id,task.identity,destination(task))).fetchone()
+    if row is None or row[1] in ('running','saved','changed','interrupted','verified'):
+        return False
+    obs = json.loads(row[0])
+    if choice=='retry' and (not obs.get('can_retry') or obs.get('cleanup_settings')!=json.dumps(
+            task.model_dump(exclude={'display_name'}),sort_keys=True)):
+        return False
+    if choice=='save' and (not obs.get('can_save') or
+                           obs.get('settings')!=json.dumps(task.model_dump(exclude={'display_name'}),sort_keys=True)):
+        return False
+    return db.execute("""UPDATE backup_conflict SET decision=?,keep=?,grouped=CASE WHEN grouped=1 THEN 0 ELSE grouped END,excluded_run=COALESCE(?,(
+                      SELECT run FROM inventory_scan WHERE task=? AND state='scanning'
+                      ORDER BY rowid DESC LIMIT 1)) WHERE id=?
+                      AND last_run=? AND decision=?""",(choice,choice=='keep',active_run,task_id,key,run,row[1])).rowcount==1

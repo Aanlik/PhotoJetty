@@ -1,0 +1,197 @@
+"""Offline managed cleanup: the mutation target is always a mock cloud or a temporary directory."""
+import json
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+import pytest
+from app import backup_conflicts as c
+from tests.test_xmp_conflicts import shared,sync,media_writer
+from tests.test_autodelete_integration import library
+from tests.test_prune import album
+
+
+@pytest.fixture
+def backup(tmp_path,monkeypatch,media_writer):
+    root=tmp_path/'photos';root.mkdir()
+    db=sqlite3.connect(tmp_path/'runtime.db',isolation_level=None); c.init(db)
+    task=SimpleNamespace(identity='account',archive_root=None,advanced=None,folder='Photos',model_dump=lambda **_: {})
+    monkeypatch.setattr('icloudpd.photojetty_inventory.check_host',lambda _:None)
+    monkeypatch.setenv('PHOTOJETTY_SUMMARY_PATH',str(tmp_path/'summary'))
+    n=0
+    def run(items,rules,removed=(),hidden=()):
+        nonlocal n
+        n+=1
+        c.begin_scan(db,'primary',task,str(n))
+        monkeypatch.setenv('PHOTOJETTY_INVENTORY',json.dumps(dict(db=str(tmp_path/'runtime.db'),run=str(n),
+                   volume=[1,2,3],roots=[str(root)],guard_fd=-1,cleanup=rules)))
+        current=library(*items); current.indexing_state_ignored=False;current.library_type='shared'
+        current.recently_deleted=album(*removed); current.hidden=album(*hidden)
+        with patch('icloudpd.base.delete_photo',return_value=True) as remove:
+            assert sync(root,items,'--folder-structure','none','--xmp-sidecar',current=current)==0
+        c.finish_scan(db,str(n),'completed',False)
+        return json.loads((tmp_path/'summary').read_text()),remove
+    yield run,root,db,task
+    db.close()
+
+
+def assets():
+    a,b=shared((0,))[0],shared((1,))[0]
+    for name,asset in [('first.jpg',a),('second.jpg',b)]:
+        asset._asset_record['recordChangeTag']='r1'
+        asset._master_record['recordName']=name
+        asset._master_record['fields']['filenameEnc']['value']=name
+    return a,b
+
+
+@pytest.mark.parametrize('rules',[{'keep_icloud_recent_days':0},{'delete_after_download':True}])
+def test_conflicted_item_never_blocks_clean_sibling_or_next_run(backup,rules):
+    run,root,db,t=backup
+    a,b=assets()
+    (root/'first.JPG').write_bytes(b'wrong-size')
+    (root/'first-5.JPG').write_bytes(b'!')
+    s,remove=run([a,b],rules)
+    assert s['assets_failed']==1 and s['assets_downloaded']==1 and s['cleanup_held']>=1
+    assert [call.args[2]._asset_record['recordName'] for call in remove.call_args_list]==['A1']
+    assert (root/'first.JPG').read_bytes()==b'wrong-size' and (root/'second.JPG').read_bytes()==b'photo'
+    for _ in range(2):
+        again,remove=run([a,b],rules)
+        assert again['assets_existing']==1
+        remove.assert_not_called()
+    assert c.records(db,'primary',t)
+
+
+@pytest.mark.parametrize('mode',['auto_delete','prune_orphans'])
+def test_local_absence_needs_two_scans_and_current_proofs(backup,mode):
+    run,root,db,t=backup
+    a,b=assets()
+    rules={mode:True}
+    run([a,b],rules)
+    assert (root/'first.JPG').exists()
+    run([b],rules,[a]); assert (root/'first.JPG').exists()
+    last,_=run([b],rules,[a])
+    assert last['cleanup_held']==0
+    assert not (root/'first.JPG').exists() and not (root/'first.JPG.xmp').exists()
+    assert (root/'second.JPG').exists()
+    if mode=='prune_orphans':
+        assert next((root/'.icloudpd-pruned').rglob('first.JPG')).read_bytes()==b'photo'
+
+
+def test_manifest_requires_bound_choice_and_safe_recheck(backup):
+    run,root,db,t=backup
+    a,b=assets()
+    (root/'list.txt').write_text('first.jpg\t5\n')
+    rules={'delete_list':'list.txt','delete_list_allow_undated':True}
+    result,remove=run([a,b],rules)
+    assert result['assets_downloaded']==2 and result['cleanup_held']==1
+    remove.assert_not_called()
+    row=c.records(db,'primary',t)[0]
+    assert c.select_action(db,'primary',t,row['id'],row['run'],'retry')
+    _,remove=run([a,b],rules); remove.assert_called_once()
+    assert remove.call_args.args[2]._asset_record['recordName']=='A0'
+
+def test_changed_list_cannot_spend_old_approval(backup):
+    run,root,db,t=backup
+    a,b=assets();rules={'delete_list':'list.txt','delete_list_allow_undated':True}
+    path=root/'list.txt';path.write_text('first.jpg\t5\n')
+    run([a,b],rules)
+    row=c.records(db,'primary',t)[0]
+    assert c.select_action(db,'primary',t,row['id'],row['run'],'retry')
+    path.write_text('# different revision\nfirst.jpg\t5\n')
+    _,remove=run([a,b],rules);remove.assert_not_called()
+    assert c.records(db,'primary',t)[0]['decision']=='open'
+
+
+def test_local_cleanup_preserves_replaced_media_and_shared_references(backup):
+    run,root,db,t=backup
+    a,b=assets();rules={'auto_delete':True}
+    run([a,b],rules)
+    run([b],rules,[a])
+    db.execute("""INSERT INTO inventory_reference SELECT 'another',account,destination,resource,path,stamp,verified,last_run
+                  FROM inventory_reference WHERE substr(path,-9)='first.JPG' AND task='primary'""")
+    s,_=run([b],rules,[a]);assert s['cleanup_held'] and (root/'first.JPG').read_bytes()==b'photo'
+    db.execute("DELETE FROM inventory_reference WHERE task='another'")
+    run([b],rules,[a]);assert (root/'first.JPG').exists()  # evidence improved, still not permission
+    row=next(row for row in c.records(db,'primary',t) if row['reason']=='cleanup')
+    assert c.select_action(db,'primary',t,row['id'],row['run'],'retry')
+    (root/'first.JPG').write_bytes(b'other')
+    run([b],rules,[a]);assert (root/'first.JPG').read_bytes()==b'other'
+
+@pytest.mark.parametrize("reply,confirmed", [
+    ({"records":[{"recordName":"A0","fields":{"isDeleted":{"value":1}}}]},True),
+    ({"records":[{"recordName":"A0","serverErrorCode":"CONFLICT"}]},False),
+    ({"records":[{"recordName":"A1","fields":{"isDeleted":{"value":1}}}]},False),
+    ({},False),
+])
+def test_managed_delete_requires_confirmation(reply,confirmed):
+    from icloudpd.base import delete_photo
+    from unittest.mock import Mock
+    lib=Mock(service_endpoint="https://example.invalid",params={},zone_id={})
+    lib.session.post.return_value.json.return_value=reply
+    assert delete_photo(Mock(),lib,assets()[0],lambda _:"file",require_confirmation=True) is confirmed
+
+
+def test_local_choice_withdrawal_wins_before_claim(backup):
+    from icloudpd.photojetty_cleanup import Cleanup
+    run,root,db,t=backup
+    path=root/'untouched.JPG';path.write_bytes(b'photo')
+    inv=SimpleNamespace(db=db,run='next',scope=('primary','account','dest'),zone='z',volume=[],settings={})
+    worker=Cleanup(inv,{})
+    assert not worker.ticket('rule','asset','rev',path,require_choice=True)
+    db.execute("UPDATE backup_conflict SET decision='retry',excluded_run='previous'")
+    permit=worker.ticket('rule','asset','rev',path)
+    db.execute("UPDATE backup_conflict SET decision='open' WHERE id=?",(permit,))
+    with patch.object(worker,'move') as move:
+        worker.move_group(permit,[(path,None)],remove=True)
+        move.assert_not_called()
+    assert path.read_bytes()==b'photo'
+
+def test_imported_archive_is_grouped_without_granting_ownership(backup):
+    run,root,db,t=backup
+    a,b=assets()
+    old=root/'first.JPG';old.write_bytes(b'other')  # Same length is not proof.
+    for _ in range(2):
+        summary,delete=run([a,b],{})
+        assert summary['assets_failed']==0 and summary['assets_pending_import']==1
+        assert c.count(db,'primary',t)==0 and c.pending_imports(db,'primary',t)==1
+        assert old.read_bytes()==b'other' and (root/'second.JPG').read_bytes()==b'photo'
+        delete.assert_not_called()
+        # Simulate the pre-upgrade row; the next scan reclassifies it in place.
+        if _==0:
+            db.execute('UPDATE backup_conflict SET grouped=0')
+    rows=c.records(db,'primary',t,imports=True)
+    assert len(rows)==1 and c.records(db,'primary',t)==[]
+    assert not db.execute('SELECT verified FROM inventory_reference WHERE path=?',(str(old),)).fetchone()[0]
+    old.write_bytes(b'again')
+    for _ in range(2):
+        summary,delete=run([a,b],{})
+        assert summary['assets_failed']==1 and c.pending_imports(db,'primary',t)==0
+        delete.assert_not_called()
+
+@pytest.mark.parametrize('method',['single','all','previous_keep'])
+def test_dismiss_import_is_durable_without_accepting_file(backup,method):
+    run,root,db,t=backup
+    a,b=assets()
+    p=root/'first.JPG';p.write_bytes(b'other')
+    run([a,b],{})
+    row,=c.records(db,'primary',t,imports=True)
+    scope=('primary',t.identity,c.destination(t))
+    if method=='all':
+        assert c.dismiss_imports(db,('other',*scope[1:]),row['id'])==0
+        assert c.dismiss_imports(db,scope,row['id']-1)==0
+        assert c.dismiss_imports(db,scope,row['id'])==1
+    else:
+        if method=='previous_keep':
+            assert c.select_action(db,'primary',t,row['id'],row['run'],'keep')
+        assert c.select_action(db,'primary',t,row['id'],row['run'],'dismiss')
+    assert not c.select_action(db,'primary',t,row['id'],row['run'],'save')
+    for _ in range(2):
+        summary,delete=run([a,b],{})
+        assert c.pending_imports(db,'primary',t)==c.count(db,'primary',t)==summary['assets_failed']==0
+        assert c.records(db,'primary',t,imports=True)==[]
+        assert p.read_bytes()==b'other'
+        delete.assert_not_called()
+    p.write_bytes(b'again')
+    summary,delete=run([a,b],{})
+    assert summary['assets_failed']==1 and c.records(db,'primary',t)[0]['decision']=='open'
+    delete.assert_not_called()

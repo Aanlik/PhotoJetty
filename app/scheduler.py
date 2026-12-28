@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .config import Config, Task, folders_overlap, task_files, task_folders
+from .config import Config, Task, task_files
 from .events import PHASES, TERMINAL
 
 
@@ -72,10 +72,10 @@ class ScheduledTask(Task):
     schedule: Annotated[Manual | Interval | Fixed,Field(discriminator='mode')] = Manual()
 
 
-def check_destination(root, task_id, task):
+def check_destination(root, task_id, task, volume=None):
     """Refuse before accepting a claim if a peer may own any destination."""
-    task_root = getattr(task, 'archive_root', None)
-    folders = task_folders(task)
+    from .destinations import Destinations
+    targets = Destinations(root, volume)
     try:
         peers=dict(task_files(root))
         primary=root/'config.toml'
@@ -89,7 +89,7 @@ def check_destination(root, task_id, task):
             peer=Config(path,ScheduledTask).read().task
             if not peer:
                 raise BlockingIOError
-            if folders_overlap(task_root, folders, getattr(peer, 'archive_root', None), task_folders(peer)):
+            if targets.overlap(task, peer):
                 raise BlockingIOError
     except OSError as exc:
         raise BlockingIOError('scheduled destination unavailable') from exc
@@ -244,8 +244,6 @@ class Scheduler:
             if expected_version is not None and snap.version != expected_version:
                 return None
             due = self._sync(snap,now)
-            if snap.task and snap.task.advanced and snap.task.advanced.has_destructive():
-                return None
             if due is None or due > now:
                 return None
             if self.db.execute('SELECT 1 FROM schedule_pause WHERE account_id=?',

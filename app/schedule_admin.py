@@ -6,7 +6,8 @@ import re
 import sqlite3
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .config import Conflict, Invalid, Task, folders_overlap, task_folders
+from .config import Conflict, Invalid, Task, quarantine_problem
+from .destinations import Destinations
 from .scheduler import (
     Fixed, Interval, Manual, ScheduledTask, Scheduler,
     is_manually_paused, set_manual_pause,
@@ -82,18 +83,15 @@ class ScheduleAdmin:
         elif snap.task:
             # Existing task-only callers must not implicitly disable a plan.
             values['schedule']=snap.task.schedule.model_dump()
-        return ScheduledTask.parse(values)
+        task = ScheduledTask.parse(values)
+        if problem := quarantine_problem(task):
+            raise Invalid(problem)
+        return task
 
-    @staticmethod
-    def directory_conflict(task, snap):
+    def directory_conflict(self, task, snap):
         if not snap.task or snap.task.identity == task.identity:
             return False
-        return folders_overlap(
-            getattr(task, 'archive_root', None),
-            task_folders(task),
-            getattr(snap.task, 'archive_root', None),
-            task_folders(snap.task),
-        )
+        return bool(Destinations(self.runner.state, self.runner.volume).overlap(task, snap.task))
 
     def save(self, data):
         with self.config.lock:
@@ -179,7 +177,7 @@ class ScheduleAdmin:
         sync_required=current and self._needs_sync(snap,state)
         due=None
         label=None
-        if not isinstance(rule,Manual) and not pending and not sync_required and not (task.advanced and task.advanced.has_destructive()):
+        if not isinstance(rule,Manual) and not pending and not sync_required:
             if state and snap.task==task and state['version']==snap.version:
                 due=Scheduler.recovered_due(db,state,rule,int(state['due']))
             else:
