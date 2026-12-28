@@ -121,7 +121,7 @@ def queue_verification(db, scope, ids, active_run):
 def records(db, task_id, task, before=None, limit=21, *, imports=False, history=False, queued=False):
     scope=(task_id,task.identity,destination(task))
     visibility="grouped=1 AND archived=0 AND decision='open'" if imports else HISTORY if history else QUEUED if queued else VISIBLE
-    fields=('asset','version','path','expected','actual','reason','component','can_save','xmp','copy_path','detail','rule')
+    fields=('asset','version','path','expected','actual','reason','component','can_save','xmp','copy_path','detail','rule','recovery_paths')
     rows=db.execute(f"""SELECT id,last_run,keep,observation,decision,grouped FROM backup_conflict
                WHERE {visibility} AND task=? AND account=? AND destination=? AND id<? ORDER BY id DESC LIMIT ?""",
                (*scope,before if before is not None else 2**63-1,limit))
@@ -212,6 +212,18 @@ def setup_inventory(db):
         db.execute("ALTER TABLE inventory_scan ADD COLUMN membership_retained INTEGER NOT NULL DEFAULT 1")
     db.execute("UPDATE inventory_scan SET state='interrupted' WHERE state='scanning'")
     db.execute("UPDATE backup_conflict SET decision='interrupted',claim=NULL WHERE decision='running'")
+    # Older releases stored run-wide notices as actionable rows. Archive only
+    # those exact notices, never file-level records or spent gates.
+    db.execute("""UPDATE backup_conflict SET archived=1, decision='changed', claim=NULL
+        WHERE archived=0 AND decision IN ('open','keep','retry')
+        AND json_extract(observation,'$.reason')='cleanup'
+        AND json_type(observation,'$.asset')='null' AND json_type(observation,'$.version')='null'
+        AND (json_extract(observation,'$.rule'), json_extract(observation,'$.detail')) IN (
+            ('清理范围','本轮清单不足以验证清理范围'),
+            ('清理检查','无法核实清单、文件或挂载状态'),
+            ('同步删除本地文件','未取得所需图库的完整清单，本轮不判断本地文件已失去引用'),
+            ('隔离孤立文件','未取得所需图库的完整清单，本轮不判断本地文件已失去引用')
+        )""")
 
 
 def _prune_incomplete_members(db, run):
@@ -250,6 +262,11 @@ def finish_scan(db, run, status, full_scan):
 
 
 def select_action(db, task_id, task, key, run, choice, *, active_run=None):
+    if choice=='acknowledge-recovery':
+        return db.execute("""UPDATE backup_conflict SET archived=1,decision='changed'
+            WHERE id=? AND last_run=? AND (task,account,destination)=(?,?,?) AND archived=0
+            AND decision='interrupted' AND json_extract(observation,'$.reason')='cleanup_recovery'""",
+            (key,run,task_id,task.identity,destination(task))).rowcount==1
     if choice=='dismiss':
         return db.execute("""UPDATE backup_conflict SET archived=1,grouped=1,decision='open',keep=0
             WHERE id=? AND last_run=? AND (task,account,destination)=(?,?,?) AND archived=0 AND

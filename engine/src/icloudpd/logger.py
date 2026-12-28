@@ -33,6 +33,12 @@ class IPDLogger(logging.Logger):
             self.tqdm.write(message)
 
 
+class SingleLineFormatter(logging.Formatter):
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        # Escape the formatted message, not the underlying name or traceback.
+        return super().formatMessage(record).replace("\r", r"\r").replace("\n", r"\n")
+
+
 def setup_logger() -> logging.Logger:
     """Set up logger and add stdout handler"""
     logging.setLoggerClass(IPDLogger)
@@ -42,7 +48,7 @@ def setup_logger() -> logging.Logger:
         if handler.name == "stdoutLogger":
             has_stdout_handler = True
     if not has_stdout_handler:
-        formatter = logging.Formatter(
+        formatter = SingleLineFormatter(
             fmt="%(asctime)s %(levelname)-8s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
         )
         stdout_handler = logging.StreamHandler(stream=sys.stdout)

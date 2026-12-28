@@ -19,46 +19,31 @@ from .authorized_mounts import resolve_volume
 from .volume import RootFault, TargetFault
 from .events import EventLog, TERMINAL
 from .retention import load_retention
-from .run_logs import RunLogStore, classify_log_line
+from .run_logs import LEVELS, LogEvent, RunLogStore, parse_log_event
 from .scheduler import check_destination, init_schedule, record_auth
 
-_RE_DOWNLOADING_COUNT = re.compile(r'\bDownloading\s+(\d+)\s+')
-_RE_DOWNLOADED = re.compile(r'\bDownloaded\s+')
-_RE_DELETED = re.compile(r'(?:^|\bINFO\s+)Deleted\s+')
-_RE_REBUILD_PROGRESS = re.compile(r'Baseline rebuild progress:\s*(\d+)/(\d+)\s*\(bound\s+(\d+)\)')
 _SESSION_DIR = re.compile(r'^[0-9a-f]{24}$')
 
 
-def _observe_stats(job, message: str, level: str | None) -> None:
-    if not isinstance(message, str) or not message:
-        return
+def _observe_stats(job, message: str, level: str | None, *, event: LogEvent | None = None) -> None:
     stats = getattr(job, 'stats', None)
-    if stats is None:
+    if stats is None or not isinstance(message, str) or not message:
         return
-    match = _RE_DOWNLOADING_COUNT.search(message)
-    if match:
-        count = int(match.group(1))
+    event = event or parse_log_event(message)
+    action = event.action
+    if action == 'total' and event.values:
+        count, = event.values
         if stats['cloud_total'] is None or count > stats['cloud_total']:
             stats['cloud_total'] = count
-    if _RE_DOWNLOADED.search(message):
-        stats['downloaded'] += 1
-    elif 'already exists' in message or (
-        'Skipping ' in message
-        and 'Skipping auto-delete' not in message
-        and 'Skipping orphan pruning' not in message
-    ):
-        stats['skipped'] += 1
-    if _RE_DELETED.search(message):
-        stats['deleted'] += 1
-    pm = _RE_REBUILD_PROGRESS.search(message)
-    if pm:
-        scanned, total, bound = int(pm.group(1)), int(pm.group(2)), int(pm.group(3))
+    elif action in ('downloaded', 'skipped', 'deleted'):
+        stats[action] += 1
+    elif action == 'rebuild':
+        scanned, total, bound = event.values
         pct = min(100, int(scanned * 100 / total)) if total > 0 else 100
         job.progress = {'scanned': scanned, 'total': total, 'bound': bound, 'percent': pct}
-    if 'consecutive previously downloaded' in message.lower():
+    elif action == 'early_stop':
         stats['early_stopped'] = True
-    eff_level = level if level in ('info', 'warn', 'error') else classify_log_line(message)[0]
-    if eff_level == 'error':
+    if (level if level in LEVELS else event.level) == 'error':
         stats['errors'] += 1
 
 
@@ -192,6 +177,8 @@ def build_run_summary(
         'duration_sec': max(0, int(finished) - int(started)),
         'completed_traversal': scope != 'incomplete',
     }
+    if engine_summary and engine_summary.get('cleanup_notice'):
+        result['cleanup_notice'] = engine_summary['cleanup_notice']
     if engine_summary and engine_summary.get('assets_pending_import'):
         result['pending_import'] = int(engine_summary['assets_pending_import'])
     if engine_summary and engine_summary.get('conflicts'):
@@ -385,9 +372,11 @@ class Runner:
 
     def record_log(self, job, message, *, level=None, category=None):
         with self.lock:
-            _observe_stats(job, message, level)
+            event = parse_log_event(str(message))
+            _observe_stats(job, message, level, event=event)
             try:
-                self.run_logs.append(job.id, message, level=level, category=category, email=job.account)
+                self.run_logs.append(job.id, message, level=level, category=category,
+                                     email=job.account, event=event)
             except sqlite3.Error:
                 pass
 
@@ -789,7 +778,7 @@ class Runner:
             if fault == 'incomplete' and job.engine_summary:
                 if job.engine_summary.get('listing_complete') is False:
                     fault = 'listing_incomplete'
-                elif job.engine_summary.get('cleanup_held') and not job.engine_summary.get('assets_failed'):
+                elif (job.engine_summary.get('cleanup_held') or job.engine_summary.get('cleanup_notice')) and not job.engine_summary.get('assets_failed'):
                     fault = 'cleanup_conflict'
                 elif (job.engine_summary.get('assets_failed') or 0) >= 10:
                     fault = 'many_incomplete'
@@ -882,6 +871,8 @@ class Runner:
                     issues.append(f'{failed_assets} 项云端资产未备份完整')
                 if listing_ok is False:
                     issues.append('云端清单未完整遍历')
+                if job.engine_summary.get('cleanup_notice'):
+                    issues.append(f"清理未完成：{job.engine_summary['cleanup_notice']}")
                 if held:
                     issues.append(f'{held} 项清理待核对，本轮保留')
                 if issues:

@@ -3,11 +3,13 @@ import datetime
 import json
 import logging
 import os
+import stat
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
-from icloudpd.photojetty_inventory import encode, stamp
+from icloudpd.photojetty_inventory import encode, file_proof, stamp
 from icloudpd.prune import library_photo_ids, MEDIA_EXTENSIONS
 from pyicloud_ipd.services.photos import missing_master_ids
 
@@ -16,6 +18,7 @@ class Cleanup:
     def __init__(self, inv, rules):
         self.inv, self.rules, self.db = inv, rules, inv.db
         self.held = self.done = self.quarantined = 0
+        self.notice: str | None = None
         self.db.execute("""CREATE TEMP TABLE cleanup_candidates(
             asset TEXT PRIMARY KEY, revision TEXT, master TEXT, name TEXT, required TEXT, outcome TEXT, age INTEGER)""")
 
@@ -73,8 +76,7 @@ class Cleanup:
         if not self.claim_ticket(permit):
             return
         try:
-            for path,proof in paths:
-                self.move(path,proof,remove=remove)
+            self.move_batch(list(paths), remove=remove)
         except Exception:
             if type(permit) is int:
                 self.db.execute("UPDATE backup_conflict SET decision='interrupted',claim=NULL WHERE id=?",(permit,))
@@ -199,7 +201,7 @@ class Cleanup:
         require_xmp=bool(self.rules.get('prune_orphans'))
         rule='隔离孤立文件' if require_xmp else '同步删除本地文件'
         if not full or (rule=='隔离孤立文件' and library.library_type!='shared'):
-            self.ticket(rule,None,None,inv.roots[0],'未取得所需图库的完整清单，本轮不判断本地文件已失去引用')
+            self.notice = '未取得所需图库的完整清单，未检查本地文件是否失去引用'
             return
         visible={a:m for a,m in self.db.execute('SELECT asset,master FROM inventory_asset WHERE run=?',(inv.run,))}
         active=library_photo_ids(library,expected_visible=visible)
@@ -282,48 +284,137 @@ class Cleanup:
                 if permit:
                     self.move_group(permit,[(p,proof)],remove=False)
 
-    def move(self,path,proof,*,remove):
-        from contextlib import ExitStack
-        inv=self.inv
+    def move_batch(self, paths, *, remove):
+        if not paths:
+            return
+        inv = self.inv
         inv.guard()
-        if not self.matches(path,proof):
+        if not all(self.matches(path, proof) for path, proof in paths):
             raise ValueError('本地文件发生变化')
-        root=next(Path(r) for r in inv.roots if path.is_relative_to(r))
-        flags=os.O_DIRECTORY|os.O_RDONLY|os.O_NOFOLLOW
+
+        # Use one batch ID but stage on each source volume, with a recovery map
+        # written before any rename. An interrupted batch is never replayed.
+        batch = uuid.uuid4().hex
+        quarantine = '.icloudpd-pruned'
+        manifest = 'recovery.json'
+        components = [
+            (path, proof, next(Path(r) for r in inv.roots if path.is_relative_to(r)), str(i))
+            for i, (path, proof) in enumerate(paths)
+        ]
+        recovery = [
+            {'original': str(path), 'quarantined': str(root / quarantine / batch / slot / path.name)}
+            for path, _, root, slot in components
+        ]
+        logger = logging.getLogger(__name__)
+        flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+
+        def proof_at(fd, name):
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ValueError('本地文件发生变化')
+            return file_proof(st)
+
         with ExitStack() as stack:
             def pin(name, parent=None):
-                fd=os.open(name,flags,dir_fd=parent)
-                stack.callback(os.close,fd)
+                fd = os.open(name, flags, dir_fd=parent)
+                stack.callback(os.close, fd)
                 return fd
-            rootfd=pin(root)
-            src=rootfd
-            for segment in path.relative_to(root).parts[:-1]:
-                src=pin(segment,src)
-            quarantine='.icloudpd-pruned'
-            try: os.mkdir(quarantine,0o700,dir_fd=rootfd)
-            except FileExistsError: pass
-            q=pin(quarantine,rootfd)
-            batch=uuid.uuid4().hex
-            os.mkdir(batch,0o700,dir_fd=q)
-            dst=pin(batch,q)
-            inv.guard()
-            info=os.stat(path.name,dir_fd=src,follow_symlinks=False)
-            if [info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns]!=proof:
-                raise ValueError('本地文件发生变化')
-            os.rename(path.name,path.name,src_dir_fd=src,dst_dir_fd=dst)
-            moved=os.stat(path.name,dir_fd=dst,follow_symlinks=False)
-            if (moved.st_dev,moved.st_ino,moved.st_size,moved.st_mtime_ns)!=tuple(proof[:4]):
-                raise ValueError('移动时文件发生变化，已保留隔离副本')
-            if remove:
+
+            roots = {}
+            for root in dict.fromkeys(c[2] for c in components):
                 inv.guard()
-                os.unlink(path.name,dir_fd=dst)
-                os.rmdir(batch,dir_fd=q)
-            if not remove:
-                logging.getLogger(__name__).info("Quarantined %s to %s",path,root/quarantine/batch/path.name)
+                rootfd = pin(root)
+                try:
+                    os.mkdir(quarantine, 0o700, dir_fd=rootfd)
+                except FileExistsError:
+                    pass
+                qfd = pin(quarantine, rootfd)
+                os.mkdir(batch, 0o700, dir_fd=qfd)
+                bfd = pin(batch, qfd)
+                fd = os.open(manifest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=bfd)
+                with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                    json.dump(recovery, stream, ensure_ascii=True, indent=2)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                for parent in (bfd, qfd, rootfd):
+                    os.fsync(parent)
+                roots[root] = rootfd, qfd, bfd
+
+            manifests = [str(root / quarantine / batch / manifest) for root in roots]
+            observation = encode(dict(reason='cleanup_recovery', path=str(components[0][0]),
+                                      recovery_paths=manifests))
+            # The worker connection is autocommit. This is visible to the server
+            # before the first rename, even if the worker never emits a log.
+            recovery_id = self.db.execute("""INSERT INTO backup_conflict
+                (task,account,destination,observation,last_run,decision,claim)
+                VALUES (?,?,?,?,?,'running',?)""", (*inv.scope, observation, inv.run, inv.run)).lastrowid
+
+            staged = []
+            moved = deleted = 0
+            slots = []
+            try:
+                for path, proof, root, slot in components:
+                    rootfd, _, bfd = roots[root]
+                    src = rootfd
+                    for segment in path.relative_to(root).parts[:-1]:
+                        src = pin(segment, src)
+                    os.mkdir(slot, 0o700, dir_fd=bfd)
+                    dst = pin(slot, bfd)
+                    slots.append((bfd, slot))
+                    inv.guard()
+                    if not self.matches(path, proof) or proof_at(src, path.name) != proof:
+                        raise ValueError('本地文件发生变化')
+                    os.rename(path.name, path.name, src_dir_fd=src, dst_dir_fd=dst)
+                    moved += 1
+                    moved_proof = proof_at(dst, path.name)
+                    if moved_proof[:4] != proof[:4]:
+                        raise ValueError('移动时文件发生变化，已保留隔离副本')
+                    staged.append((dst, path.name, moved_proof))
+                    for parent in (dst, bfd, src):
+                        os.fsync(parent)
+
+                # A failed pre-commit check must leave every staged component recoverable.
+                inv.guard()
+                for dst, name, proof in staged:
+                    if proof_at(dst, name) != proof:
+                        raise ValueError('隔离文件发生变化')
+                if remove:
+                    for dst, name, proof in staged:
+                        inv.guard()
+                        if proof_at(dst, name) != proof:
+                            raise ValueError('隔离文件发生变化')
+                        os.unlink(name, dir_fd=dst)
+                        deleted += 1
+                        self.done += 1
+                        os.fsync(dst)
+                else:
+                    self.quarantined += moved
+                    for entry in recovery:
+                        logger.info("Quarantined %s to %s", entry['original'], entry['quarantined'])
+            except Exception:
+                self.quarantined += moved - deleted
+                if moved:
+                    self.db.execute("""UPDATE backup_conflict SET decision='interrupted',claim=NULL
+                        WHERE id=?""", (recovery_id,))
+                    for path in manifests:
+                        logger.warning("Cleanup batch interrupted: %d deleted, %d left in quarantine; recovery map: %s",
+                                       deleted, moved - deleted, path)
+                else:
+                    self.db.execute("DELETE FROM backup_conflict WHERE id=?", (recovery_id,))
+                raise
+
+            self.db.execute("DELETE FROM backup_conflict WHERE id=?", (recovery_id,))
             if remove:
-                self.done+=1
-            else:
-                self.quarantined+=1
+                # The media has already been deleted. A metadata cleanup failure
+                # must not misreport it as an interrupted media operation.
+                try:
+                    for bfd, slot in slots:
+                        os.rmdir(slot, dir_fd=bfd)
+                    for _, qfd, bfd in roots.values():
+                        os.unlink(manifest, dir_fd=bfd)
+                        os.rmdir(batch, dir_fd=qfd)
+                except OSError as exc:
+                    logger.warning("Could not remove empty cleanup batch %s: %s", batch, exc)
 
     def finish(self, library, full, delete):
         if self.rules.get('auto_delete') or self.rules.get('prune_orphans'):

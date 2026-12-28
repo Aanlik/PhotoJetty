@@ -15,14 +15,31 @@ async def run(url):
                              timezone='UTC',pending=False,next=None),others={},history=[],recent=[],active=None)
     state['others']={'b'*32:dict(task=dict(email='other@example.invalid',folder='B',region='com',videos=True),
         version='two',taskName='其他任务',conflictCount=0,history=[],recent=[])}
+    file_log = 'Downloaded /vol1/1000/Home/Photos/IMG_123456 原件.JPG'
+    notice = '本轮云端清单不足以验证清理范围'
+    summary = dict(scope='partial',scope_label='局部范围',scope_reasons=['仅最近 1 项'],
+                   cloud_total=2,downloaded=1,skipped=0,deleted=0,errors=1,duration_sec=2)
+    state['history'] = [
+        dict(id='new-run',task_id='primary',started=200,stage='completed',action='backup',
+             summary=dict(summary,scope='full',scope_label='全量遍历',scope_reasons=[],errors=0)),
+        dict(id='old-run',task_id='primary',started=100,stage='incomplete',action='backup',scheduled=True,
+             summary=dict(summary,cleanup_notice=notice)),
+    ]
     decisions=[]
     cleared=[]
     clean_decisions={}
     queued=[]
+    recovery_paths=['/archive/Photos/.icloudpd-pruned/test-batch/recovery.json',
+                    '/other/Photos/.icloudpd-pruned/test-batch/recovery.json']
+    recovery_pending=False
     async def api(route):
+        nonlocal recovery_pending
         op=route.request.url.rsplit('/',1)[1]
         data=route.request.post_data_json or {}
         if op=='state': result=state
+        elif op=='run-logs':
+            result=dict(rows=[dict(seq=1,run_id=data['run_id'],at=123,level='info',
+                                   category='download',message=file_log)])
         elif op=='conflict-list':
             if data.get('history'):
                 await route.fulfill(json={'rows':[dict(id=3,run='r',decision='saved',reason='xmp_preserved',path='/archive/海边日落.JPG.xmp')], 'more':False})
@@ -40,6 +57,9 @@ async def run(url):
             result=dict(rows=[dict(id=1 if second else 2,run='r',decision=decisions[-1] if decisions and not second else 'open',
                                    asset='record-B',version='rev-7',component='AssetVersionSize:original',reason='size',expected=5,actual=1,can_save=not second,
                                    path='/archive/test-5.JPG' if not second else '/archive/other.JPG')],more=not second)
+            if not second and recovery_pending:
+                result['rows'].insert(0, dict(id=10,run='crashed',decision='interrupted',
+                    reason='cleanup_recovery',path='/archive/Photos/live.JPG',recovery_paths=recovery_paths))
             if not second and data['task_id']=='primary' and not queued:
                 result['verify_all']=dict(count=1200,through=99)
             if second:
@@ -67,7 +87,11 @@ async def run(url):
         elif op=='conflict-clear':
             cleared.append(data['task_id']);state['conflictHistory']=0;result={'cleared':1}
         elif op=='conflict-decision':
-            if data['id']==8:
+            if data['id']==10:
+                assert data['choice']=='acknowledge-recovery' and data['run']=='crashed'
+                recovery_pending=False
+                state['conflictCount']=2
+            elif data['id']==8:
                 assert data['run']=='current'
                 clean_decisions[8]=data['choice']
             else:
@@ -170,6 +194,26 @@ async def run(url):
         await page.get_by_role('tab',name='通知记录').click()
         await page.locator('.notice-line').filter(has_text='备份未完整完成').click()
         await expect(page.get_by_text('云端清单不完整',exact=False)).to_be_visible()
+        await page.get_by_role('button',name='运行日志',exact=True).click()
+        await expect(page.get_by_text(file_log,exact=True)).to_be_visible()
+        await expect(page.locator('.coverage-cleanup-notice')).to_have_count(0)
+        await page.locator('.logs-rail-item').filter(has_text='计划备份').click()
+        await expect(page.locator('.coverage-cleanup-notice')).to_have_text(f'清理未完成：{notice}')
+        await expect(page.get_by_text('清理待核对',exact=True)).to_have_count(0)
+        await page.locator('.logs-master-detail').screenshot(path='/tmp/photojetty-cleanup-notice.png')
+        recovery_pending=True
+        state['conflictCount']=3
+        await page.get_by_role('button',name='冲突处理',exact=True).click()
+        await page.get_by_label('按任务筛选').select_option('primary')
+        recovery = page.locator('.cf-row').filter(has_text='清理批次恢复')
+        await expect(recovery.get_by_text('待核查',exact=True)).to_be_visible()
+        for path in recovery_paths:
+            await expect(recovery.get_by_text(path,exact=True)).to_be_visible()
+        await expect(recovery.get_by_role('checkbox')).to_have_count(0)
+        await recovery.screenshot(path='/tmp/photojetty-cleanup-recovery.png')
+        await recovery.get_by_role('button',name='确认已处理').click()
+        await page.get_by_role('dialog').get_by_role('button',name='确认已处理').click()
+        await expect(recovery).to_have_count(0)
         await browser.close()
 
 

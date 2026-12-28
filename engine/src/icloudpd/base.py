@@ -63,7 +63,7 @@ from icloudpd.paths import clean_windows_filename, local_download_path, remove_u
 from icloudpd.prune import PruneSnapshot, library_photo_ids
 from icloudpd.server import serve_app
 from icloudpd.status import Status, StatusExchange
-from icloudpd.string_helpers import parse_timestamp_or_timedelta, truncate_middle
+from icloudpd.string_helpers import parse_timestamp_or_timedelta
 from icloudpd.xmp_sidecar import InvalidXMPError, SidecarTracker, generate_xmp_file
 from pyicloud_ipd.asset_version import add_suffix_to_filename, calculate_version_filename
 from pyicloud_ipd.base import PyiCloudService
@@ -1203,7 +1203,7 @@ def download_builder(
                 ):
                     download_path = add_size_suffix(download_path, photo_size)
                     original_download_path = None
-                    logger.debug("%s deduplicated", truncate_middle(download_path, 96))
+                    logger.debug("%s deduplicated", download_path)
                     file_exists = exists_in_run(download_path)
                     if managed and inventory is None and file_exists and size_in_run(download_path) != photo_size:
                         conflict("size", download_path, photo_size, size_in_run(download_path))
@@ -1215,7 +1215,7 @@ def download_builder(
                         continue
             if file_exists:
                 found_existing = True
-                logger.debug("%s already exists", truncate_middle(download_path, 96))
+                logger.debug("%s already exists", download_path)
 
         if inventory is not None:
             download_path, file_exists, saved, problem = inspect_component(
@@ -1250,8 +1250,7 @@ def download_builder(
             elif only_print_filenames:
                 print(download_path)
             else:
-                truncated_path = truncate_middle(download_path, 96)
-                logger.debug("Downloading %s...", truncated_path)
+                logger.debug("Downloading %s...", download_path)
 
                 if inventory is not None and set_exif_datetime and filename.lower().endswith((".jpg",".jpeg")):
                     def prepare(stage):
@@ -1303,7 +1302,7 @@ def download_builder(
                         )
                     if not dry_run and inventory is None:
                         download.set_utime(download_path, created_date)
-                    logger.info("Downloaded %s", truncated_path)
+                    logger.info("Downloaded %s", download_path)
                     if not dry_run:
                         if inventory is not None and not verify_publication(download_path, download_size, version):
                             present = False
@@ -1438,7 +1437,7 @@ def download_builder(
                     lp_photo_size = version.size
                     if lp_file_size != lp_photo_size:
                         lp_download_path = add_size_suffix(lp_download_path, lp_photo_size)
-                        logger.debug("%s deduplicated", truncate_middle(lp_download_path, 96))
+                        logger.debug("%s deduplicated", lp_download_path)
                         lp_file_exists = exists_in_run(lp_download_path)
                 if lp_file_exists:
                     found_existing = True
@@ -1453,7 +1452,7 @@ def download_builder(
                         lp_photo_size = version.size
                         if lp_file_size != lp_photo_size:
                             lp_download_path = add_size_suffix(lp_download_path, lp_photo_size)
-                            logger.debug("%s deduplicated", truncate_middle(lp_download_path, 96))
+                            logger.debug("%s deduplicated", lp_download_path)
                             lp_file_exists = exists_in_run(lp_download_path)
                             if managed and inventory is None and lp_file_exists and size_in_run(lp_download_path) != lp_photo_size:
                                 conflict("size", lp_download_path, lp_photo_size, size_in_run(lp_download_path))
@@ -1463,7 +1462,7 @@ def download_builder(
                                 counter.reset()
                     if lp_file_exists:
                         found_existing = True
-                        logger.debug("%s already exists", truncate_middle(lp_download_path, 96))
+                        logger.debug("%s already exists", lp_download_path)
                 if inventory is not None:
                     lp_download_path, lp_file_exists, saved, problem = inspect_component(lp_download_path, lp_size, version)
                     if problem:
@@ -1484,8 +1483,7 @@ def download_builder(
                     else:
                         found_missing = True
                         counter.reset()
-                        truncated_path = truncate_middle(lp_download_path, 96)
-                        logger.debug("Downloading %s...", truncated_path)
+                        logger.debug("Downloading %s...", lp_download_path)
                         download_result = download.download_media(
                             logger,
                             dry_run,
@@ -1504,7 +1502,7 @@ def download_builder(
                         if download_result:
                             if dry_run and planned_download_sizes is not None:
                                 planned_download_sizes[lp_download_path] = version.size
-                            logger.info("Downloaded %s", truncated_path)
+                            logger.info("Downloaded %s", lp_download_path)
                             if not dry_run:
                                 if inventory is not None and not verify_publication(lp_download_path, lp_size, version):
                                     present = False
@@ -3079,7 +3077,7 @@ def core_single_run(
                 if cleanup and not user_config.dry_run:
                     if listing_incomplete or not summary_stats.get('inventory_complete') and (
                             cleanup.rules.get('auto_delete') or cleanup.rules.get('prune_orphans')):
-                        cleanup.ticket("清理范围",None,None,inventory.roots[0],"本轮清单不足以验证清理范围")
+                        cleanup.notice = "本轮云端清单不足以验证清理范围"
                     else:
                         try:
                             cleanup.finish(library_object,summary_stats.get('inventory_complete') and
@@ -3088,7 +3086,9 @@ def core_single_run(
                                            partial(delete_photo, require_confirmation=True))
                         except (OSError,ValueError,KeyError,PyiCloudException,RequestException) as err:
                             logger.warning("Cleanup deferred: %s",type(err).__name__)
-                            cleanup.ticket("清理检查",None,None,inventory.roots[0],"无法核实清单、文件或挂载状态")
+                            cleanup.notice = "无法核实清单、文件或挂载状态"
+                    if cleanup.notice:
+                        summary_stats["cleanup_notice"] = cleanup.notice
                     summary_stats["cleanup_held"]=cleanup.held
                     summary_stats["files_deleted"]+=cleanup.done
                     summary_stats["files_quarantined"]=cleanup.quarantined

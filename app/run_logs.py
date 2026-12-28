@@ -2,6 +2,7 @@
 import json
 import re
 import time
+from typing import NamedTuple
 
 CATEGORIES = frozenset({'download', 'skip', 'delete', 'auth', 'error', 'system'})
 LEVELS = frozenset({'info', 'warn', 'error'})
@@ -22,60 +23,123 @@ _SECRET_KV = re.compile(
     r'session_token|trust_token|scnt|password|passwd|secret|authorization|dsid)[\'"]?)'
     r'(\s*[:=]\s*)([^\s,;]+)'
 )
-_MFA_DIGITS = re.compile(r'(?<!\d)\d{6}(?!\d)')
+_MFA_CODE = re.compile(
+    r'(?i)((?:\b(?:mfa|otp|2fa|verification|security)\s+code|验证码)\s*[:=]\s*)\d{6}\b'
+)
+_BARE_MFA_CODE = re.compile(r'^(?:(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d )?\w+\s+)?\d{6}$')
 _BEARER = re.compile(r'(?i)(bearer\s+)[^\s,;]+')
 _LONG_TOKEN = re.compile(r'(?<![A-Za-z0-9_+/=-])[A-Za-z0-9_+/=-]{64,}(?![A-Za-z0-9_+/=-])')
-_MOUNT_PATH = re.compile(r'(?<![\w+/=])/(?:mnt/nas|archive|private|state|vol\d+)(?:/[^\s:,;"\'\)]+)+')
-_ABS_PATH = re.compile(r'(?<![A-Za-z0-9:+/=])/(?:[A-Za-z0-9._@\-]+/)+([A-Za-z0-9._@\-]+)')
+_FILE_EVENT = re.compile(
+    r'^(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s+\w+\s+)?'
+    r'(?:Downloaded|Downloading|Deleted|Quarantined|Saved|Removing) (?:/|\./|\.\./)'
+)
 
 
 def sanitize_log_line(text: str, *, email: str | None = None) -> str:
-    """Redact credentials, tokens, cookies, MFA codes, host paths, and emails from a log line."""
+    """Redact credentials, tokens, cookies, MFA codes, and account identifiers from a log line."""
     if not isinstance(text, str):
         text = str(text)
     line = _ANSI.sub('', text)
     line = _CTRL.sub('', line).replace('\r', ' ').replace('\n', ' ').strip()
-    if email:
-        line = re.sub(re.escape(email), '<email>', line, flags=re.IGNORECASE)
     line = _PASSWORD_PROMPT.sub('iCloud Password prompt', line)
-    line = _EMAIL.sub('<email>', line)
     line = _BEARER.sub(r'\1<redacted>', line)
     line = _COOKIE_LINE.sub(r'Cookie\1<redacted>', line)
     line = _SECRET_KV.sub(r'\1\2<redacted>', line)
-    line = _MFA_DIGITS.sub('******', line)
-    line = _LONG_TOKEN.sub('<token>', line)
-    line = _MOUNT_PATH.sub('<path>', line)
-    line = _ABS_PATH.sub(lambda m: f'<path>/{m.group(1)}' if '.' in m.group(1) else '<path>', line)
+    line = _MFA_CODE.sub(r'\g<1>******', line)
+    line = _BARE_MFA_CODE.sub('******', line)
+    file_event = _FILE_EVENT.match(line)
+    if not file_event:
+        if email:
+            line = re.sub(re.escape(email), '<email>', line, flags=re.IGNORECASE)
+        line = _EMAIL.sub('<email>', line)
+        line = _LONG_TOKEN.sub('<token>', line)
     if len(line) > MAX_LINE_LEN:
         line = line[:MAX_LINE_LEN - 1] + '…'
     return line
 
 
-def classify_log_line(text: str) -> tuple[str, str]:
-    """Classify a sanitized log line into (level, category)."""
-    low = text.lower()
-    if any(k in low for k in ('error', 'exception', 'traceback', 'failed', '失败', '错误', 'timeout', '超时')):
-        return 'error', 'error'
-    if any(k in low for k in ('warning', 'warn ', '警告', 'retry', '重试')):
-        return 'warn', 'error'
+_LOG_PREFIX = re.compile(
+    r'^(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s+)?'
+    r'(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)\s+'
+)
+_DOWNLOAD_TOTAL = re.compile(
+    r'^Downloading (?:(\d+)|the first|\?\?\?) \w+(?:,\w+)* '
+    r'(?:photos? and videos|photo or video|photos?|videos?) to '
+)
+_REBUILD_PROGRESS = re.compile(r'^Baseline rebuild progress:\s*(\d+)/(\d+)\s*\(bound\s+(\d+)\)')
+_EARLY_STOP = re.compile(r'^Found \d+ consecutive previously downloaded photos\. Exiting')
+
+
+class LogEvent(NamedTuple):
+    level: str
+    category: str
+    action: str = ''
+    values: tuple[int, ...] = ()
+
+
+def parse_log_event(text: str) -> LogEvent:
+    """Parse the level and operation before interpreting any filename or path."""
+    message = _ANSI.sub('', text).strip()
+    prefix = _LOG_PREFIX.match(message)
+    if prefix:
+        severity = prefix[1]
+        if severity in ('ERROR', 'CRITICAL'):
+            return LogEvent('error', 'error')
+        if severity in ('WARNING', 'WARN'):
+            return LogEvent('warn', 'error')
+        message = message[prefix.end():]
+
+    if match := _DOWNLOAD_TOTAL.match(message):
+        return LogEvent('info', 'system', 'total', (int(match[1]),) if match[1] else ())
+    if match := _REBUILD_PROGRESS.match(message):
+        return LogEvent('info', 'system', 'rebuild', tuple(map(int, match.groups())))
+    if _EARLY_STOP.match(message):
+        return LogEvent('info', 'system', 'early_stop')
+
+    if message.startswith('Downloaded '):
+        return LogEvent('info', 'download', 'downloaded')
+    if message.startswith(('Downloading ', 'Resuming downloading of ', 'Saved ')):
+        return LogEvent('info', 'download')
+    if message.startswith('Deleted '):
+        return LogEvent('info', 'delete', 'deleted')
+    if message.startswith(('Deleting ', 'Removing ', 'Removed ', 'Quarantined ')):
+        return LogEvent('info', 'delete')
+    if message.startswith('Skipping '):
+        action = '' if message.startswith(('Skipping auto-delete', 'Skipping orphan pruning')) else 'skipped'
+        return LogEvent('info', 'skip', action)
+    if message.startswith(('Skipped ', 'Keeping existing XMP sidecar ')):
+        return LogEvent('info', 'skip')
+    if message.endswith(' already exists'):
+        return LogEvent('info', 'skip', 'skipped')
+
+    # Untyped application/legacy messages still use the existing keyword categories.
+    low = message.lower()
+    if not prefix and any(k in low for k in ('error', 'exception', 'traceback', 'failed', '失败', '错误', 'timeout', '超时')):
+        return LogEvent('error', 'error')
+    if not prefix and any(k in low for k in ('warning', 'warn ', '警告', 'retry', '重试')):
+        return LogEvent('warn', 'error')
     if (
-        re.search(r'\bdownloading\s+\d+\b', low)
-        or 'have been downloaded' in low
+        'have been downloaded' in low
         or 'processing manifest-owned files' in low
         or 'consecutive previously downloaded' in low
         or 'baseline rebuild' in low
         or 'rebuilding local auto-delete baseline' in low
     ):
-        return 'info', 'system'
+        return LogEvent('info', 'system')
     if any(k in low for k in ('already exists', 'skipping', 'skipped', 'deduplicated', '跳过', '已存在', '未变化')):
-        return 'info', 'skip'
+        return LogEvent('info', 'skip')
     if any(k in low for k in ('deleting', 'deleted', 'removed', 'removing', 'cleanup', 'cleaned', '清理', '删除')):
-        return 'info', 'delete'
+        return LogEvent('info', 'delete')
     if any(k in low for k in ('downloading', 'downloaded', 'saved ', '下载', '已保存', '写入 xmp')):
-        return 'info', 'download'
+        return LogEvent('info', 'download')
     if any(k in low for k in ('two-factor', 'authenticat', 'signing in', 'session', '2fa', '认证', '登录', '会话', '验证码')):
-        return 'info', 'auth'
-    return 'info', 'system'
+        return LogEvent('info', 'auth')
+    return LogEvent('info', 'system')
+
+
+def classify_log_line(text: str) -> tuple[str, str]:
+    event = parse_log_event(text)
+    return event.level, event.category
 
 
 class RunLogStore:
@@ -98,13 +162,14 @@ class RunLogStore:
         self._counts: dict[str, tuple[int, int, bool]] = {}
 
     def append(self, run_id: str, message: str, *, level: str | None = None,
-               category: str | None = None, email: str | None = None, at: int | None = None) -> bool:
+               category: str | None = None, email: str | None = None, at: int | None = None,
+               event: LogEvent | None = None) -> bool:
         clean = sanitize_log_line(message, email=email)
         if not clean:
             return False
-        auto_level, auto_category = classify_log_line(clean)
-        lvl = level if level in LEVELS else auto_level
-        cat = category if category in CATEGORIES else auto_category
+        event = event or parse_log_event(clean)
+        lvl = level if level in LEVELS else event.level
+        cat = category if category in CATEGORIES else event.category
         state = self._counts.get(run_id)
         if state is None:
             row = self.db.execute(

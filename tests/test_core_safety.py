@@ -281,6 +281,25 @@ class TestEnginePrivacyAndLogs(unittest.TestCase):
         self.assertNotIn('icloudpd-photo-error.json', text)
         self.assertNotIn('gist.github.com', text)
 
+    def test_file_paths_are_retained_but_authentication_secrets_are_not(self):
+        with sqlite3.connect(':memory:') as db:
+            db.row_factory = sqlite3.Row
+            store = RunLogStore(db)
+            source = '2026-12-29 06:13:38 INFO     Downloaded /vol1/1000/Home/图库/2026/12/IMG_123456 原件.mp4'
+            self.assertTrue(store.append('run', source))
+            long_path = 'Downloaded /vol1/1000/Home/Photos/' + 'long-directory/' * 5 + 'owner@example.com.JPG'
+            self.assertTrue(store.append('run', long_path, email='owner@example.com'))
+            self.assertTrue(store.append('run', 'verification code: 654321; password=example-only'))
+            self.assertTrue(store.append('run', 'Cookie: example-session'))
+            rows = store.read('run')['rows']
+            self.assertEqual(rows[0]['message'], source)
+            self.assertEqual(rows[0]['category'], 'download')
+            self.assertEqual(rows[1]['message'], long_path)
+            self.assertEqual(rows[2]['message'], 'verification code: ******; password=<redacted>')
+            self.assertEqual(rows[3]['message'], 'Cookie: <redacted>')
+            self.assertEqual(store.delete_run('run'), 4)
+            self.assertEqual(store.read('run')['rows'], [])
+
     def test_run_logs_default_read_returns_latest_200_lines(self):
         db = sqlite3.connect(':memory:', isolation_level=None)
         db.row_factory = sqlite3.Row
@@ -315,6 +334,18 @@ class TestSummaryScheduleAndUpdateCheck(unittest.TestCase):
         self.assertEqual(s_full['skipped'], 4)
         s_inc = build_run_summary(task, 'backup', 'failed', job.stats, 100, 110)
         self.assertEqual(s_inc['scope'], 'incomplete')
+
+    def test_cleanup_notice_is_separate_from_file_conflicts_in_run_summary(self):
+        reason = '本轮云端清单不足以验证清理范围'
+        task = _make_scope_task()
+        task.advanced = None
+        summary = build_run_summary(task, 'backup', 'incomplete', {}, 10, 20,
+                                    engine_summary={'listing_complete': True, 'cleanup_notice': reason})
+        self.assertEqual(summary['cleanup_notice'], reason)
+        self.assertEqual(summary['cleanup_held'], 0)
+        next_summary = build_run_summary(task, 'backup', 'completed', {}, 20, 30,
+                                         engine_summary={'listing_complete': True})
+        self.assertNotIn('cleanup_notice', next_summary)
 
     def test_schedule_interval_local_time_without_offset_suffix(self):
         db = sqlite3.connect(':memory:', isolation_level=None)
@@ -825,6 +856,68 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
         self.assertEqual(job.stats['deleted'], 0)
         _observe_stats(job, '2026-12-26 19:36:49 INFO     Deleted <path>', None)
         self.assertEqual(job.stats['deleted'], 1)
+
+    def test_file_log_payload_does_not_change_category_or_run_stats(self):
+        from threading import RLock
+
+        with sqlite3.connect(':memory:') as db:
+            db.row_factory = sqlite3.Row
+            store = RunLogStore(db)
+            runner = SimpleNamespace(lock=RLock(), run_logs=store)
+            job = SimpleNamespace(id='run', account=None, progress=None, stats=dict(
+                downloaded=0, skipped=0, deleted=0, errors=0, cloud_total=None, early_stopped=False,
+            ))
+            path = '/vol1/Photos/Failed 错误 Downloading 400 Deleted consecutive previously downloaded.jpg'
+            examples = [
+                (f'INFO     Downloaded {path}', 'info', 'download'),
+                (f'DEBUG    {path} already exists', 'info', 'skip'),
+                (f'INFO     Deleted {path}', 'info', 'delete'),
+                (f'INFO     Downloading {path}', 'info', 'download'),
+                ('DEBUG    Downloading 400 Failed.jpg...', 'info', 'download'),
+                (f'ERROR    Downloaded {path}', 'error', 'error'),
+                (f'WARNING  Retrying {path}', 'warn', 'error'),
+                ('INFO     Downloaded ./Baseline rebuild progress: 50/100 (bound 49).jpg', 'info', 'download'),
+                ('INFO     Downloading 5 original photos and videos to /vol1/Failed ...', 'info', 'system'),
+            ]
+            for message, _, _ in examples:
+                Runner.record_log(runner, job, '2026-12-29 06:13:38 ' + message)
+            rows = store.read(job.id)['rows']
+            self.assertEqual([(r['level'], r['category']) for r in rows],
+                             [(level, category) for _, level, category in examples])
+            self.assertTrue(rows[0]['message'].endswith(path))
+            self.assertEqual(job.stats, dict(downloaded=2, skipped=1, deleted=1, errors=1,
+                                             cloud_total=5, early_stopped=False))
+            self.assertIsNone(job.progress)
+            Runner.record_log(runner, job, 'Found 3 consecutive previously downloaded photos. Exiting')
+            self.assertTrue(job.stats['early_stopped'])
+            Runner.record_log(runner, job, 'WARNING Retrying request', level='error', category='system')
+            self.assertEqual(job.stats['errors'], 2)
+            self.assertEqual(store.read(job.id)['rows'][-1]['category'], 'system')
+
+    def test_engine_log_with_multiline_filename_stays_one_download(self):
+        import subprocess
+        import sys
+        from threading import RLock
+
+        from app.engine import exchange
+
+        name = '/Photos/Family\r\n错误.jpg'
+        with sqlite3.connect(':memory:') as db:
+            db.row_factory = sqlite3.Row
+            store = RunLogStore(db)
+            runner = SimpleNamespace(lock=RLock(), run_logs=store)
+            job = SimpleNamespace(id='run', account=None, check=lambda: None, emit=lambda *_: None,
+                                  stats=dict(downloaded=0, errors=0))
+            job.log = lambda text, **kwargs: Runner.record_log(runner, job, text, **kwargs)
+            command = 'import sys; from icloudpd.logger import setup_logger; setup_logger().info("Downloaded %s", sys.argv[1])'
+            with subprocess.Popen([sys.executable, '-c', command, name],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                exchange(proc, SimpleNamespace(email='fixture@example.invalid'), 'backup', job)
+            logs = store.read(job.id)
+            self.assertEqual(job.stats, dict(downloaded=1, errors=0))
+            self.assertEqual(logs['counts']['download'], 1)
+            self.assertEqual(logs['counts']['error'], 0)
+            self.assertTrue(logs['rows'][0]['message'].endswith(r'Family\r\n错误.jpg'))
 
     def test_build_run_summary_uses_engine_files_deleted(self):
         task = _make_scope_task()

@@ -17,6 +17,7 @@ export type RunSummary = {
   deleted: number;
   quarantined?: number;
   cleanup_held?: number;
+  cleanup_notice?: string;
   errors: number;
   duration_sec: number;
   completed_traversal: boolean;
@@ -242,6 +243,9 @@ export function RunLogsPanel({
               <ul>{summary.conflicts.map((c,i) => <li key={i}>{c.path}：{c.reason === "size"
                 ? `应有 ${c.expected} 字节，实际 ${c.actual} 字节` : "XMP 未能确认写入"}。本次未清理。</li>)}</ul>
             </details>}
+            {summary.cleanup_notice && (
+              <p className="coverage-cleanup-notice"><strong>清理未完成：</strong>{summary.cleanup_notice}</p>
+            )}
             {summary.scope_reasons.length > 0 && (
               <div className="coverage-reasons">
                 {summary.scope_reasons.map((reason, idx) => (

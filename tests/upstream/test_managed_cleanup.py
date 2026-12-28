@@ -1,5 +1,6 @@
 """Offline managed cleanup: the mutation target is always a mock cloud or a temporary directory."""
 import json
+import os
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,7 +20,7 @@ def backup(tmp_path,monkeypatch,media_writer):
     monkeypatch.setattr('icloudpd.photojetty_inventory.check_host',lambda _:None)
     monkeypatch.setenv('PHOTOJETTY_SUMMARY_PATH',str(tmp_path/'summary'))
     n=0
-    def run(items,rules,removed=(),hidden=(),*,xmp=True):
+    def run(items,rules,removed=(),hidden=(),*,xmp=True,limits=()):
         nonlocal n
         n+=1
         c.begin_scan(db,'primary',task,str(n))
@@ -29,7 +30,7 @@ def backup(tmp_path,monkeypatch,media_writer):
         current.recently_deleted=album(*removed); current.hidden=album(*hidden)
         with patch('icloudpd.base.delete_photo',return_value=True) as remove:
             flags = ('--xmp-sidecar',) if xmp else ()
-            assert sync(root,items,'--folder-structure','none',*flags,current=current)==0
+            assert sync(root,items,'--folder-structure','none',*flags,*limits,current=current)==0
         c.finish_scan(db,str(n),'completed',False)
         return json.loads((tmp_path/'summary').read_text()),remove
     yield run,root,db,task
@@ -43,6 +44,50 @@ def assets():
         asset._master_record['recordName']=name
         asset._master_record['fields']['filenameEnc']['value']=name
     return a,b
+
+
+def test_partial_cleanup_emits_only_a_run_notice_and_keeps_files(backup):
+    run, root, db, task = backup
+    a, b = assets()
+    rules = {'auto_delete': True}
+    run([a, b], rules, xmp=False)
+    partial, remove = run([b, a], rules, [a], xmp=False, limits=('--recent', '1'))
+    assert partial['listing_complete']
+    assert partial['cleanup_notice'] == '本轮云端清单不足以验证清理范围'
+    assert partial['cleanup_held'] == 0
+    assert c.records(db, 'primary', task) == []
+    assert db.execute('SELECT count(*) FROM cleanup_absence').fetchone() == (0,)
+    remove.assert_not_called()
+    assert (root/'first.JPG').read_bytes() == b'photo'
+
+    full, _ = run([a, b], rules, xmp=False)
+    assert 'cleanup_notice' not in full
+    assert c.records(db, 'primary', task) == []
+
+
+def test_upgrade_archives_old_scope_notices_without_spending_file_approvals(backup):
+    _, root, db, task = backup
+    entries = [
+        ('清理范围', '本轮清单不足以验证清理范围'),
+        ('清理检查', '无法核实清单、文件或挂载状态'),
+        ('同步删除本地文件', '未取得所需图库的完整清单，本轮不判断本地文件已失去引用'),
+        ('隔离孤立文件', '未取得所需图库的完整清单，本轮不判断本地文件已失去引用'),
+    ]
+    old = [dict(reason='cleanup', rule=rule, detail=detail, asset=None, version=None,
+                path=str(root), gate=rule, can_retry=True, cleanup_settings=c.task_settings(task))
+           for rule, detail in entries]
+    file_record = dict(old[-1], path=str(root/'old.JPG'), detail='需核验本地原件', gate='real-file')
+    list_record = dict(file_record, rule='按清单删除', path='list.txt · 第 2 行', gate='manifest-entry')
+    c.observe(db, 'primary', task, 'old-run', [*old, file_record, list_record])
+    for row in c.records(db, 'primary', task):
+        assert c.select_action(db, 'primary', task, row['id'], row['run'], 'retry')
+
+    c.init(db)
+    assert {row['path']: row['decision'] for row in c.records(db, 'primary', task)} == {
+        str(root/'old.JPG'): 'retry', 'list.txt · 第 2 行': 'retry',
+    }
+    assert db.execute("SELECT count(*) FROM backup_conflict WHERE archived=1 AND finished_at IS NOT NULL").fetchone() == (4,)
+    assert db.execute('SELECT count(*) FROM cleanup_completed_gate').fetchone() == (0,)
 
 
 @pytest.mark.parametrize('rules',[{'keep_icloud_recent_days':0},{'delete_after_download':True}])
@@ -168,10 +213,150 @@ def test_local_choice_withdrawal_wins_before_claim(backup):
     db.execute("UPDATE backup_conflict SET decision='retry',excluded_run='previous'")
     permit=worker.ticket('rule','asset','rev',path)
     db.execute("UPDATE backup_conflict SET decision='open' WHERE id=?",(permit,))
-    with patch.object(worker,'move') as move:
+    with patch.object(worker,'move_batch') as move:
         worker.move_group(permit,[(path,None)],remove=True)
         move.assert_not_called()
     assert path.read_bytes()==b'photo'
+
+@pytest.fixture
+def cleanup_batch(backup):
+    from icloudpd.photojetty_cleanup import Cleanup
+    from icloudpd.photojetty_inventory import stamp
+
+    _, root, db, task = backup
+    root = root.resolve()
+    other = root.with_name('another-root')
+    other.mkdir()
+    inv = SimpleNamespace(db=db, run='next', scope=('primary', task.identity, c.destination(task)),
+                          zone='z', volume=[], settings={}, roots=[root, other], guard=lambda: None)
+    worker = Cleanup(inv, {})
+    paths = [root/'live.JPG', other/'live.MOV', root/'live.JPG.xmp']
+    for path, data in zip(paths, (b'photo', b'motion', b'metadata')):
+        path.write_bytes(data)
+    assert not worker.ticket('rule', 'asset', 'rev', paths[0], require_choice=True)
+    db.execute("UPDATE backup_conflict SET decision='retry'")
+    permit = worker.ticket('rule', 'asset', 'rev', paths[0])
+    return worker, permit, [(path, stamp(path)) for path in paths]
+
+
+@pytest.mark.parametrize('failure', ['source_changed', 'staged_changed', 'revoked'])
+def test_cleanup_batch_interruption_before_commit_deletes_nothing(cleanup_batch, monkeypatch, caplog, failure):
+    worker, permit, paths = cleanup_batch
+    photo, live, xmp = [path for path, _ in paths]
+    rename = os.rename
+
+    def interrupt_after_move(name, *args, **kwargs):
+        rename(name, *args, **kwargs)
+        if failure == 'source_changed' and name == photo.name:
+            live.write_bytes(b'changed')
+        elif failure == 'staged_changed' and name == xmp.name:
+            next((photo.parent/'.icloudpd-pruned').rglob(photo.name)).write_bytes(b'changed')
+
+    def guard():
+        if failure == 'revoked' and not photo.exists():
+            raise PermissionError('revoked')
+
+    monkeypatch.setattr(os, 'rename', interrupt_after_move)
+    worker.inv.guard = guard
+    with pytest.raises((ValueError, PermissionError)):
+        worker.move_group(permit, paths, remove=True)
+
+    assert worker.done == 0
+    assert worker.quarantined == (3 if failure == 'staged_changed' else 1)
+    manifests = [next((root/'.icloudpd-pruned').rglob('recovery.json')) for root in worker.inv.roots]
+    assert manifests[0].parent.name == manifests[1].parent.name
+    recovery = json.loads(manifests[0].read_text())
+    assert [entry['original'] for entry in recovery] == [str(p) for p, _ in paths]
+    assert all(Path(row['original']).exists() or Path(row['quarantined']).exists() for row in recovery)
+    assert Path(recovery[0]['quarantined']).read_bytes() == (b'changed' if failure == 'staged_changed' else b'photo')
+    assert str(manifests[0]) in caplog.text
+    assert worker.db.execute('SELECT decision,claim FROM backup_conflict WHERE id=?', (permit,)).fetchone() == ('interrupted', None)
+
+
+@pytest.mark.parametrize('fail_purge', [False, True])
+def test_cleanup_batch_stages_every_component_before_purge(cleanup_batch, monkeypatch, caplog, fail_purge):
+    worker, permit, paths = cleanup_batch
+    unlink = os.unlink
+
+    def check_purge(name, *args, **kwargs):
+        if name != 'recovery.json':
+            assert not any(path.exists() for path, _ in paths)
+            if name == paths[0][0].name:
+                assert all(list((path.parent/'.icloudpd-pruned').rglob(path.name)) for path, _ in paths)
+            if fail_purge and name == paths[1][0].name:
+                raise OSError('injected unlink failure')
+        return unlink(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'unlink', check_purge)
+    if fail_purge:
+        with pytest.raises(OSError, match='injected unlink failure'):
+            worker.move_group(permit, paths, remove=True)
+        assert (worker.done, worker.quarantined) == (1, 2)
+        assert '1 deleted, 2 left in quarantine' in caplog.text
+        for (path, _), data in zip(paths[1:], (b'motion', b'metadata')):
+            assert next((path.parent/'.icloudpd-pruned').rglob(path.name)).read_bytes() == data
+        assert worker.db.execute('SELECT decision,claim FROM backup_conflict WHERE id=?', (permit,)).fetchone() == ('interrupted', None)
+    else:
+        worker.move_group(permit, paths, remove=True)
+        assert not worker.db.execute("SELECT 1 FROM backup_conflict WHERE json_extract(observation,'$.reason')='cleanup_recovery'").fetchone()
+        assert (worker.done, worker.quarantined) == (3, 0)
+        assert all(not list((root/'.icloudpd-pruned').iterdir()) for root in worker.inv.roots)
+        assert worker.db.execute('SELECT decision,claim FROM backup_conflict WHERE id=?', (permit,)).fetchone() == ('verified', None)
+
+
+@pytest.mark.parametrize('restart_server', [False, True])
+def test_cleanup_recovery_survives_worker_exit_before_any_log(backup, cleanup_batch, restart_server):
+    from icloudpd.photojetty_cleanup import Cleanup
+
+    _, root, db, task = backup
+    worker, permit, paths = cleanup_batch
+    reader = sqlite3.connect(root.parent/'runtime.db', isolation_level=None)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            worker.inv.db = sqlite3.connect(root.parent/'runtime.db', isolation_level=None)
+            child = Cleanup(worker.inv, {})
+            observer = sqlite3.connect(root.parent/'runtime.db', isolation_level=None)
+            rename = os.rename
+
+            def stop_after_last_rename(name, *args, **kwargs):
+                # Observe from another connection before touching the first file.
+                row, = [r for r in c.records(observer, 'primary', task) if r['reason']=='cleanup_recovery']
+                assert row['decision']=='running' and all(Path(p).is_file() for p in row['recovery_paths'])
+                rename(name, *args, **kwargs)
+                if name == paths[-1][0].name:
+                    os._exit(73)
+
+            with patch('os.rename', stop_after_last_rename):
+                child.move_group(permit, paths, remove=True)
+        except BaseException:
+            import traceback
+            traceback.print_exc()
+        os._exit(74)
+
+    _, status = os.waitpid(pid, 0)
+    try:
+        assert os.waitstatus_to_exitcode(status)==73
+        assert not any(path.exists() for path, _ in paths)
+        if restart_server:
+            c.init(reader)
+        else:
+            c.finish_scan(reader, worker.inv.run, 'terminated', False)
+        c.clear_history(reader, scope=worker.inv.scope)
+        recovery, = [r for r in c.records(reader, 'primary', task) if r['reason']=='cleanup_recovery']
+        assert recovery['decision']=='interrupted' and not recovery['can_retry']
+        assert len(recovery['recovery_paths'])==2
+        entries = json.loads(Path(recovery['recovery_paths'][0]).read_text())
+        assert all(Path(entry['quarantined']).is_file() for entry in entries)
+        key, run = recovery['id'], recovery['run']
+        assert not c.select_action(reader, 'another-task', task, key, run, 'acknowledge-recovery')
+        assert not c.select_action(reader, 'primary', task, key, run, 'retry')
+        assert c.select_action(reader, 'primary', task, key, run, 'acknowledge-recovery')
+        assert all(r['reason']!='cleanup_recovery' for r in c.records(reader, 'primary', task))
+        assert all(Path(entry['quarantined']).is_file() for entry in entries)
+    finally:
+        reader.close()
+
 
 def test_imported_archive_is_grouped_without_granting_ownership(backup):
     run,root,db,t=backup

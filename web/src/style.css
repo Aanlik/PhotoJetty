@@ -1670,6 +1670,7 @@ button.app-confirm-danger:hover:not(:disabled) { background: #991b1b; }
   align-items: center;
   gap: 6px;
 }
+.coverage-cleanup-notice { margin: 0; color: #92400e; }
 .coverage-reasons {
   display: flex;
   flex-wrap: wrap;
@@ -2248,3 +2249,6 @@ button.app-confirm-danger:hover:not(:disabled) { background: #991b1b; }
 
 .cf-import {padding:14px 20px;background:var(--surface-subtle);border-top:1px solid var(--border)}
 .cf-import p {margin:4px 0 0;color:var(--ink-secondary)}
+
+.cf-recovery ul { margin: 4px 0 0; padding-left: 18px; }
+.cf-recovery code { overflow-wrap: anywhere; }
