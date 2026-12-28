@@ -733,26 +733,39 @@ class PhotosService(PhotoLibrary):
             )
         return candidates[0] if candidates else None
 
-    def _fetch_zone_ids(self, library_type: str) -> Sequence[Dict[str, Any]]:
+    def _fetch_zone_ids(self, library_type: str, diagnostic: dict | None = None) -> Sequence[Dict[str, Any]]:
         """IDs of the zones that exist: without deleted zones, and without entries that only
         carry an error (zones/list can return those next to the healthy ones)"""
         url = f"{self.get_service_endpoint(library_type)}/zones/list"
         request = self.session.post(url, data="{}", headers={"Content-type": "text/plain"})
+        if diagnostic is not None:
+            diagnostic["http_status"] = request.status_code
         response = request.json()
+        zones = response["zones"]
+        if diagnostic is not None:
+            diagnostic.update(status="ok", returned=len(zones),
+                              errors=sum("serverErrorCode" in zone for zone in zones),
+                              deleted=sum(bool(zone.get("deleted")) for zone in zones))
         return [
             zone["zoneID"]
-            for zone in response["zones"]
+            for zone in zones
             if not zone.get("deleted")
             and "serverErrorCode" not in zone
             and "zoneID" in zone
             and zone["zoneID"].get("zoneName")
         ]
 
-    def _fetch_libraries(self, library_type: str) -> Dict[str, PhotoLibrary]:
+    def _fetch_libraries(self, library_type: str, diagnostic: dict | None = None) -> Dict[str, PhotoLibrary]:
         try:
             libraries: Dict[str, PhotoLibrary] = {}
             service_endpoint = self.get_service_endpoint(library_type)
-            for zone_id in self._fetch_zone_ids(library_type):
+            zones = (self._fetch_zone_ids(library_type) if diagnostic is None
+                     else self._fetch_zone_ids(library_type, diagnostic))
+            if diagnostic is not None:
+                diagnostic.update(accepted=len(zones),
+                                  shared=sum(library_type == "shared" or z["zoneName"].startswith("SharedSync-")
+                                             for z in zones))
+            for zone_id in zones:
                 # by name: zones/list adds fields such as ownerRecordName that the default
                 # {"zoneName": "PrimarySync"} doesn't have
                 if library_type == "private" and zone_id["zoneName"] == self.zone_id["zoneName"]:
@@ -777,7 +790,17 @@ class PhotosService(PhotoLibrary):
                     check_indexing_state=self._eager_indexing,
                 )
         except Exception as e:
-            logger.error(f"library exception: {str(e)}")
+            if diagnostic is not None:
+                code = getattr(e, "code", None)
+                diagnostic["status"] = (
+                    "catalog_error" if "accepted" in diagnostic else
+                    "denied" if diagnostic.get("http_status") in (401, 403) or
+                    code in ("ACCESS_DENIED", "AUTHENTICATION_REQUIRED", "UNAUTHORIZED") else
+                    "shape_error" if isinstance(e, (KeyError, ValueError, TypeError, AttributeError)) else
+                    "request_error"
+                )
+            else:
+                logger.error(f"library exception: {str(e)}")
         return libraries
 
     def get_service_endpoint(self, library_type: str) -> str:

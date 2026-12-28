@@ -56,20 +56,33 @@ def dismiss_imports(db, scope, through):
         (*scope,through)).rowcount
 
 
+def task_settings(task):
+    return json.dumps(task.model_dump(exclude={'display_name'}), sort_keys=True)
+
+
+def retry_eligible(observation, settings):
+    return bool(observation.get("can_retry")) and observation.get("cleanup_settings") == settings
+
+
 def records(db, task_id, task, before=None, limit=21, *, imports=False):
     scope=(task_id,task.identity,destination(task))
     visibility="grouped=1 AND archived=0 AND decision='open'" if imports else f"grouped!=1 AND {VISIBLE}"
-    fields=('asset','version','path','expected','actual','reason','component','can_save','xmp','copy_path','detail','rule','can_retry')
+    fields=('asset','version','path','expected','actual','reason','component','can_save','xmp','copy_path','detail','rule')
     rows=db.execute(f"""SELECT id,last_run,keep,observation,decision,grouped FROM backup_conflict
                WHERE {visibility} AND task=? AND account=? AND destination=? AND id<? ORDER BY id DESC LIMIT ?""",
                (*scope,before if before is not None else 2**63-1,limit))
     result=[]
+    settings=task_settings(task)
     for key,run,keep,raw,decision,grouped in rows:
         obs=json.loads(raw)
+        if obs.get('can_retry'):
+            obs['stale_cleanup'] = not retry_eligible(obs, settings)
         if decision=='saved':
             source=Path(obs['path'])
             obs['copy_path']=str(source.with_name(f'PJ-copy-{key}{source.suffix}'))
         result.append(dict(can_dismiss=(imports or (decision=="keep" and grouped==0 and obs.get("reason")=="unverified" and bool(obs.get("actual")) and obs.get("actual")==obs.get("expected"))),id=key,run=run,keep=bool(keep),decision=decision,
+                           can_retry=decision=='open' and retry_eligible(obs,settings),
+                           stale_cleanup=decision=='open' and obs.get('stale_cleanup',False),
                            **{k:obs[k] for k in fields if k in obs}))
     return result
 
@@ -136,7 +149,7 @@ def _prune_incomplete_members(db, run):
 
 
 def begin_scan(db, task_id, task, run):
-    settings = json.dumps(task.model_dump(exclude={'display_name'}), sort_keys=True)
+    settings = task_settings(task)
     db.execute("""INSERT INTO inventory_scan(run,task,account,destination,settings,state)
                VALUES(?,?,?,?,?,'scanning')""", (run,task_id,task.identity,destination(task),settings))
     _prune_incomplete_members(db, run)
@@ -176,8 +189,7 @@ def select_action(db, task_id, task, key, run, choice, *, active_run=None):
     if row is None or row[1] in ('running','saved','changed','interrupted','verified'):
         return False
     obs = json.loads(row[0])
-    if choice=='retry' and (not obs.get('can_retry') or obs.get('cleanup_settings')!=json.dumps(
-            task.model_dump(exclude={'display_name'}),sort_keys=True)):
+    if choice=='retry' and not retry_eligible(obs,task_settings(task)):
         return False
     if choice=='save' and (not obs.get('can_save') or
                            obs.get('settings')!=json.dumps(task.model_dump(exclude={'display_name'}),sort_keys=True)):

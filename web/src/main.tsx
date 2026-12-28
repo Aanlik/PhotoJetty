@@ -107,7 +107,7 @@ type Run = {
     percent: number;
   } | null;
 };
-type ConflictRow = {can_dismiss?:boolean;id:number; run:string; keep:boolean; decision:"open"|"keep"|"save"|"running"|"retry"|"changed"|"saved"|"interrupted"|"verified"; can_save?:boolean; can_retry?:boolean; rule?:string; detail?:string; asset?:string; version?:string; component?:string; copy_path?:string; path:string; reason:string; expected:number|null; actual:number|null};
+type ConflictRow = {can_dismiss?:boolean;id:number; run:string; keep:boolean; decision:"open"|"keep"|"save"|"running"|"retry"|"changed"|"saved"|"interrupted"|"verified"; can_save?:boolean; can_retry?:boolean; stale_cleanup?:boolean; rule?:string; detail?:string; asset?:string; version?:string; component?:string; copy_path?:string; path:string; reason:string; expected:number|null; actual:number|null};
 type State = {
   lastVerified?: number | null;
   conflictCount?: number;
@@ -959,6 +959,7 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
       <div className="cf-content">
         <div className="cf-title"><strong>{c.path.split("/").filter(Boolean).pop()||c.path}</strong><span className={"cf-state state-"+c.decision}>{labels[c.decision]}</span></div>
         <p className="cf-reason">{reasons(c)}</p>
+        {c.stale_cleanup && <p className="cf-reason">这条记录来自旧任务设置，不能批准。请用当前设置运行备份，再处理新的复核记录。</p>}
         <details className="cf-info"><summary>查看文件详情</summary><dl><dt>本地路径</dt><dd>{c.path}</dd>
           {c.asset && <><dt>云端记录</dt><dd>{c.asset}{c.version && ` · ${c.version}`}</dd></>}
           {c.component && <><dt>组件</dt><dd>{c.component}</dd></>}{c.copy_path && <><dt>另存位置</dt><dd>{c.copy_path}</dd></>}</dl></details>

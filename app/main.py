@@ -884,7 +884,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     except ValueError:
                         return JSONResponse({'error': 'invalid_response'}, 502)
                 with runner.lock:
-                    cached = discovery_cache.set(task_obj.identity, found['libraries'], found['albums'])
+                    cached = discovery_cache.set(task_obj.identity, found['libraries'], found['albums'], found['diagnostics'])
                 return cached
             if op == 'events-stream':
                 return await event_stream(runner, data, lambda: admin.valid(token))

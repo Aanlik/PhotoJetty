@@ -17,6 +17,7 @@ async def run(url):
         version='two',taskName='其他任务',conflictCount=0,history=[],recent=[])}
     decisions=[]
     cleared=[]
+    clean_decisions={}
     async def api(route):
         op=route.request.url.rsplit('/',1)[1]
         data=route.request.post_data_json or {}
@@ -32,6 +33,13 @@ async def run(url):
             result=dict(rows=[dict(id=1 if second else 2,run='r',decision=decisions[-1] if decisions and not second else 'open',
                                    asset='record-B',version='rev-7',component='AssetVersionSize:original',reason='size',expected=5,actual=1,can_save=not second,
                                    path='/archive/test-5.JPG' if not second else '/archive/other.JPG')],more=not second)
+            if second:
+                result['rows'] += [
+                    dict(id=8,run='current',decision=clean_decisions.get(8,'open'),reason='cleanup',
+                         rule='按清单删除',detail='请确认此项清理对象',can_retry=True,path='/archive/listed.JPG'),
+                    dict(id=7,run='previous',decision='open',reason='cleanup',
+                         rule='按清单删除',detail='请确认此项清理对象',stale_cleanup=True,path='/archive/listed.JPG'),
+                ]
             if not second:
                 result['rows'] += [dict(id=4,run='r',decision='retry',asset='record-D',reason='cleanup',
                     rule='同步删除本地文件',detail='其他资产仍引用这份文件',path='/archive/IMG_4826.HEIC'),
@@ -46,7 +54,12 @@ async def run(url):
         elif op=='conflict-clear':
             cleared.append(data['task_id']);result={'cleared':0}
         elif op=='conflict-decision':
-            decisions.append(data['choice']); result={}
+            if data['id']==8:
+                assert data['run']=='current'
+                clean_decisions[8]=data['choice']
+            else:
+                decisions.append(data['choice'])
+            result={}
         elif op=='notice-list':
             result=dict(rows=[dict(id=7,kind='incomplete',delivery='local',occurred=100,resolved=False)],more=False,enabled=False)
         elif op=='notice-detail':
@@ -68,6 +81,15 @@ async def run(url):
         await section.get_by_role('button',name='下一页').click()
         await expect(section.get_by_text('other.JPG',exact=True)).to_be_visible()
         assert not await section.get_by_role('button',name='保留旧文件，下次另存一份').count()
+        stale=section.locator('.cf-row').filter(has_text='来自旧任务设置')
+        await expect(stale).to_be_visible()
+        assert not await stale.get_by_role('button',name='下次复核并按规则处理').count()
+        current=section.locator('.cf-row').filter(has_text='listed.JPG').filter(has_not_text='来自旧任务设置')
+        page.once('dialog',lambda dialog: dialog.accept())
+        await current.get_by_role('button',name='下次复核并按规则处理').click()
+        await expect(current.get_by_text('待复核',exact=True)).to_be_visible()
+        await current.get_by_role('button',name='撤回选择').click()
+        await expect(current.get_by_text('待处理',exact=True)).to_be_visible()
         await section.get_by_role('button',name='上一页').click()
         await expect(section.get_by_text('test-5.JPG',exact=True)).to_be_visible()
         await section.screenshot(path='/tmp/photojetty-conflict-view.png')

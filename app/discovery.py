@@ -7,6 +7,25 @@ import time
 from pathlib import Path
 
 
+def sanitize_diagnostics(value: object) -> dict:
+    """Never forward response text, URLs, zone identifiers or account data."""
+    if not isinstance(value, dict):
+        return {}
+    result = {}
+    for endpoint in ('private', 'shared'):
+        row = value.get(endpoint)
+        if not isinstance(row, dict):
+            continue
+        status = row.get('status')
+        if status not in ('ok','denied','shape_error','request_error','catalog_error'):
+            continue
+        result[endpoint] = {'status': status, **{
+            k: row[k] for k in ('returned','errors','deleted','accepted','shared','http_status')
+            if type(row.get(k)) is int and 0 <= row[k] <= 1_000_000
+        }}
+    return result
+
+
 class DiscoveryCache:
     """Caches sanitized library/album discovery results per account in runtime.db."""
 
@@ -35,9 +54,10 @@ class DiscoveryCache:
             'updated_at': int(row[0]),
             'libraries': payload.get('libraries', []),
             'albums': payload.get('albums', []),
+            'diagnostics': sanitize_diagnostics(payload.get('diagnostics')),
         }
 
-    def set(self, account_id: str, libraries: list[str], albums: list[dict]) -> dict:
+    def set(self, account_id: str, libraries: list[str], albums: list[dict], diagnostics: dict | None = None) -> dict:
         now = int(time.time())
         clean_libs = [x for x in libraries if isinstance(x, str) and x.strip() and x.isprintable() and not x.startswith('-')]
         clean_albums = []
@@ -54,12 +74,13 @@ class DiscoveryCache:
                         or key != key.strip() or not key.isprintable() or key.startswith('-')):
                     key = None
             clean_albums.append({'name': name, 'kind': kind, 'key': key})
-        payload = json.dumps({'libraries': clean_libs, 'albums': clean_albums}, ensure_ascii=False)
+        clean = {'libraries': clean_libs, 'albums': clean_albums, 'diagnostics': sanitize_diagnostics(diagnostics)}
+        payload = json.dumps(clean, ensure_ascii=False)
         self.db.execute(
             'INSERT OR REPLACE INTO discovery_cache(account_id, updated_at, payload_json) VALUES(?,?,?)',
             (account_id, now, payload),
         )
-        return {'updated_at': now, 'libraries': clean_libs, 'albums': clean_albums}
+        return {'updated_at': now, **clean}
 
 
 def parse_discovery_output(raw: bytes) -> dict:
@@ -76,7 +97,7 @@ def parse_discovery_output(raw: bytes) -> dict:
     albums = data.get('albums')
     if not isinstance(libraries, list) or not isinstance(albums, list):
         raise ValueError('invalid discovery payload')
-    return {'libraries': libraries, 'albums': albums}
+    return {'libraries': libraries, 'albums': albums, 'diagnostics': sanitize_diagnostics(data.get('diagnostics'))}
 
 
 def discover_account(task, session_dir: Path, *, timeout: int = 45) -> dict:

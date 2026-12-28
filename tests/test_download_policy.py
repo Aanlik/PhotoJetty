@@ -91,3 +91,45 @@ class IncompleteEvidenceTests(unittest.TestCase):
                     engine.execute(task,'backup',session,job,tmp)
                 self.assertEqual(stop.exception.status,status)
                 self.assertEqual(job.engine_summary['assets_downloaded'],2)
+
+
+class CleanupApprovalTests(unittest.TestCase):
+    def test_old_settings_are_explained_without_blocking_current_approval(self):
+        import sqlite3
+        from types import SimpleNamespace
+        from app import backup_conflicts as c
+        from icloudpd.photojetty_cleanup import Cleanup
+
+        task = Task.parse(dict(email='example@example.invalid', region='com',
+                               folder='Photos', videos=True, advanced={'delete_list':'list.txt'}))
+        edited = task.model_copy(update={'advanced':task.advanced.model_copy(
+            update={'delete_list_max':1})})
+        db = sqlite3.connect(':memory:', isolation_level=None)
+        self.addCleanup(db.close)
+        c.init(db)
+        scope = ('primary', task.identity, c.destination(task))
+
+        def review(config, run):
+            settings = c.begin_scan(db, 'primary', config, run)
+            cleanup = Cleanup(SimpleNamespace(db=db, run=run, scope=scope,
+                                              zone='zone', volume=[1,2,3], settings=settings), {})
+            self.assertFalse(cleanup.ticket('按清单删除', 'asset', 'rev', '/archive/photo.JPG',
+                                            require_choice=True))
+            db.execute('DROP TABLE cleanup_candidates')
+            c.finish_scan(db, run, 'completed', False)
+
+        review(task, 'before')
+        old, = c.records(db, 'primary', edited)
+        self.assertFalse(old['can_retry'])
+        self.assertTrue(old['stale_cleanup'])
+        self.assertFalse(c.select_action(db, 'primary', edited, old['id'], old['run'], 'retry'))
+
+        review(edited, 'after')
+        new, old = c.records(db, 'primary', edited)
+        self.assertTrue(new['can_retry'])
+        self.assertFalse(new['stale_cleanup'])
+        self.assertFalse(old['can_retry'])
+        self.assertTrue(c.select_action(db, 'primary', edited, new['id'], new['run'], 'retry'))
+        self.assertEqual(c.records(db, 'primary', edited)[0]['decision'], 'retry')
+        self.assertTrue(c.select_action(db, 'primary', edited, new['id'], new['run'], 'open'))
+        self.assertEqual(c.records(db, 'primary', edited)[0]['decision'], 'open')

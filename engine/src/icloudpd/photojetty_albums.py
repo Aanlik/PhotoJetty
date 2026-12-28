@@ -105,9 +105,11 @@ def discover(
             client = client_cls(domain, account, lambda: None, cookie_directory=tmp)
             try:
                 photos_service = client.photos
-                library_names = sorted(
-                    photos_service.private_libraries.keys() | photos_service.shared_libraries.keys()
-                )
+                # Same vendored enumeration as the engine, with count-only diagnostics.
+                diagnostics: dict[str, dict] = {"private": {}, "shared": {}}
+                private = photos_service._fetch_libraries("private", diagnostics["private"])
+                shared = photos_service._fetch_libraries("shared", diagnostics["shared"])
+                library_names = sorted(private.keys() | shared.keys())
                 photos_service.ensure_indexing_checked()
                 albums = catalog(photos_service)
             finally:
@@ -116,6 +118,7 @@ def discover(
             "version": 1,
             "status": "ok",
             "libraries": library_names,
+            "diagnostics": diagnostics,
             "albums": albums,
         }
     except Outcome as outcome:

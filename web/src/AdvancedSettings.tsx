@@ -1,7 +1,10 @@
 import { useState } from "react";
 import { AlertTriangle, RefreshCw, Sparkles } from "lucide-react";
 
+type DiscoveryProbe = { status: string; http_status?: number; returned?: number; errors?: number; deleted?: number; accepted?: number; shared?: number };
+
 export type DiscoveryInfo = {
+  diagnostics?: Partial<Record<"private" | "shared", DiscoveryProbe>>;
   updated_at: number;
   libraries: string[];
   albums: { name: string; kind: "system" | "user"; key: string | null }[];
@@ -411,6 +414,27 @@ export function AdvancedSettingsPanel({
               )}
             </div>
             {discoverError && <p className="inline-error">{discoverError}</p>}
+            {!!Object.keys(discovery?.diagnostics ?? {}).length && (
+              <details>
+                <summary>图库发现诊断（仅状态与数量）</summary>
+                <ul>
+                  {(["private", "shared"] as const).map(endpoint => {
+                    const probe = discovery?.diagnostics?.[endpoint];
+                    if (!probe) return null;
+                    const labels: Record<string, string> = {
+                      ok: "已读取", denied: "访问被拒绝", shape_error: "响应格式异常",
+                      request_error: "请求失败", catalog_error: "图库解析失败",
+                    };
+                    return <li key={endpoint}>{endpoint === "private" ? "私人图库接口" : "共享图库接口"}：
+                      {labels[probe.status] ?? "未知"}
+                      {probe.http_status !== undefined && `（HTTP ${probe.http_status}）`}
+                      {probe.returned !== undefined && `；返回 ${probe.returned}，错误条目 ${probe.errors ?? 0}，已删除 ${probe.deleted ?? 0}`}
+                      {probe.accepted !== undefined && `；可用 ${probe.accepted}，其中共享图库 ${probe.shared ?? 0}`}
+                    </li>;
+                  })}
+                </ul>
+              </details>
+            )}
 
             <div className="adv-grid-2">
               <label>
