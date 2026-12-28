@@ -116,6 +116,7 @@ desktop_applaunchname = {args.app_id}.Application
         shutil.copy2(HERE / 'native_boot.py', app_dir / 'native_boot.py')
         shutil.copy2(HERE / 'probe.py', app_dir / 'probe.py')
         shutil.copy2(HERE / 'runtime_path.sh', app_dir / 'runtime_path.sh')
+        shutil.copy2(HERE / 'prune_envs.py', app_dir / 'prune_envs.py')
         _write_exec(app_dir / 'sync.sh', (HERE / 'sync.sh').read_text())
         shutil.copytree(ui_out, app_dir / 'public')
 

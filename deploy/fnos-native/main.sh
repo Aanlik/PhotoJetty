@@ -11,13 +11,33 @@ fail() {
     exit 1
 }
 
-# A PID from a previous boot may now belong to a different service.
-ours() {
+# Identify the running interpreter from the process itself, not from the
+# currently installed payload's environment selection.
+running_python() {
     [[ "${1:-}" =~ ^[1-9][0-9]*$ ]] || return 1
-    local args
+    local uid args exe slot
+    uid=$(ps -p "$1" -o uid= 2>/dev/null) || return 1
+    [[ "${uid//[[:space:]]/}" == "$(id -u)" ]] || return 1
     args=$(ps -ww -p "$1" -o args= 2>/dev/null) || return 1
-    [[ "$args" == "$python -B $boot" || "$args" == "$python -B -m app.main --standalone --gateway-origin auto --allow-manual-backup --enable-scheduler --enable-smtp" ]]
+    local boot_args=" -B $boot"
+    local app_args=' -B -m app.main --standalone --gateway-origin auto --allow-manual-backup --enable-scheduler --enable-smtp'
+    case "$args" in
+        *"$boot_args") exe="${args%"$boot_args"}" ;;
+        *"$app_args") exe="${args%"$app_args"}" ;;
+        *) return 1 ;;
+    esac
+    case "$exe" in
+        "${TRIM_PKGVAR}/venv/bin/python") ;;
+        "${TRIM_PKGVAR}/python-envs/"*/bin/python)
+            slot="${exe#"${TRIM_PKGVAR}/python-envs/"}"
+            slot="${slot%/bin/python}"
+            [[ "$slot" =~ ^env\.[A-Za-z0-9]{8}$ ]] || return 1 ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$exe"
 }
+
+ours() { running_python "$1" >/dev/null; }
 
 ready() {
     "$python" -B "${TRIM_APPDEST}/probe.py" "${TRIM_APPDEST}/app.sock" "$1"
@@ -31,27 +51,26 @@ stop_pid() {
         ours "$child" || return 0
         sleep 0.5
     done
-    if ours "$child"; then kill -KILL "$child" 2>/dev/null || true; fi
+    if ! ours "$child"; then return 0; fi
+    kill -KILL "$child" 2>/dev/null || return 1
+    for _ in {1..20}; do
+        ours "$child" || return 0
+        sleep 0.5
+    done
+    return 1
 }
-
-case "${1:-}" in
-    start|stop|status) ;;
-    *) exit 1 ;;
-esac
-if ! python=$(bash "${TRIM_APPDEST}/runtime_path.sh"); then
-    if [[ "$1" == status ]]; then exit 3; fi
-    fail '缺少应用 Python 环境，请重新安装或更新应用。'
-fi
 
 pid=
 if [[ -r "$pidfile" ]]; then pid=$(cat "$pidfile"); fi
 case "${1:-}" in
     status) if ours "$pid"; then exit 0; else exit 3; fi ;;
     start)
-        if ours "$pid"; then
+        if python=$(running_python "$pid"); then
             if ready "$pid"; then exit 0; fi
             fail '进程存在但网关尚未就绪，请检查 info.log 后重新启动。'
         fi
+        python=$(bash "${TRIM_APPDEST}/runtime_path.sh") ||
+            fail '缺少应用 Python 环境，请重新安装或更新应用。'
         [[ -x "$python" ]] || fail '缺少应用虚拟环境，请修复 Python 3.12 依赖并重新配置应用。'
         "$python" -B "$boot" >> "$log" 2>&1 &
         pid=$!
@@ -61,12 +80,12 @@ case "${1:-}" in
             if ready "$pid"; then exit 0; fi
             sleep 0.5
         done
-        stop_pid "$pid"
+        stop_pid "$pid" || fail '未能停止 PhotoJetty；已保留进程记录。'
         rm -f "$pidfile"
         fail '服务未能通过网关就绪检查，请查看应用 info.log 并检查运行时及目录权限。'
         ;;
     stop)
-        stop_pid "$pid"
+        stop_pid "$pid" || fail '未能停止 PhotoJetty；已保留进程记录。'
         # Engines run in separate sessions. Reap orphans after a forced service stop.
         if command -v pkill >/dev/null 2>&1; then
             # Restrict orphan cleanup to engines using this installation's private sessions.

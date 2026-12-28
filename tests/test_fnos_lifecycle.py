@@ -43,6 +43,8 @@ class FnOSLifecycle(unittest.TestCase):
         for val in ('', '0', '-1', str(os.getpid())):
             (self.var / 'app.pid').write_text(val)
             self.assertEqual(self.run_script('main.sh', 'status'), 3)
+        self.assertEqual(self.run_script('main.sh', 'stop'), 0)
+        self.assertFalse((self.var / 'app.pid').exists())
 
     def test_never_ready_is_failure_and_terminates_own_child(self):
         old = self.var / '.previous-venv'
@@ -71,6 +73,37 @@ class FnOSLifecycle(unittest.TestCase):
             self.assertTrue(self.python.is_file())
         finally:
             self.run_script('main.sh','stop')
+
+    def test_stop_tracks_running_environment_when_selection_changes(self):
+        marker = self.app / '.pj-python-env'
+        pidfile = self.var / 'app.pid'
+        second = self.var / 'python-envs/env.test0002/bin/python'
+        second.parent.mkdir(parents=True)
+        second.symlink_to(sys.executable)
+        (self.app/'probe.py').write_text('import sys; sys.exit(0)')
+        (self.app/'native_boot.py').write_text('import time; time.sleep(60)')
+        for changed in (None, 'env.test0002\n'):
+            with self.subTest(changed=changed):
+                marker.write_text('env.test0001\n')
+                self.assertEqual(self.run_script('main.sh','start'), 0)
+                pid = int(pidfile.read_text())
+                try:
+                    if changed is None:
+                        marker.unlink()
+                    else:
+                        marker.write_text(changed)
+                    self.assertEqual(self.run_script('main.sh','status'), 0)
+                    self.assertEqual(self.run_script('main.sh','start'), 0)
+                    self.assertEqual(int(pidfile.read_text()), pid)
+                    self.assertEqual(self.run_script('main.sh','stop'), 0)
+                    self.assertFalse(pidfile.exists())
+                    self.assertEqual(self.run_script('main.sh','status'), 3)
+                    ps = subprocess.run(['ps','-p',str(pid),'-o','stat='],
+                                        capture_output=True, text=True)
+                    self.assertTrue(ps.returncode != 0 or ps.stdout.strip().startswith('Z'))
+                finally:
+                    marker.write_text('env.test0001\n')
+                    self.run_script('main.sh','stop')
 
     def test_grant_failure_blocks_active_and_future_jobs_until_success(self):
         self.state.mkdir(mode=0o700)
