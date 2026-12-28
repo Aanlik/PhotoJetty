@@ -1,5 +1,6 @@
 """Durable observations and revocable, next-backup-only repair decisions."""
 import json
+import time
 from pathlib import Path
 
 
@@ -23,7 +24,15 @@ def observe(db, task_id, task, run_id, observations):
                    (task_id, task.identity, destination(task), json.dumps(observation, sort_keys=True), run_id))
 
 
-VISIBLE = "(archived=0 OR decision NOT IN ('changed','verified','saved'))"
+HISTORY = "archived=0 AND decision IN ('changed','verified','saved')"
+QUEUED = "archived=0 AND decision='verify'"
+VISIBLE = "archived=0 AND grouped!=1 AND decision NOT IN ('changed','verified','saved','verify')"
+
+
+def count_view(db, task_id, task, visibility):
+    return db.execute(f"""SELECT count(*) FROM backup_conflict WHERE {visibility}
+                      AND task=? AND account=? AND destination=?""",
+                      (task_id,task.identity,destination(task))).fetchone()[0]
 
 
 def clear_history(db, *, scope=None, run=None):
@@ -38,9 +47,24 @@ def clear_history(db, *, scope=None, run=None):
     return db.execute(query,args).rowcount
 
 
+def prune_history(db, max_age_days, *, active_run=None):
+    cutoff = int(time.time()) - max_age_days * 86400
+    expired = """finished_at < ? AND last_run IS NOT ? AND decision IN ('changed','verified','saved')"""
+    args = (cutoff, active_run)
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        # A completed destructive operation remains spent after its display log expires.
+        db.execute(f"""INSERT OR IGNORE INTO cleanup_completed_gate
+            SELECT task,account,destination,json_extract(observation,'$.gate') FROM backup_conflict
+            WHERE {expired} AND decision='verified' AND json_extract(observation,'$.gate') IS NOT NULL""", args)
+        db.execute(f"UPDATE backup_conflict SET archived=1 WHERE {expired} AND archived=0", args)
+        # Keep the row-ID high water mark: IDs also name previously saved copies.
+        return db.execute(f"""DELETE FROM backup_conflict WHERE {expired}
+            AND id < (SELECT max(id) FROM backup_conflict)""",args).rowcount
+
+
 def count(db, task_id, task):
-    return db.execute(f"""SELECT count(*) FROM backup_conflict WHERE grouped!=1 AND {VISIBLE} AND task=? AND account=? AND destination=?""",
-                      (task_id,task.identity,destination(task))).fetchone()[0]
+    return count_view(db, task_id, task, VISIBLE)
 
 
 def pending_imports(db, task_id, task):
@@ -70,9 +94,33 @@ def retry_eligible(observation, settings):
     return bool(observation.get("can_retry")) and observation.get("cleanup_settings") == settings
 
 
-def records(db, task_id, task, before=None, limit=21, *, imports=False):
+def verification_eligible(observation, settings):
+    return (observation.get('reason')=='unverified' and observation.get('stamp')
+            and all(observation.get(k) for k in ('zone','asset','master','version','resource'))
+            and bool(observation.get('actual')) and observation['actual']==observation.get('expected')
+            and observation.get('settings')==settings)
+
+
+def verification_candidates(db, scope, settings, through=2**63-1):
+    return [key for key,raw in db.execute("""SELECT id,observation FROM backup_conflict
+        WHERE (task,account,destination)=(?,?,?) AND archived=0 AND id<=?
+        AND (decision='open' OR decision='mismatch'
+            AND json_extract(observation,'$.component') LIKE 'LivePhotoVersionSize:%'
+            AND lower(json_extract(observation,'$.path')) LIKE '%.mov')
+        AND json_extract(observation,'$.reason')='unverified'
+        ORDER BY id""",(*scope,through)) if verification_eligible(json.loads(raw),settings)]
+
+
+def queue_verification(db, scope, ids, active_run):
+    db.executemany("""UPDATE backup_conflict SET decision='verify',keep=0,grouped=0,
+        excluded_run=COALESCE(?,(SELECT run FROM inventory_scan WHERE task=? AND state='scanning'
+        ORDER BY rowid DESC LIMIT 1))
+        WHERE id=?""",((active_run,scope[0],key) for key in ids))
+
+
+def records(db, task_id, task, before=None, limit=21, *, imports=False, history=False, queued=False):
     scope=(task_id,task.identity,destination(task))
-    visibility="grouped=1 AND archived=0 AND decision='open'" if imports else f"grouped!=1 AND {VISIBLE}"
+    visibility="grouped=1 AND archived=0 AND decision='open'" if imports else HISTORY if history else QUEUED if queued else VISIBLE
     fields=('asset','version','path','expected','actual','reason','component','can_save','xmp','copy_path','detail','rule')
     rows=db.execute(f"""SELECT id,last_run,keep,observation,decision,grouped FROM backup_conflict
                WHERE {visibility} AND task=? AND account=? AND destination=? AND id<? ORDER BY id DESC LIMIT ?""",
@@ -86,7 +134,8 @@ def records(db, task_id, task, before=None, limit=21, *, imports=False):
         if decision=='saved':
             source=Path(obs['path'])
             obs['copy_path']=str(source.with_name(f'PJ-copy-{key}{source.suffix}'))
-        result.append(dict(can_dismiss=(imports or (decision=="keep" and grouped==0 and obs.get("reason")=="unverified" and bool(obs.get("actual")) and obs.get("actual")==obs.get("expected"))),id=key,run=run,keep=bool(keep),decision=decision,
+        result.append(dict(can_verify=decision in ('open','keep','mismatch') and verification_eligible(obs,settings),
+                           can_dismiss=(imports or (decision=="keep" and grouped==0 and obs.get("reason")=="unverified" and bool(obs.get("actual")) and obs.get("actual")==obs.get("expected"))),id=key,run=run,keep=bool(keep),decision=decision,
                            can_retry=decision=='open' and retry_eligible(obs,settings),
                            stale_cleanup=decision=='open' and obs.get('stale_cleanup',False),
                            **{k:obs[k] for k in fields if k in obs}))
@@ -110,7 +159,25 @@ def setup_inventory(db):
         db.execute("ALTER TABLE backup_conflict ADD COLUMN claim TEXT")
     if 'excluded_run' not in columns:
         db.execute("ALTER TABLE backup_conflict ADD COLUMN excluded_run TEXT")
+    if 'finished_at' not in columns:
+        db.execute("ALTER TABLE backup_conflict ADD COLUMN finished_at INTEGER")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
+            db.execute("""UPDATE backup_conflict SET finished_at=(
+                SELECT started FROM runs WHERE id=backup_conflict.last_run)
+                WHERE decision IN ('changed','verified','saved')""")
     db.executescript("""
+        CREATE TABLE IF NOT EXISTS cleanup_completed_gate(
+            task TEXT, account TEXT, destination TEXT, gate TEXT,
+            PRIMARY KEY(task,account,destination,gate));
+        CREATE INDEX IF NOT EXISTS conflict_finished ON backup_conflict(finished_at) WHERE finished_at IS NOT NULL;
+        CREATE TRIGGER IF NOT EXISTS conflict_finish_clock AFTER UPDATE OF decision ON backup_conflict
+        WHEN NEW.decision != OLD.decision
+        BEGIN
+            UPDATE backup_conflict SET finished_at=CASE WHEN NEW.decision IN ('changed','verified','saved')
+                THEN unixepoch() ELSE NULL END WHERE id=NEW.id;
+        END;
+        UPDATE backup_conflict SET finished_at=unixepoch()
+        WHERE finished_at IS NULL AND decision IN ('changed','verified','saved');
         CREATE TABLE IF NOT EXISTS cleanup_absence(identity TEXT PRIMARY KEY, run TEXT);
         CREATE TABLE IF NOT EXISTS cleanup_request(identity TEXT PRIMARY KEY, state TEXT);
         CREATE TABLE IF NOT EXISTS inventory_scan(
@@ -124,6 +191,9 @@ def setup_inventory(db):
         CREATE TABLE IF NOT EXISTS inventory_reference(
             task TEXT, account TEXT, destination TEXT, resource TEXT, path TEXT, stamp TEXT,
             verified INTEGER NOT NULL, last_run TEXT,
+            PRIMARY KEY(task,account,destination,resource,path));
+        CREATE TABLE IF NOT EXISTS inventory_mov_equivalence(
+            task TEXT, account TEXT, destination TEXT, resource TEXT, path TEXT, stamp TEXT,
             PRIMARY KEY(task,account,destination,resource,path));
         CREATE INDEX IF NOT EXISTS conflict_group ON backup_conflict(task,account,destination,grouped,decision);
         CREATE INDEX IF NOT EXISTS grouped_path ON backup_conflict(json_extract(observation,'$.path')) WHERE grouped=1;
@@ -187,7 +257,7 @@ def select_action(db, task_id, task, key, run, choice, *, active_run=None):
             json_extract(observation,'$.reason')='unverified' AND json_extract(observation,'$.actual')>0
             AND json_extract(observation,'$.actual')=json_extract(observation,'$.expected')))""",
             (key,run,task_id,task.identity,destination(task))).rowcount==1
-    if choice not in ('open','keep','save','retry'):
+    if choice not in ('open','keep','save','retry','verify'):
         return False
     row = db.execute("""SELECT observation, decision FROM backup_conflict WHERE NOT (grouped=1 AND archived=1) AND id=? AND last_run=?
                      AND task=? AND account=? AND destination=?""",
@@ -195,6 +265,9 @@ def select_action(db, task_id, task, key, run, choice, *, active_run=None):
     if row is None or row[1] in ('running','saved','changed','interrupted','verified'):
         return False
     obs = json.loads(row[0])
+    if choice=='verify' and (row[1] not in ('open','keep','mismatch')
+                             or not verification_eligible(obs,task_settings(task))):
+        return False
     if choice=='retry' and not retry_eligible(obs,task_settings(task)):
         return False
     if choice=='save' and (not obs.get('can_save') or

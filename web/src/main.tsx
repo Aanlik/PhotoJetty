@@ -72,7 +72,8 @@ const stages: Record<string, string> = {
   service: "服务异常",
   limited: "请求受限",
   empty: "样本无新增，原因未知",
-  incomplete: "部分文件不完整",
+  incomplete: "备份有未完成项",
+  pending_verification: "已有资产待核验",
   running: "进行中",
   password: "等待密码",
   code: "等待验证码",
@@ -108,11 +109,13 @@ type Run = {
     percent: number;
   } | null;
 };
-type ConflictRow = {can_dismiss?:boolean;id:number; run:string; keep:boolean; decision:"open"|"keep"|"save"|"running"|"retry"|"changed"|"saved"|"interrupted"|"verified"; can_save?:boolean; can_retry?:boolean; stale_cleanup?:boolean; rule?:string; detail?:string; asset?:string; version?:string; component?:string; copy_path?:string; path:string; reason:string; expected:number|null; actual:number|null};
+type ConflictRow = {can_dismiss?:boolean;id:number; run:string; keep:boolean; decision:"open"|"keep"|"save"|"verify"|"mismatch"|"running"|"retry"|"changed"|"saved"|"interrupted"|"verified"; can_save?:boolean; can_verify?:boolean; can_retry?:boolean; stale_cleanup?:boolean; rule?:string; detail?:string; asset?:string; version?:string; component?:string; copy_path?:string; path:string; reason:string; expected:number|null; actual:number|null};
 type State = {
   lastVerified?: number | null;
   conflictCount?: number;
   pendingImports?: number;
+  conflictHistory?: number;
+  queuedVerification?: number;
   id?: string;
   others?: Record<
     string,
@@ -122,6 +125,8 @@ type State = {
       | "quarantineProblem"
       | "lastVerified"
       | "pendingImports"
+      | "conflictHistory"
+      | "queuedVerification"
       | "conflictCount"
       | "recent"
       | "version"
@@ -901,24 +906,26 @@ function currentNoticeTarget(state: State, target: { id: string; version: string
 
 type AccountNotice = { version: string; event: number; expired?: boolean };
 
-function ConflictList({taskId,version,count,latest,center=false,title="",email="",pendingImports=0,imports=false,onChange}:{taskId:string;version:string;count:number;latest:string;center?:boolean;title?:string;email?:string;pendingImports?:number;imports?:boolean;onChange?:()=>void}) {
+function ConflictList({taskId,version,count,latest,center=false,title="",email="",pendingImports=0,historyCount=0,queuedCount=0,imports=false,history=false,queued=false,onChange}:{taskId:string;version:string;count:number;latest:string;center?:boolean;title?:string;email?:string;pendingImports?:number;historyCount?:number;queuedCount?:number;imports?:boolean;history?:boolean;queued?:boolean;onChange?:()=>void}) {
   const confirm = useConfirm();
   const [open,setOpen]=useState(center),[pages,setPages]=useState<(number|null)[]>([null]);
   const [rows,setRows]=useState<ConflictRow[]>([]),[more,setMore]=useState(false);
   const [busy,setBusy]=useState(false),[message,setMessage]=useState(""),[refresh,reload]=useState(0);
   const [picked,pick]=useState<number[]>([]);
+  const [verifyAll,setVerifyAll]=useState<{count:number;through:number}|null>(null);
   const before=pages[pages.length-1];
   useEffect(()=>{
     if (!open) return;
     let current=true;
-    setBusy(true); pick([]); setMessage(""); setRows([]); setMore(false);
-    api("conflict-list",{task_id:taskId,version,before,...(imports?{imports:true}:{})}).then(result=>{
-      if(current){setRows(result.rows);setMore(result.more);}
+    setBusy(true); pick([]); setMessage(""); setRows([]); setMore(false); setVerifyAll(null);
+    api("conflict-list",{task_id:taskId,version,before,...(imports?{imports:true}:history?{history:true}:queued?{queued:true}:{})}).then(result=>{
+      if(current){setRows(result.rows);setMore(result.more);setVerifyAll(result.verify_all??null);}
     }).catch(()=>{if(current)setMessage("无法读取异常记录，请重新展开后再试。");})
       .finally(()=>{if(current)setBusy(false);});
     return ()=>{current=false;};
-  },[taskId,version,open,before,refresh,count,latest,imports]);
+  },[taskId,version,open,before,refresh,count,latest,imports,history,queued]);
   async function decide(row:ConflictRow,choice:string){
+    if(choice==="verify" && !await confirm("下次备份会读取云端原件并逐字节比对。一致才登记；不会覆盖本地文件。登记后，文件受该任务的清理规则约束。", { action: "下次核验" })) return;
     if(choice==="retry" && !await confirm(`下次备份将重新核对「${row.rule}」：${row.path}。核对通过后会执行该规则，继续吗？`, { action: "重新核对", danger: true })) return;
     setBusy(true);
     try {
@@ -928,42 +935,54 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
   }
   const chosen=rows.filter(row=>picked.includes(row.id));
   async function apply(choice:string){
+    if(choice==="verify" && !await confirm(`下次备份会逐字节核验选中的 ${chosen.length} 项。一致才登记，不另存或覆盖；登记后适用该任务的清理规则。`, { action: "下次核验" })) return;
+    if(choice==="verify-all" && (!verifyAll || !await confirm(`下次备份将读取此任务可批量核验的 ${verifyAll.count} 项云端原件，逐字节比对。实况 MOV 仅忽略容器创建和修改时间；仅时间不同的副本不会获得清理资格。不会覆盖原文件。`, { action: "排队核验" }))) return;
     if(choice==="retry" && !await confirm(`下次备份将重新核对选中的 ${chosen.length} 项，并执行符合条件的删除或隔离规则，继续吗？`, { action: "重新核对", danger: true })) return;
     if(choice==="dismiss" && !await confirm(`隐藏此任务当前的 ${count} 条待核验提示？不会删除照片。文件、云端版本或归属发生变化时会重新提示。`, { action: "隐藏提示" })) return;
     if(choice==="clear" && !await confirm("只清空此任务已结束的冲突日志？待处理项和待执行选择会保留，不删除照片。", { action: "清空冲突日志", danger: true })) return;
     setBusy(true);
     try {
-      if(choice==="dismiss") await api("dismiss-imports",{task_id:taskId,version,through:rows[0].id,count});
+      if(choice==="verify-all") await api("conflict-verify-all",{task_id:taskId,version,...verifyAll});
+      else if(choice==="dismiss") await api("dismiss-imports",{task_id:taskId,version,through:rows[0].id,count});
       else if(choice==="clear") await api("conflict-clear",{task_id:taskId,version});
       else await api("conflict-batch",{task_id:taskId,version,choice,items:chosen.map(({id,run,decision})=>({id,run,decision}))});
       if(choice==="clear")setPages([null]);
       reload(x=>x+1); onChange?.();
     } catch {setMessage("操作未完成。请刷新后核对记录。");setBusy(false);}
   }
-  const labels:Record<ConflictRow["decision"],string>={open:"待处理",keep:"已保留",save:"待另存",retry:"待复核",running:"执行中",changed:"条件已变化",saved:"已另存",verified:"已核实",interrupted:"待核查"};
-  const reasons=(c:ConflictRow)=>c.reason==="cleanup" ? `${c.rule}：${c.detail}` :
+  const labels:Record<ConflictRow["decision"],string>={open:"待处理",keep:"已保留",save:"待另存",verify:"待核验原件",mismatch:"内容不同",retry:"待复核",running:"执行中",changed:"条件已变化",saved:"已另存",verified:"已核实",interrupted:"待核查"};
+  const reasons=(c:ConflictRow)=>c.decision==="changed" ? "旧观察已失效，不代表当前有冲突。" :
+    c.decision==="verified" ? "已完成核对。" :
+    c.decision==="interrupted" && c.reason==="unverified" ? "核验或另存未完成，原文件已保留。下次备份会重新检查现状。" :
+    c.decision==="mismatch" ? "本地与 iCloud 原件内容不同，已保留本地文件。" : c.reason==="cleanup" ? `${c.rule}：${c.detail}` :
     c.reason==="size" ? `大小不一致：本地 ${c.actual} 字节，云端 ${c.expected} 字节。` :
     c.reason==="transfer" ? "下载未完成，下次备份会重试。" : c.reason==="xmp" ? "未能生成 XMP。" :
     c.reason==="xmp_preserved" ? "现有 XMP 与本次元数据不同，原文件已保留。" : "无法确认本地文件属于这条云端记录。";
   const body=<>
     {message && <div className="cf-message" role="status">{message} <button onClick={()=>reload(n=>n+1)}>重新读取</button></div>}
     {imports && before===null && rows.length>0 && <button disabled={busy} onClick={()=>apply("dismiss")}>隐藏全部 {count} 条待核验提示</button>}
+    {center && verifyAll && <div className="cf-tools">
+      <button disabled={busy} onClick={()=>apply("verify-all")}>核验全部 {verifyAll.count} 项</button>
+      <span className="cf-count">包含可核验的待处理文件和报「内容不同」的实况 MOV</span>
+    </div>}
+    {center && queuedCount>0 && <div className="cf-import"><ConflictList queued onChange={onChange} taskId={taskId} version={version} count={queuedCount} latest={latest}/></div>}
     {center && pendingImports>0 && <div className="cf-import"><ConflictList imports onChange={onChange} taskId={taskId} version={version} count={pendingImports} latest={latest}/></div>}
     {busy && !rows.length && <div className="cf-empty">正在读取记录…</div>}
     {!busy && !message && !rows.length && !(center && pendingImports) && <div className="cf-empty"><CheckCircle2 size={20}/>当前没有备份异常记录。</div>}
-    {center && !!rows.length && <div className={"cf-tools"+(chosen.length?" has-picks":"")}>
+    {(center || imports) && !!rows.length && <div className={"cf-tools"+(chosen.length?" has-picks":"")}>
       <button className="cf-select" type="button" disabled={busy} onClick={()=>pick(picked.length===rows.length?[]:rows.map(r=>r.id))}>
         <span className={"cf-check"+(chosen.length?" filled":"")} aria-hidden="true">{chosen.length?"✓":""}</span>{picked.length===rows.length?"取消全选":"全选本页"}</button>
       {!!chosen.length && <><span className="cf-count">已选 {chosen.length} 项</span>
-        {chosen.every(c=>c.decision==="open") && <button disabled={busy} onClick={()=>apply("keep")}>批量保留</button>}
+        {chosen.every(c=>c.can_verify) && <button disabled={busy} onClick={()=>apply("verify")}>批量核验并接纳</button>}
+        {!imports && chosen.every(c=>c.decision==="open") && <button disabled={busy} onClick={()=>apply("keep")}>批量保留</button>}
         {chosen.every(c=>c.decision==="open"&&c.can_save) && <button disabled={busy} onClick={()=>apply("save")}>批量另存</button>}
         {chosen.every(c=>c.decision==="open"&&c.can_retry) && <button disabled={busy} onClick={()=>apply("retry")}>批量复核清理</button>}
-        {chosen.every(c=>["save","keep","retry"].includes(c.decision)) && <button disabled={busy} onClick={()=>apply("open")}>批量撤回</button>}
-        {!chosen.every(c=>c.decision==="open") && !chosen.every(c=>["save","keep","retry"].includes(c.decision)) && <span className="cf-count">请选择相同状态的记录</span>}
+        {chosen.every(c=>["save","keep","retry","verify"].includes(c.decision)) && <button disabled={busy} onClick={()=>apply("open")}>批量撤回</button>}
+        {!chosen.every(c=>c.can_verify || c.decision==="open") && !chosen.every(c=>["save","keep","retry","verify"].includes(c.decision)) && <span className="cf-count">请选择相同状态的记录</span>}
       </>}
     </div>}
     {rows.map(c=><div className={"cf-row"+(picked.includes(c.id)?" picked":"")} key={c.id}>
-      {center && <input type="checkbox" className="cf-box" aria-label={`选择记录 ${c.id}`} checked={picked.includes(c.id)} disabled={busy} onChange={e=>pick(e.target.checked?[...picked,c.id]:picked.filter(i=>i!==c.id))}/>}
+      {(center || imports) && <input type="checkbox" className="cf-box" aria-label={`选择记录 ${c.id}`} checked={picked.includes(c.id)} disabled={busy} onChange={e=>pick(e.target.checked?[...picked,c.id]:picked.filter(i=>i!==c.id))}/>}
       <div className="cf-content">
         <div className="cf-title"><strong>{c.path.split("/").filter(Boolean).pop()||c.path}</strong><span className={"cf-state state-"+c.decision}>{labels[c.decision]}</span></div>
         <p className="cf-reason">{reasons(c)}</p>
@@ -974,21 +993,23 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
         <div className="cf-actions">
           {(imports || c.can_dismiss) && <button disabled={busy} onClick={()=>decide(c,"dismiss")}>保留文件，隐藏提示</button>}
           {!imports && c.decision==="open" && <button disabled={busy} onClick={()=>decide(c,"keep")}>保留，下次复查</button>}
-          {c.decision==="open" && c.can_save && <button disabled={busy} onClick={()=>decide(c,"save")}>保留旧文件，下次另存一份</button>}
+          {c.can_verify && <button disabled={busy} onClick={()=>decide(c,"verify")}>下次核验并接纳</button>}
+          {["open","mismatch"].includes(c.decision) && c.can_save && <button disabled={busy} onClick={()=>decide(c,"save")}>保留旧文件，下次另存一份</button>}
           {c.decision==="open" && c.can_retry && <button disabled={busy} onClick={()=>decide(c,"retry")}>下次复核并按规则处理</button>}
-          {["save","keep","retry"].includes(c.decision) && <button disabled={busy} onClick={()=>decide(c,"open")}>撤回选择</button>}
+          {["save","keep","retry","verify"].includes(c.decision) && <button disabled={busy} onClick={()=>decide(c,"open")}>撤回选择</button>}
         </div>
       </div>
     </div>)}
+    {center && historyCount>0 && <div className="cf-import"><ConflictList history taskId={taskId} version={version} count={historyCount} latest={latest}/></div>}
     {(pages.length>1||more) && <div className="cf-pages"><span>第 {pages.length} 页</span><div>
       {pages.length>1 && <button disabled={busy} onClick={()=>setPages(p=>p.slice(0,-1))}>上一页</button>}
       {more && <button disabled={busy||!rows.length} onClick={()=>setPages(p=>[...p,rows[rows.length-1].id])}>下一页</button>}</div></div>}
   </>;
   if(center) return <div className="cf-panel"><div className="cf-task"><span className="cf-task-icon"><FolderOpen size={21}/></span>
-    <div className="cf-task-name"><h2>{title}<span>{count}</span></h2><small>{email}</small></div>
-    <button className="cf-clear" disabled={busy||!count} onClick={()=>apply("clear")}><Trash2 size={15}/>清空已结束日志</button></div>{body}</div>;
+    <div className="cf-task-name"><h2>{title}<span>{count} 条活跃异常</span></h2><small>{email}</small></div>
+    <button className="cf-clear" disabled={busy||!historyCount} onClick={()=>apply("clear")}><Trash2 size={15}/>清空已结束日志</button></div>{body}</div>;
   return <details className="cf-account" open={open} onToggle={e=>{if(e.target===e.currentTarget)setOpen(e.currentTarget.open)}}>
-      <summary>已有文件待核验 · {count} 项</summary><p>这些文件已保留，不必逐项处理。同名、同大小不能证明归属；不会据此覆盖或删除。</p>{body}</details>;
+      <summary>{history?"已结束日志":queued?"已排队，下次备份核验":"已有文件待核验"} · {count} 项</summary>{imports && <p>这些文件已保留，不必逐项处理。同名、同大小不能证明归属；不会据此覆盖或删除。</p>}{body}</details>;
 
 }
 
@@ -2128,6 +2149,8 @@ function App() {
                                   `上次新下载 ${last.summary.downloaded}`,
                                   `跳过 ${last.summary.skipped}`,
                                 ];
+                          if (last.summary.pending_import) parts.push(`待核验 ${last.summary.pending_import}`);
+                          if (last.summary.failed_assets) parts.push(`失败 ${last.summary.failed_assets}`);
                           if (last.summary.duration_sec > 0) {
                             parts.push(
                               last.summary.duration_sec < 60
@@ -2163,6 +2186,8 @@ function App() {
                                   </span>
                                 ) : resumable ? (
                                   <span className="pill warn">可继续备份</span>
+                                ) : last?.stage === "pending_verification" || last?.stage === "incomplete" ? (
+                                  <span className={`pill ${last.stage === "incomplete" ? "bad" : "warn"}`}>{stages[last.stage]}</span>
                                 ) : last?.summary ? (
                                   <span className={`pill ${last.summary.scope === "full" || last.summary.scope === "baseline" ? "ok" : last.summary.scope === "partial" ? "warn" : "bad"}`}>
                                     {last.summary.scope_label}
@@ -2356,7 +2381,9 @@ function App() {
                               <div className="recent-compact-left">
                                 <strong>{runTitle(r.action, r.scheduled)}</strong>
                                 <span className="recent-compact-task">{tInfo?.label || r.account || ""}</span>
-                                {r.summary && (
+                                {r.stage === "pending_verification" || r.stage === "incomplete" ? (
+                                  <span className={`pill ${r.stage === "incomplete" ? "bad" : "warn"}`}>{stages[r.stage]}</span>
+                                ) : r.summary && (
                                   <span className={`pill ${r.summary.scope === "full" || r.summary.scope === "baseline" ? "ok" : r.summary.scope === "partial" ? "warn" : "bad"}`}>
                                     {r.summary.scope === "baseline" ? "基线" : r.summary.scope === "full" ? "全量" : r.summary.scope === "partial" ? "局部" : "未完成"}
                                   </span>
@@ -2866,14 +2893,14 @@ function App() {
           {page === 4 && (() => {
             const tasks=Object.entries({primary:raw!,...raw?.others}).filter(([,item])=>item.task);
             const shown=tasks.filter(([key])=>!conflictFilter||key===conflictFilter);
-            const visible=shown.filter(([,item])=>!!conflictFilter||!!item.conflictCount||!!item.pendingImports);
+            const visible=shown.filter(([,item])=>!!conflictFilter||!!item.conflictCount||!!item.pendingImports||!!item.conflictHistory||!!item.queuedVerification);
             return <div className="conflict-center">
               <div className="cf-bar"><div><h2>异常记录</h2><p>未处理的文件会保留，其他文件继续备份。</p></div>
                 <label className="cf-filter"><SlidersHorizontal size={16}/><select aria-label="按任务筛选" value={conflictFilter} onChange={e=>setConflictFilter(e.target.value)}>
                   <option value="">全部任务</option>{tasks.map(([key,item])=><option key={key} value={key}>{item.taskName||item.taskAlias} · {item.task!.email}</option>)}</select></label></div>
               {!visible.length && <div className="cf-panel cf-empty"><CheckCircle2 size={21}/>当前没有备份异常记录。</div>}
               {visible.map(([key,item])=><ConflictList onChange={()=>refreshState(n=>n+1)} key={key} center taskId={key} title={item.taskName||item.taskAlias||item.task!.folder}
-                email={item.task!.email} pendingImports={item.pendingImports} count={item.conflictCount??0} version={item.version} latest={item.recent?.[0]?.id+":"+item.recent?.[0]?.stage}/>)}</div>;
+                email={item.task!.email} pendingImports={item.pendingImports} historyCount={item.conflictHistory} queuedCount={item.queuedVerification} count={item.conflictCount??0} version={item.version} latest={item.recent?.[0]?.id+":"+item.recent?.[0]?.stage}/>)}</div>;
           })()}
           {page === 3 && alertView && storagePanel}
           {page === 2 && (() => {

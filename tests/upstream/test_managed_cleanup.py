@@ -222,3 +222,102 @@ def test_dismiss_import_is_durable_without_accepting_file(backup,method):
     summary,delete=run([a,b],{})
     assert summary['assets_failed']==1 and c.records(db,'primary',t)[0]['decision']=='open'
     delete.assert_not_called()
+
+
+@pytest.mark.parametrize('data,result',[(b'photo','verified'),(b'other','mismatch')])
+def test_verify_existing_compares_bytes_without_republishing(backup,data,result):
+    run,root,db,task=backup
+    a,b=assets()
+    original=root/'first.JPG'
+    original.write_bytes(data)
+    stat=original.stat()
+    run([a,b],{},xmp=False)
+    row,=c.records(db,'primary',task,imports=True)
+    assert row['can_verify']
+    if result=='verified':
+        scope=('primary',task.identity,c.destination(task))
+        ids=c.verification_candidates(db,scope,c.task_settings(task))
+        assert ids==[row['id']]
+        c.queue_verification(db,scope,ids,None)
+    else:
+        assert c.select_action(db,'primary',task,row['id'],row['run'],'verify')
+    summary,remove=run([a,b],{},xmp=False)
+    remove.assert_not_called()
+    assert summary['assets_existing']==(2 if result=='verified' else 1)
+    assert summary['assets_downloaded']==0
+    assert original.read_bytes()==data
+    after=original.stat()
+    assert (after.st_ino,after.st_ctime_ns)==(stat.st_ino,stat.st_ctime_ns)
+    assert not list(root.glob('PJ-copy-*'))
+    observed,=c.records(db,'primary',task,history=result=='verified')
+    assert observed['decision']==result
+    assert db.execute('SELECT verified FROM inventory_reference WHERE path=?',(str(original),)).fetchone()[0]==(result=='verified')
+    if result=='verified':
+        assert c.clear_history(db,scope=('primary',task.identity,c.destination(task)))==1
+        assert not c.records(db,'primary',task)
+        summary,_=run([a,b],{},xmp=False)
+        assert summary['assets_existing']==2
+
+
+def test_verify_existing_rejects_replacement_after_approval(backup,media_writer):
+    run,root,db,task=backup
+    a,b=assets()
+    original=root/'first.JPG'
+    original.write_bytes(b'photo')
+    run([a,b],{},xmp=False)
+    row,=c.records(db,'primary',task,imports=True)
+    assert c.select_action(db,'primary',task,row['id'],row['run'],'verify')
+    original.write_bytes(b'other')
+    media_writer.reset_mock()
+    run([a,b],{},xmp=False)
+    media_writer.assert_not_called()
+    assert original.read_bytes()==b'other'
+    assert not db.execute('SELECT 1 FROM inventory_reference WHERE path=? AND verified=1',(str(original),)).fetchone()
+
+
+def test_expired_cleanup_history_does_not_replay_spent_gate(backup):
+    from icloudpd.photojetty_cleanup import Cleanup
+    run,root,db,t=backup
+    inv=SimpleNamespace(db=db,run='current',scope=('primary','account','dest'),zone='z',volume=[],settings={})
+    worker=Cleanup(inv,{})
+    path=root/'first.JPG'
+    assert not worker.ticket('rule','asset','rev',path,require_choice=True)
+    db.execute("UPDATE backup_conflict SET decision='retry'")
+    permit=worker.ticket('rule','asset','rev',path)
+    assert worker.claim_ticket(permit)
+    worker.finish_ticket(permit)
+    db.execute("UPDATE backup_conflict SET finished_at=1")
+    inv.run='new'
+    c.prune_history(db,1)
+    assert not worker.ticket('rule','asset','rev',path)
+    assert db.execute("SELECT count(*) FROM cleanup_completed_gate").fetchone()[0]==1
+
+def test_legacy_rows_do_not_inflate_active_conflicts_or_block_batch_verification(backup):
+    run,root,db,t=backup
+    a,b=assets()
+    (root/'first.JPG').write_bytes(b'photo')
+    (root/'second.JPG').write_bytes(b'photo')
+    run([a,b],{},xmp=False)
+    db.execute("UPDATE backup_conflict SET grouped=0,decision='keep',keep=1")
+    for _ in range(2):
+        summary,_=run([a,b],{},xmp=True)
+        assert summary['listing_complete'] and summary['assets_failed']==0
+        assert summary['assets_pending_import']==2
+        assert c.count(db,'primary',t)==0
+        assert len(c.records(db,'primary',t,history=True))==2
+    # Return to the original exact observation; do not replay the old keep decision.
+    summary,_=run([a,b],{},xmp=False)
+    assert summary['assets_pending_import']==2 and c.count(db,'primary',t)==0
+    scope=('primary',t.identity,c.destination(t))
+    ids=c.verification_candidates(db,scope,c.task_settings(t))
+    assert len(ids)==2
+    c.queue_verification(db,scope,ids,'5')
+    assert c.pending_imports(db,'primary',t)==c.count(db,'primary',t)==0
+    assert len(c.records(db,'primary',t,queued=True))==2
+    summary,_=run([a,b],{},xmp=False)
+    assert summary['assets_pending_import']==2 and summary['assets_failed']==0
+    summary,delete=run([a,b],{},xmp=False)
+    assert summary['assets_pending_import']==summary['assets_failed']==0
+    assert summary['assets_existing']==2 and summary['assets_downloaded']==0
+    assert not c.records(db,'primary',t,queued=True)
+    delete.assert_not_called()

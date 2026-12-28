@@ -90,13 +90,13 @@ def test_versioned_save_as_at_download_point(tmp_path,monkeypatch,media_writer,c
         result=run('two')
         if change:
             assert result['assets_failed']==1
-            original=next(r for r in conflicts.records(db,'primary',task) if r['id']==record['id'])
+            original=next(r for r in conflicts.records(db,'primary',task,history=change in ('local','version','zone')) if r['id']==record['id'])
             assert original['decision']==('changed' if change in ('local','version','zone') else 'interrupted')
             assert copy.read_bytes()==b'user' if change=='racing_destination' else not copy.exists()
             assert suspect.read_bytes()==(b'?' if change=='local' else b'!')
             return
         assert result['assets_downloaded']==1
-        assert conflicts.records(db,'primary',task)[0]['decision']=='saved'
+        assert conflicts.records(db,'primary',task,history=True)[0]['decision']=='saved'
         assert run('three')['assets_existing']==1
         assert initial.read_bytes()==b'old' and suspect.read_bytes()==b'!'
         assert (root/f"PJ-copy-{record['id']}.JPG").read_bytes()==b'photo'

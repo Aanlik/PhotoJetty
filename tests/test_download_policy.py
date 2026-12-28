@@ -44,6 +44,34 @@ class ConflictTests(unittest.TestCase):
             self.assertEqual([r['keep'] for r in c.records(db,'primary',task)], [False,True])
 
 
+    def test_bulk_includes_actionable_ungrouped_components(self):
+        import sqlite3
+        from app import backup_conflicts as c
+        task = Task.parse(dict(email='example@example.com', region='com', videos=True, folder='Photos'))
+        with sqlite3.connect(':memory:') as db:
+            c.init(db)
+            settings = c.task_settings(task)
+            pairs = [
+                ('photo.HEIC','AssetVersionSize:original','open',5),
+                ('photo.MOV','LivePhotoVersionSize:original','open',5),
+                ('retry.MOV','LivePhotoVersionSize:original','mismatch',5),
+                ('wrong-size.MOV','LivePhotoVersionSize:original','open',3),
+                ('other.HEIC','AssetVersionSize:original','mismatch',5),
+                ('kept.MOV','LivePhotoVersionSize:original','keep',5),
+            ]
+            for i,(path,component,decision,actual) in enumerate(pairs,1):
+                c.observe(db,'primary',task,'old',[dict(path=path,component=component,zone={'z':1},
+                    asset='a',master='m',version='v',resource='r',reason='unverified',
+                    expected=5,actual=actual,stamp=[1],settings=settings)])
+                db.execute('UPDATE backup_conflict SET decision=? WHERE id=?',(decision,i))
+            scope=('primary',task.identity,c.destination(task))
+            ids=c.verification_candidates(db,scope,settings)
+            self.assertEqual(ids,[1,2,3])
+            c.queue_verification(db,scope,ids,'current')
+            self.assertEqual(db.execute("SELECT id,excluded_run FROM backup_conflict WHERE decision='verify'").fetchall(),
+                             [(1,'current'),(2,'current'),(3,'current')])
+
+
 class InventoryHistoryTests(unittest.TestCase):
     def test_compaction_and_bounded_pages(self):
         import json, sqlite3
@@ -73,6 +101,17 @@ class InventoryHistoryTests(unittest.TestCase):
 
 
 class IncompleteEvidenceTests(unittest.TestCase):
+    def test_complete_listing_distinguishes_pending_assets_from_failed_assets(self):
+        from app.runner import build_run_summary
+        task=Task.parse(dict(email='test@example.invalid',region='com',videos=True,folder='archive'))
+        for stage,failed,listing,scope in [('incomplete',2,True,'full'),
+                                          ('pending_verification',0,True,'full'),
+                                          ('incomplete',2,False,'incomplete')]:
+            result=build_run_summary(task,'backup',stage,{},10,20,engine_summary=dict(
+                listing_complete=listing,assets_pending_import=2032,assets_failed=failed,assets_scanned=2034))
+            self.assertEqual((result['scope'],result['completed_traversal'],result['pending_import'],result['failed_assets']),
+                             (scope,listing,2032,failed))
+
     def test_nonzero_preserves_partial_evidence_without_masking_other_errors(self):
         import json,tempfile
         from unittest import mock
@@ -134,3 +173,21 @@ class CleanupApprovalTests(unittest.TestCase):
         self.assertEqual(c.records(db, 'primary', edited)[0]['decision'], 'retry')
         self.assertTrue(c.select_action(db, 'primary', edited, new['id'], new['run'], 'open'))
         self.assertEqual(c.records(db, 'primary', edited)[0]['decision'], 'open')
+
+
+class ConflictRetentionTests(unittest.TestCase):
+    def test_prune_only_terminal_history_and_keep_current_evidence(self):
+        import sqlite3, time
+        from app import backup_conflicts as c
+        with sqlite3.connect(':memory:',isolation_level=None) as db:
+            c.init(db)
+            for key,decision,run in [(1,'verified','old'),(2,'saved','active'),(3,'retry','old'),
+                                     (4,'keep','old'),(5,'open','old'),(6,'verify','old'),
+                                     (7,'changed','new'),(8,'verified','old')]:
+                db.execute("INSERT INTO backup_conflict(id,task,account,destination,observation,last_run,decision,finished_at) VALUES(?, 'primary','a','d',?,?,?,?)",
+                           (key,str(key),run,decision,int(time.time()) if key==7 else 1))
+            db.execute("INSERT INTO inventory_reference VALUES('primary','a','d','{}','p','[]',1,'old')")
+            assert c.prune_history(db,1,active_run='active')==1
+            assert db.execute("SELECT id,archived FROM backup_conflict ORDER BY id").fetchall()==[
+                (2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,1)]
+            assert db.execute("SELECT verified FROM inventory_reference").fetchone()==(1,)

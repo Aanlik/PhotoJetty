@@ -10,7 +10,7 @@ from playwright.async_api import async_playwright,expect
 async def run(url):
     state=dict(login=True,initialized=True,storage=True,manual=True,linked=True,version='one',appVersion='1.5.3',taskName='家庭相册',
                task=dict(email='example@example.invalid',region='com',folder='Photos',videos=True),
-               archiveLabel='/archive',archiveRoots={},schedulerEnabled=True,conflictCount=4,pendingImports=1200,
+               archiveLabel='/archive',archiveRoots={},schedulerEnabled=True,conflictCount=2,pendingImports=1200,conflictHistory=1,queuedVerification=0,
                schedule=dict(rule=dict(mode='interval',hours=6),manual_paused=True,auth='verified',
                              timezone='UTC',pending=False,next=None),others={},history=[],recent=[],active=None)
     state['others']={'b'*32:dict(task=dict(email='other@example.invalid',folder='B',region='com',videos=True),
@@ -18,13 +18,20 @@ async def run(url):
     decisions=[]
     cleared=[]
     clean_decisions={}
+    queued=[]
     async def api(route):
         op=route.request.url.rsplit('/',1)[1]
         data=route.request.post_data_json or {}
         if op=='state': result=state
         elif op=='conflict-list':
+            if data.get('history'):
+                await route.fulfill(json={'rows':[dict(id=3,run='r',decision='saved',reason='xmp_preserved',path='/archive/海边日落.JPG.xmp')], 'more':False})
+                return
+            if data.get('queued'):
+                await route.fulfill(json={'rows':[dict(id=99,run='r',decision='verify',reason='unverified',path='/archive/旧图库.JPG')], 'more':False})
+                return
             if data.get('imports'):
-                await route.fulfill(json={'rows':[dict(id=99,run='r',decision='open',reason='unverified',path='/archive/旧图库.JPG')],'more':False})
+                await route.fulfill(json={'rows':[dict(id=99,run='r',decision='open',reason='unverified',can_verify=True,path='/archive/旧图库.JPG')],'more':False})
                 return
             if data['task_id']!='primary':
                 await route.fulfill(json={'rows':[],'more':False})
@@ -33,6 +40,8 @@ async def run(url):
             result=dict(rows=[dict(id=1 if second else 2,run='r',decision=decisions[-1] if decisions and not second else 'open',
                                    asset='record-B',version='rev-7',component='AssetVersionSize:original',reason='size',expected=5,actual=1,can_save=not second,
                                    path='/archive/test-5.JPG' if not second else '/archive/other.JPG')],more=not second)
+            if not second and data['task_id']=='primary' and not queued:
+                result['verify_all']=dict(count=1200,through=99)
             if second:
                 result['rows'] += [
                     dict(id=8,run='current',decision=clean_decisions.get(8,'open'),reason='cleanup',
@@ -42,8 +51,12 @@ async def run(url):
                 ]
             if not second:
                 result['rows'] += [dict(id=4,run='r',decision='retry',asset='record-D',reason='cleanup',
-                    rule='同步删除本地文件',detail='其他资产仍引用这份文件',path='/archive/IMG_4826.HEIC'),
-                    dict(id=3,run='r',decision='saved',asset='record-C',reason='xmp_preserved',path='/archive/海边日落.JPG.xmp')]
+                    rule='同步删除本地文件',detail='其他资产仍引用这份文件',path='/archive/IMG_4826.HEIC')]
+        elif op=='conflict-verify-all':
+            assert data==dict(task_id='primary',version='one',count=1200,through=99)
+            queued.append(data['count'])
+            state.update(pendingImports=0,queuedVerification=1200)
+            result=dict(updated=1200)
         elif op=='dismiss-imports':
             assert data==dict(task_id='primary',version='one',through=99,count=1200)
             state['pendingImports']=0
@@ -52,7 +65,7 @@ async def run(url):
             assert data['task_id']=='primary' and data['items']==[dict(id=2,run='r',decision='open')]
             decisions.append(data['choice']);result={'updated':1}
         elif op=='conflict-clear':
-            cleared.append(data['task_id']);result={'cleared':0}
+            cleared.append(data['task_id']);state['conflictHistory']=0;result={'cleared':1}
         elif op=='conflict-decision':
             if data['id']==8:
                 assert data['run']=='current'
@@ -105,9 +118,20 @@ async def run(url):
         group=page.get_by_text('已有文件待核验 · 1200 项',exact=True)
         await group.click()
         await expect(page.get_by_text('旧图库.JPG',exact=True)).to_be_visible()
-        await group.click()
+        await expect(page.get_by_role('button',name='下次核验并接纳')).to_be_visible()
+        await section.screenshot(path='/tmp/photojetty-conflict-verification.png')
+        await section.get_by_role('button',name='核验全部 1200 项').click()
+        await page.get_by_role('dialog').get_by_role('button',name='排队核验',exact=True).click()
+        await expect(section.get_by_role('button',name='核验全部 1200 项')).to_have_count(0)
+        assert queued==[1200]
+        await expect(group).to_have_count(0)
+        await expect(section.get_by_text('已排队，下次备份核验 · 1200 项')).to_be_visible()
+        await expect(section.get_by_text('2 条活跃异常')).to_be_visible()
+        await expect(section.get_by_text('海边日落.JPG.xmp',exact=True)).not_to_be_visible()
+        await section.get_by_text('已结束日志 · 1 项').click()
+        await expect(section.get_by_text('海边日落.JPG.xmp',exact=True)).to_be_visible()
         await page.get_by_role('button',name='全选本页').click()
-        await expect(page.get_by_text('已选 3 项')).to_be_visible()
+        await expect(page.get_by_text('已选 2 项')).to_be_visible()
         await page.get_by_role('button',name='取消全选').click()
         await page.get_by_label('选择记录 2',exact=True).check()
         await page.get_by_role('button',name='批量保留').click()
@@ -117,6 +141,7 @@ async def run(url):
         await expect(page.get_by_role('button',name='全选本页')).to_be_enabled()
         assert cleared==['primary'] and decisions[-1]=='keep'
         await page.screenshot(path='/tmp/photojetty-conflict-center.png')
+        state.update(pendingImports=1200,queuedVerification=0)
         mobile=await browser.new_page(viewport={'width':390,'height':844})
         await mobile.route('**/api/**',api)
         await mobile.goto(url)
@@ -126,7 +151,7 @@ async def run(url):
         await mobile.screenshot(path='/tmp/photojetty-accounts-mobile.png')
         await mobile.get_by_role('button',name='冲突处理',exact=True).click()
         await mobile.get_by_label('按任务筛选').select_option('primary')
-        await expect(mobile.get_by_text('海边日落.JPG.xmp',exact=True)).to_be_visible()
+        await expect(mobile.get_by_text('2 条活跃异常')).to_be_visible()
         assert await mobile.locator('.shell > aside').evaluate('(el)=>el.offsetHeight<110')
         assert await mobile.locator('nav button, .cf-panel').evaluate_all('(els)=>els.every(el=>el.getBoundingClientRect().left>=0&&el.getBoundingClientRect().right<=innerWidth)')
         await mobile.screenshot(path='/tmp/photojetty-conflict-mobile.png')

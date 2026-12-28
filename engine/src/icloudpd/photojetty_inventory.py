@@ -8,6 +8,8 @@ import logging
 import sqlite3
 import stat
 
+from icloudpd.photojetty_mov import timestamp_fields
+
 active = ContextVar("photojetty_inventory", default=None)
 published = ContextVar("photojetty_published", default=None)
 
@@ -19,6 +21,10 @@ def stamp(path):
         return None
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         return None
+    return file_proof(info)
+
+
+def file_proof(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
@@ -61,7 +67,7 @@ class Inventory:
         self.task, self.account, self.destination, self.settings = row
         self.db.execute("UPDATE inventory_scan SET zone=? WHERE run=?",(encode(self.zone),self.run))
         self.db.execute("""UPDATE backup_conflict SET decision='changed',keep=0
-                WHERE task=? AND account=? AND decision IN ('open','keep','save')
+                WHERE task=? AND account=? AND decision IN ('open','keep','save','verify','mismatch')
                 AND json_extract(observation,'$.settings') IS NOT NULL
                 AND (destination!=? OR json_extract(observation,'$.settings')!=?
                      OR json_extract(observation,'$.zone')!=json(?))""",
@@ -121,9 +127,14 @@ class Inventory:
     def trusted(self, resource, path):
         if not all(resource[k] for k in ('zone','asset','master','resource','expected')):
             return None
-        for p,s in self.db.execute("""SELECT path,stamp FROM inventory_reference WHERE task=? AND account=?
-                AND destination=? AND resource=? AND verified=1 ORDER BY path=? DESC""",
-                (*self.scope,encode(resource),path)):
+        lookup = """SELECT path,stamp,1 AS exact FROM inventory_reference WHERE
+            (task,account,destination,resource)=(?,?,?,?) AND verified=1"""
+        args = (*self.scope,encode(resource))
+        if not self.metadata_only:
+            lookup += """ UNION ALL SELECT path,stamp,0 FROM inventory_mov_equivalence
+                WHERE (task,account,destination,resource)=(?,?,?,?)"""
+            args += args
+        for p,s,exact in self.db.execute("SELECT * FROM ("+lookup+") ORDER BY exact DESC,path=? DESC", (*args,path)):
             absolute=Path(p)
             if (not any(absolute.is_relative_to(root) for root in self.roots)
                     or absolute.parent.resolve()!=absolute.parent
@@ -131,8 +142,60 @@ class Inventory:
                 continue
             sig=stamp(p)
             if sig and encode(sig)==s:
-                return p,sig
+                return p,sig,bool(exact)
         return None
+
+    def compare_existing(self, parent_fd, name, proof, download_into, *, live_mov=False):
+        """Compare the exact enumerated cloud component without writing a local copy."""
+        different = timestamp_only = False
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent_fd)
+        with os.fdopen(fd, 'rb') as source:
+            if file_proof(os.fstat(source.fileno())) != proof:
+                return 'changed'
+
+            fields = iter(timestamp_fields(source, proof[2]) if live_mov else ())
+            field = next(fields, None)
+
+            def sink(size, request):
+                nonlocal different, timestamp_only, field
+                if size != proof[2]:
+                    return 0
+                with request(0) as response:
+                    content_range = response.headers.get('Content-Range')
+                    if response.status_code not in (200, 206) or (
+                        (content_range or response.status_code == 206)
+                        and content_range != f'bytes 0-{size-1}/{size}'
+                    ):
+                        return 0
+                    count = 0
+                    for chunk in response.iter_content(65536):
+                        start = count
+                        count += len(chunk)
+                        if count > size:
+                            return 0
+                        local = source.read(len(chunk))
+                        if local != chunk and not different:
+                            segment = 0
+                            while field and field[0] < count:
+                                left, right = field
+                                if right > start:
+                                    boundary = max(0, left-start)
+                                    if local[segment:boundary] != chunk[segment:boundary]:
+                                        different = True
+                                    segment = min(count, right)-start
+                                if right > count:
+                                    break
+                                field = next(fields, None)
+                            if local[segment:] != chunk[segment:]:
+                                different = True
+                            timestamp_only = True
+                    return count
+
+            if not download_into(sink):
+                return 'open'
+            if file_proof(os.fstat(source.fileno())) != proof:
+                return 'changed'
+            return 'mismatch' if different else 'equivalent' if timestamp_only else 'verified'
 
     def candidate(self, resource, path, eligible, download_into, *, xmp_requested=False):
         """Return actual destination, whether already verified, and any outstanding conflict."""
@@ -142,8 +205,9 @@ class Inventory:
         root=next((r for r in self.roots if Path(path).is_relative_to(r)),None)
         parent=Path(path).parent
         # Reject links in ancestry; the host authorizes the configured target roots separately.
-        eligible=bool(eligible and root and parent.resolve()==parent and sig and expected and
-                      all(resource[k] for k in ('zone','asset','master','version','resource')))
+        valid_candidate=bool(root and parent.resolve()==parent and sig and expected and
+                             all(resource[k] for k in ('zone','asset','master','version','resource')))
+        eligible=bool(eligible and valid_candidate)
         obs=dict(**resource,path=path,actual=sig[2] if sig else None,stamp=sig,
                  reason='size' if sig and sig[2]!=expected else 'unverified',
                  can_save=eligible, xmp='unverified' if xmp_requested else 'not_requested',
@@ -153,15 +217,15 @@ class Inventory:
             self.db.execute('BEGIN IMMEDIATE')
             # A changed version, path or inode invalidates that decision; never redirect it.
             self.db.execute("""UPDATE backup_conflict SET decision='changed',keep=0
-                    WHERE task=? AND account=? AND destination=? AND decision IN ('open','keep','save')
+                    WHERE task=? AND account=? AND destination=? AND decision IN ('open','keep','save','verify','mismatch')
                     AND json_extract(observation,'$.asset')=? AND json_extract(observation,'$.component')=?
                     AND json_extract(observation,'$.zone')=json_extract(?,'$.zone') AND observation!=?
                     AND json_extract(observation,'$.reason') IN ('size','unverified')""",
                     (*self.scope,resource['asset'],resource['component'],encoded,encoded))
             known=self.trusted(resource,path)
             if known:
-                selected, proof = known
-                self.record(resource,selected,proof,True)
+                selected, proof, exact = known
+                self.record(resource,selected,proof,exact,created=False)
                 return selected,True,None
             if sig is None and not os.path.lexists(path):
                 self.record(resource,path,None,False)
@@ -182,9 +246,14 @@ class Inventory:
                      SET last_run=excluded.last_run""",(*self.scope,encoded,self.run))
             key,decision,excluded_run,grouped=self.db.execute("""SELECT id,decision,excluded_run,grouped FROM backup_conflict WHERE task=?
                       AND account=? AND destination=? AND observation=?""",(*self.scope,encoded)).fetchone()
+            if decision == 'changed':
+                # Evidence may recur after a settings change. Reopen it without restoring any grant.
+                self.db.execute("""UPDATE backup_conflict SET decision='open',archived=0,grouped=0,
+                    excluded_run=NULL WHERE id=?""", (key,))
+                decision, excluded_run, grouped = 'open', None, 0
             group=bool(clean_candidate and not disputed and grouped!=-1 and decision=='open')
             self.db.execute("UPDATE backup_conflict SET grouped=?,archived=CASE WHEN grouped=1 AND NOT ? THEN 0 ELSE archived END WHERE id=?",(-1 if disputed or grouped==-1 else group,group,key))
-            if group:
+            if group or (decision=='verify' and excluded_run==self.run and valid_candidate and sig[2]==expected):
                 return path,False,dict(obs,reason='pending_import')
             dest=parent/('PJ-copy-'+str(key)+Path(path).suffix)
             if decision in ('interrupted','saved'):
@@ -193,7 +262,10 @@ class Inventory:
                 state='interrupted' if os.path.lexists(dest) else 'open'
                 self.db.execute("UPDATE backup_conflict SET decision=? WHERE id=?", (state,key))
                 return path,False,obs
-            if decision!='save' or excluded_run==self.run or not eligible:
+            if (excluded_run==self.run or not (
+                (decision=='save' and eligible)
+                or (decision=='verify' and valid_candidate and sig[2]==expected)
+            )):
                 return path,False,obs
             self.db.execute("UPDATE backup_conflict SET decision='running',claim=? WHERE id=?", (self.run,key))
         # The private staging file is downloaded using this enumerated photo and version.
@@ -207,8 +279,29 @@ class Inventory:
 
                 self.guard()
                 if not unchanged():
-                    state='changed'
+                    state='interrupted'
                     return path,False,obs
+                if decision=='verify':
+                    result=self.compare_existing(fd,Path(path).name,sig,download_into,
+                        live_mov=resource['component'].startswith('LivePhotoVersionSize:') and Path(path).suffix.lower()=='.mov')
+                    self.guard()
+                    if not unchanged():
+                        state='interrupted'
+                        return path,False,obs
+                    if result not in ('verified','equivalent'):
+                        state="interrupted" if result=="changed" else result
+                        return path,False,obs
+                    with self.db:
+                        self.db.execute('BEGIN IMMEDIATE')
+                        self.record(resource,path,sig,result=='verified',created=False)
+                        if result == 'equivalent':
+                            # Persist backup equivalence separately: cleanup reads only exact proofs.
+                            self.db.execute("INSERT OR REPLACE INTO inventory_mov_equivalence VALUES(?,?,?,?,?,?)",
+                                            (*self.scope,encode(resource),path,encode(sig)))
+                        self.db.execute("UPDATE backup_conflict SET decision='verified',claim=NULL WHERE id=? AND claim=?",
+                                        (key,self.run))
+                    state='verified'
+                    return path,True,None
                 from icloudpd.photojetty_stage import staging
                 from icloudpd.download import _publish_no_overwrite
                 with staging(parent,'.pj-save-','media.partial') as scratch:
@@ -232,7 +325,7 @@ class Inventory:
                             return path,False,obs
                         self.guard()
                         if not unchanged():
-                            state='changed'
+                            state='interrupted'
                             return path,False,obs
                         info=os.fstat(stage.fileno())
                         if info.st_size!=expected or not os.path.samestat(info,os.stat(temp,follow_symlinks=False)):
@@ -255,7 +348,7 @@ class Inventory:
         except OSError:
             return path,False,obs
         finally:
-            if state!='saved':
+            if state not in ('saved','verified'):
                 self.db.execute("UPDATE backup_conflict SET decision=?,claim=NULL WHERE id=? AND claim=?",
                                 (state,key,self.run))
 

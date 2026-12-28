@@ -36,7 +36,9 @@ class Cleanup:
         key=encode([rule,asset,rev,str(path),inv.zone,inv.volume,inv.settings,evidence])
         row=self.db.execute("""SELECT id,decision,excluded_run FROM backup_conflict
             WHERE (task,account,destination)=(?,?,?) AND json_extract(observation,'$.gate')=?""",(*inv.scope,key)).fetchone()
-        if row and row[1]=='verified':
+        if (row and row[1]=='verified') or self.db.execute("""
+            SELECT 1 FROM cleanup_completed_gate WHERE (task,account,destination,gate)=(?,?,?,?)
+            """,(*inv.scope,key)).fetchone():
             return False
         if row and row[1]=='retry' and row[2]!=inv.run and not detail:
             return row[0]

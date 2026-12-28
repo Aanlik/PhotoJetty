@@ -396,6 +396,8 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                 if snap.task:
                     desc['pendingImports'] = backup_conflicts.pending_imports(runner.db,plan.task_id,snap.task)
                     desc['conflictCount'] = backup_conflicts.count(runner.db,plan.task_id,snap.task)
+                    desc['conflictHistory'] = backup_conflicts.count_view(runner.db,plan.task_id,snap.task,backup_conflicts.HISTORY)
+                    desc['queuedVerification'] = backup_conflicts.count_view(runner.db,plan.task_id,snap.task,backup_conflicts.QUEUED)
                     desc['discovery'] = discovery_cache.get(snap.task.identity)
                 else:
                     desc['discovery'] = None
@@ -444,7 +446,9 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
         try:
             data = await req.json()
             if op=='conflict-list':
-                if (not isinstance(data,dict) or set(data)-{'imports'}!={'task_id','version','before'} or type(data.get('imports',False)) is not bool
+                if (not isinstance(data,dict) or set(data)-{'imports','history','queued'}!={'task_id','version','before'}
+                        or any(type(data.get(k,False)) is not bool for k in ('imports','history','queued'))
+                        or sum(data.get(k,False) for k in ('imports','history','queued')) > 1
                         or not all(isinstance(data[k],str) for k in ('task_id','version'))
                         or (data['before'] is not None and
                             (type(data['before']) is not int or not 0<data['before']<2**63))):
@@ -453,10 +457,16 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     snap=catalog.lookup(data['task_id']).config.read()
                     if not snap.task or snap.version!=data['version']:
                         raise Conflict
-                    page=backup_conflicts.records(runner.db,data['task_id'],snap.task,data['before'],imports=data.get('imports',False))
-                    return dict(rows=page[:20],more=len(page)>20)
-            if op in ('conflict-batch','conflict-clear','dismiss-imports'):
-                fields={'task_id','version'} | ({'items','choice'} if op=='conflict-batch' else {'through','count'} if op=='dismiss-imports' else set())
+                    page=backup_conflicts.records(runner.db,data['task_id'],snap.task,data['before'],imports=data.get('imports',False), history=data.get('history',False), queued=data.get('queued',False))
+                    result=dict(rows=page[:20],more=len(page)>20)
+                    if data['before'] is None and not any(data.get(k) for k in ('imports','history','queued')):
+                        scope=(data['task_id'],snap.task.identity,backup_conflicts.destination(snap.task))
+                        candidates=backup_conflicts.verification_candidates(runner.db,scope,backup_conflicts.task_settings(snap.task))
+                        if candidates:
+                            result['verify_all']=dict(count=len(candidates),through=candidates[-1])
+                    return result
+            if op in ('conflict-batch','conflict-clear','dismiss-imports','conflict-verify-all'):
+                fields={'task_id','version'} | ({'items','choice'} if op=='conflict-batch' else {'through','count'} if op in ('dismiss-imports','conflict-verify-all') else set())
                 if not isinstance(data,dict) or set(data)!=fields or not all(isinstance(data[k],str) for k in ('task_id','version')):
                     raise ValueError
                 with runner.lock, runner.db:
@@ -466,6 +476,14 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     runner.db.execute('BEGIN IMMEDIATE')
                     task=snap.task
                     scope=(data['task_id'],task.identity,backup_conflicts.destination(task))
+                    if op=='conflict-verify-all':
+                        if any(type(data[k]) is not int or not 0<data[k]<2**63 for k in ('through','count')):
+                            raise ValueError
+                        candidates=backup_conflicts.verification_candidates(runner.db,scope,backup_conflicts.task_settings(task),data['through'])
+                        if len(candidates)!=data['count'] or candidates[-1]!=data['through']:
+                            raise Conflict
+                        backup_conflicts.queue_verification(runner.db,scope,candidates,runner.current.id if runner.current else None)
+                        return dict(updated=len(candidates))
                     if op=='dismiss-imports':
                         if any(type(data[k])!=int or not 0<data[k]<2**63 for k in ('through','count')):
                             raise ValueError
@@ -476,7 +494,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     if op=='conflict-clear':
                         return dict(cleared=backup_conflicts.clear_history(runner.db,scope=scope))
                     items=data['items']
-                    if not isinstance(items,list) or not 1<=len(items)<=100 or data['choice'] not in ('keep','save','open','retry'):
+                    if not isinstance(items,list) or not 1<=len(items)<=100 or data['choice'] not in ('keep','save','open','retry','verify'):
                         raise ValueError
                     for entry in items:
                         if (not isinstance(entry,dict) or set(entry)!={'id','run','decision'} or type(entry['id'])!=int

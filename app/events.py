@@ -4,7 +4,7 @@ import time
 
 TERMINAL = frozenset({
     'completed','failed','launch_failed','event_write_failed','cancelled','timeout','interrupted','storage_lost',
-    'needs_auth','unknown','network','limited','service','empty','incomplete',
+    'needs_auth','unknown','network','limited','service','empty','incomplete','pending_verification',
 })
 PHASES = frozenset({
     'auth_exited','session_valid','sample_exited','backup_exited',

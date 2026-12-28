@@ -134,7 +134,10 @@ def build_run_summary(
             )
         )
     )
-    if status not in ('completed', 'empty'):
+    enumerated = status in ('completed', 'empty', 'pending_verification') or (
+        status == 'incomplete' and (engine_summary or {}).get('listing_complete') is True
+    )
+    if not enumerated:
         scope, scope_label = 'incomplete', '未完整遍历'
     elif action == 'rebuild_baseline':
         scope, scope_label = 'baseline', '基线已重建'
@@ -426,6 +429,7 @@ class Runner:
             active_id = self.current.id if self.current else None
             try:
                 logs_deleted = self.run_logs.prune_old(max_age_days=days, exclude_run_id=active_id)
+                backup_conflicts.prune_history(self.db, days, active_run=active_id)
                 events_deleted = self.log.prune_old(max_age_days=days)
                 return {'logs_deleted': logs_deleted, 'events_deleted': events_deleted}
             except sqlite3.Error:
@@ -701,7 +705,7 @@ class Runner:
                 # Auth commits its session separately while holding this same lock.
                 if job.cancelled and fault=='stream_exhausted':
                     status,fault='cancelled',None
-                if job.cancelled and job.action!='auth' and status in ('completed','empty'):
+                if job.cancelled and job.action!='auth' and status in ('completed','empty','pending_verification'):
                     status='cancelled'
                 job.secret = None
                 job.emit = None
@@ -713,11 +717,12 @@ class Runner:
                     detail += f' fault={fault}'
                 if job.files is not None:
                     detail += f' files={job.files}'
-                self.record_log(job, detail, level='info' if status in ('completed', 'empty') else 'error',
-                                category='error' if status not in ('completed', 'empty', 'cancelled') else 'system')
+                self.record_log(job, detail, level='info' if status in ('completed', 'empty', 'pending_verification') else 'error',
+                                category='error' if status not in ('completed', 'empty', 'cancelled', 'pending_verification') else 'system')
                 try:
                     days = load_retention(self.state)['log_retention_days']
                     self.run_logs.prune_old(max_age_days=days)
+                    backup_conflicts.prune_history(self.db, days, active_run=job.id)
                     self.log.prune_old(max_age_days=days)
                 except sqlite3.Error:
                     pass
@@ -779,7 +784,7 @@ class Runner:
                 self.db.execute('INSERT OR REPLACE INTO backup_verified(account,task_id,root,folders,at,coverage) VALUES(?,?,?,?,?,?)',
                                 (task.identity,job.task_id or 'primary',task.archive_root or 'default',
                                  json.dumps(task_folders(task)),self._now(),scope))
-            if not fault and job.action in ('backup','sample') and status not in ('completed','empty','cancelled','needs_auth'):
+            if not fault and job.action in ('backup','sample') and status not in ('completed','empty','cancelled','needs_auth','pending_verification'):
                 fault = 'unverified'
             if fault == 'incomplete' and job.engine_summary:
                 if job.engine_summary.get('listing_complete') is False:
@@ -882,6 +887,10 @@ class Runner:
                 if issues:
                     self.record_log(job, '；'.join(issues), level='error', category='error')
                     raise Stop('incomplete')
+                pending = int(job.engine_summary.get('assets_pending_import', 0))
+                if not sample and pending:
+                    self.record_log(job, f'云端清单已遍历；{pending} 项已有资产待核验，未登记为已备份', level='info')
+                    raise Stop('pending_verification')
             if sample:
                 job.files=count
                 if not count:
