@@ -64,7 +64,7 @@ from icloudpd.prune import PruneSnapshot, library_photo_ids
 from icloudpd.server import serve_app
 from icloudpd.status import Status, StatusExchange
 from icloudpd.string_helpers import parse_timestamp_or_timedelta, truncate_middle
-from icloudpd.xmp_sidecar import generate_xmp_file
+from icloudpd.xmp_sidecar import InvalidXMPError, SidecarTracker, generate_xmp_file
 from pyicloud_ipd.asset_version import add_suffix_to_filename, calculate_version_filename
 from pyicloud_ipd.base import PyiCloudService
 from pyicloud_ipd.exceptions import (
@@ -154,12 +154,20 @@ def ask_password_in_console(_user: str) -> str | None:
 
 
 def get_password_from_webui(
-    logger: Logger, status_exchange: StatusExchange, _user: str
+    logger: Logger,
+    status_exchange: StatusExchange,
+    notificator: Callable[[], None],
+    _user: str,
 ) -> str | None:
-    """Request two-factor authentication through Webui."""
+    """Request password through Webui."""
     if not status_exchange.replace_status(Status.NO_INPUT_NEEDED, Status.NEED_PASSWORD):
         logger.error("Expected NO_INPUT_NEEDED, but got something else")
         return None
+
+    # Notify before the wait, which lasts until somebody opens the web UI. An error means the
+    # password is asked again right after an attempt there, so nobody has to be called.
+    if status_exchange.get_error() is None:
+        notificator()
 
     # wait for input
     while True:
@@ -468,6 +476,22 @@ def _process_all_users_once(
             # Use shared status exchange instead of creating new ones per user
             status_exchange = shared_status_exchange
 
+            notificator = partial(
+                notificator_builder,
+                logger,
+                user_config.username,
+                user_config.smtp_username,
+                user_config.smtp_password,
+                user_config.smtp_host,
+                user_config.smtp_port,
+                user_config.smtp_no_tls,
+                user_config.notification_email,
+                user_config.notification_email_from,
+                str(user_config.notification_script) if user_config.notification_script else None,
+                webui=global_config.mfa_provider == MFAProvider.WEBUI,
+                webui_url=global_config.webui_url,
+            )
+
             # Set up password providers with proper function replacements
             password_providers_dict: Dict[
                 PasswordProvider, Tuple[Callable[[str], str | None], Callable[[str, str], None]]
@@ -476,7 +500,12 @@ def _process_all_users_once(
             for provider in global_config.password_providers:
                 if provider == PasswordProvider.WEBUI:
                     password_providers_dict[provider] = (
-                        partial(get_password_from_webui, logger, status_exchange),
+                        partial(
+                            get_password_from_webui,
+                            logger,
+                            status_exchange,
+                            partial(notificator, webui=True, password_needed=True),
+                        ),
                         partial(update_password_status_in_webui, status_exchange),
                     )
                 elif provider == PasswordProvider.CONSOLE:
@@ -591,20 +620,6 @@ def _process_all_users_once(
                 ):
                     return 1
                 downloader = partial(downloader, inspect_only=True)
-
-            notificator = partial(
-                notificator_builder,
-                logger,
-                user_config.username,
-                user_config.smtp_username,
-                user_config.smtp_password,
-                user_config.smtp_host,
-                user_config.smtp_port,
-                user_config.smtp_no_tls,
-                user_config.notification_email,
-                user_config.notification_email_from,
-                str(user_config.notification_script) if user_config.notification_script else None,
-            )
 
             # Use core_single_run since we've disabled watch at this level
             logger.info(f"Processing user: {user_config.username}")
@@ -798,6 +813,9 @@ def notificator_builder(
     notification_email: str | None,
     notification_email_from: str | None,
     notification_script: str | None,
+    webui: bool = False,
+    password_needed: bool = False,
+    webui_url: str | None = None,
 ) -> None:
     try:
         if notification_script is not None:
@@ -816,11 +834,16 @@ def notificator_builder(
                 smtp_no_tls,
                 notification_email,
                 notification_email_from,
+                webui=webui,
+                password_needed=password_needed,
+                webui_url=webui_url,
             )
         else:
             pass
     except Exception as error:
-        logger.error("Notification of the required MFA failed")
+        logger.error(
+            "Notification of the required %s failed", "password" if password_needed else "MFA"
+        )
         logger.debug(error)
 
 
@@ -929,6 +952,8 @@ class Downloader(typing.Protocol):
         /,
         *,
         auto_delete_manifest: AutoDeleteManifest | None = None,
+        sidecars: SidecarTracker | None = None,
+        planned_download_sizes: dict[str, int] | None = None,
     ) -> DownloadResult: ...
 
 
@@ -962,8 +987,22 @@ def download_builder(
     auto_delete_requested: bool = False,
     preserve_original_jpeg_extension: bool = False,
     skip_downloads: bool = False,
+    sidecars: SidecarTracker | None = None,
+    planned_download_sizes: dict[str, int] | None = None,
 ) -> DownloadResult:
     """Download files, or inspect their selected paths without writing or fetching media."""
+
+    def exists_in_run(path: str) -> bool:
+        return os.path.isfile(path) or (
+            not inspect_only
+            and planned_download_sizes is not None
+            and path in planned_download_sizes
+        )
+
+    def size_in_run(path: str) -> int:
+        if planned_download_sizes is not None and path in planned_download_sizes:
+            return planned_download_sizes[path]
+        return os.stat(path).st_size
 
     try:
         created_date = photo.created.astimezone(get_localzone())
@@ -1075,13 +1114,13 @@ def download_builder(
                 expected_paths.append(add_size_suffix(download_path, version.size))
 
         original_download_path = None
-        file_exists = os.path.isfile(download_path)
+        file_exists = exists_in_run(download_path)
         if not file_exists and download_size == AssetVersionSize.ORIGINAL:
             # Deprecation - We used to download files like IMG_1234-original.jpg,
             # so we need to check for these.
             # Now we match the behavior of iCloud for Windows: IMG_1234.jpg
             original_download_path = add_suffix_to_filename("-original", download_path)
-            file_exists = os.path.isfile(original_download_path)
+            file_exists = exists_in_run(original_download_path)
 
         if file_exists:
             # With --xmp-sidecar-only nothing is downloaded, so a local copy of a different
@@ -1091,10 +1130,14 @@ def download_builder(
                 and not xmp_sidecar_only
             ):
                 # for later: this crashes if download-size medium is specified
-                file_size = os.stat(original_download_path or download_path).st_size
+                file_size = size_in_run(original_download_path or download_path)
                 photo_size = version.size
                 if file_size != photo_size and not (
                     set_exif_datetime
+                    and (
+                        planned_download_sizes is None
+                        or (original_download_path or download_path) not in planned_download_sizes
+                    )
                     and exif_datetime.has_own_exif_date(
                         logger,
                         original_download_path or download_path,
@@ -1106,7 +1149,7 @@ def download_builder(
                     download_path = add_size_suffix(download_path, photo_size)
                     original_download_path = None
                     logger.debug("%s deduplicated", truncate_middle(download_path, 96))
-                    file_exists = os.path.isfile(download_path)
+                    file_exists = exists_in_run(download_path)
             if file_exists:
                 found_existing = True
                 logger.debug("%s already exists", truncate_middle(download_path, 96))
@@ -1144,6 +1187,8 @@ def download_builder(
                 present = present and download_result
 
                 if download_result:
+                    if dry_run and planned_download_sizes is not None:
+                        planned_download_sizes[download_path] = version.size
                     from foundation.core import compose
                     from foundation.string_utils import endswith, lower
 
@@ -1177,28 +1222,50 @@ def download_builder(
                     os.makedirs(download_dir, exist_ok=True)
                 sidecar_path = download_path + ".xmp"
                 sidecar_existed = os.path.lexists(sidecar_path)
-                write_sidecar = partial(
-                    generate_xmp_file,
-                    logger,
-                    download_path,
-                    photo._asset_record,
-                    dry_run,
-                    download_size,
+                # With no manifest auto-delete may only replace a file written in this run.
+                keep_existing = (
+                    auto_delete_requested and auto_delete_manifest is None and sidecar_existed
                 )
-                if auto_delete_manifest is not None and not dry_run:
-                    try:
-                        if not auto_delete_manifest.rewrite_sidecar(
-                            photo.id, sidecar_path, write_sidecar
-                        ):
-                            logger.info("Keeping locally modified XMP sidecar %s", sidecar_path)
-                    except (OSError, ValueError) as error:
-                        logger.warning("Could not verify XMP sidecar %s: %s", sidecar_path, error)
-                elif not auto_delete_requested or not sidecar_existed or dry_run:
-                    # A filtered run can still create sidecars. Rewriting an
-                    # existing one requires its recorded fingerprint.
-                    write_sidecar()
-                if not dry_run and not sidecar_existed and os.path.isfile(sidecar_path):
-                    created_paths.append(sidecar_path)
+                content: dict[str, Any] | bytes
+                if sidecars is not None:
+                    update = sidecars.add(
+                        download_path,
+                        photo.id,
+                        photo._asset_record,
+                        download_size,
+                        keep_existing=keep_existing,
+                    )
+                    if update is None:
+                        continue
+                    owner, content = update
+                elif keep_existing:
+                    continue
+                else:
+                    owner, content = photo.id, photo._asset_record
+                write_sidecar = partial(
+                    generate_xmp_file, logger, download_path, content, dry_run, download_size
+                )
+                try:
+                    if auto_delete_manifest is not None and not dry_run:
+                        written = auto_delete_manifest.rewrite_sidecar(
+                            owner, sidecar_path, write_sidecar
+                        )
+                        if not written:
+                            logger.info("Keeping existing XMP sidecar %s", sidecar_path)
+                    else:
+                        written = write_sidecar() is not None
+                except (OSError, ValueError) as error:
+                    if sidecars is not None:
+                        sidecars.write_failed(download_path)
+                        if isinstance(error, InvalidXMPError):
+                            # Keep the item in iCloud without aborting unrelated local cleanup.
+                            sidecars.preserve(download_path)
+                    logger.warning("Could not write XMP sidecar %s: %s", sidecar_path, error)
+                else:
+                    if not dry_run and not sidecar_existed and os.path.isfile(sidecar_path):
+                        created_paths.append(sidecar_path)
+                    elif not dry_run and not written and sidecars is not None:
+                        sidecars.preserve(download_path)
 
     # Also download the live photo if present
     if not skip_live_photos and not xmp_sidecar_only:
@@ -1241,19 +1308,19 @@ def download_builder(
                 if file_match_policy == FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX:
                     expected_paths.append(add_size_suffix(lp_download_path, version.size))
 
-            lp_file_exists = os.path.isfile(lp_download_path)
+            lp_file_exists = exists_in_run(lp_download_path)
 
             if only_print_filenames:
                 if (
                     lp_file_exists
                     and file_match_policy == FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX
                 ):
-                    lp_file_size = os.stat(lp_download_path).st_size
+                    lp_file_size = size_in_run(lp_download_path)
                     lp_photo_size = version.size
                     if lp_file_size != lp_photo_size:
                         lp_download_path = add_size_suffix(lp_download_path, lp_photo_size)
                         logger.debug("%s deduplicated", truncate_middle(lp_download_path, 96))
-                        lp_file_exists = os.path.isfile(lp_download_path)
+                        lp_file_exists = exists_in_run(lp_download_path)
                 if lp_file_exists:
                     found_existing = True
                 else:
@@ -1263,12 +1330,12 @@ def download_builder(
             else:
                 if lp_file_exists:
                     if file_match_policy == FileMatchPolicy.NAME_SIZE_DEDUP_WITH_SUFFIX:
-                        lp_file_size = os.stat(lp_download_path).st_size
+                        lp_file_size = size_in_run(lp_download_path)
                         lp_photo_size = version.size
                         if lp_file_size != lp_photo_size:
                             lp_download_path = add_size_suffix(lp_download_path, lp_photo_size)
                             logger.debug("%s deduplicated", truncate_middle(lp_download_path, 96))
-                            lp_file_exists = os.path.isfile(lp_download_path)
+                            lp_file_exists = exists_in_run(lp_download_path)
                     if lp_file_exists:
                         found_existing = True
                         logger.debug("%s already exists", truncate_middle(lp_download_path, 96))
@@ -1294,6 +1361,8 @@ def download_builder(
                         downloaded_any = downloaded_any or download_result
                         present = present and download_result
                         if download_result:
+                            if dry_run and planned_download_sizes is not None:
+                                planned_download_sizes[lp_download_path] = version.size
                             logger.info("Downloaded %s", truncated_path)
                             if not dry_run:
                                 created_paths.append(lp_download_path)
@@ -1377,6 +1446,9 @@ def delete_photo_dry_run(
 
 
 DELETE_LIST_DATE_TOLERANCE_SECONDS = 120
+# --set-exif-datetime makes a file about a hundred bytes larger; with --dry-run, a line that is larger than an
+# asset with its name and date by up to this much is reported as a near match (never deleted)
+DELETE_LIST_NEAR_MATCH_BYTES = 1024
 
 
 class DeleteEntry(NamedTuple):
@@ -1464,20 +1536,39 @@ def read_delete_list(path: str, allow_undated: bool = False) -> List[DeleteEntry
     return entries
 
 
-def _asset_names(asset: PhotoAsset) -> set[str]:
-    """The names an asset can have on disk: plain, or with the id suffix of `--file-match-policy name-id7`
-    (files downloaded that way carry the iCloud ID in their name, and so do the photos imported from them)."""
-    plain = asset.filename
-    id7 = apply_file_match_policy(FileMatchPolicy.NAME_ID7, asset.id)(plain)
+def _with_windows_variants(names: Iterable[str]) -> set[str]:
     # On Windows the name on disk has reserved-name cleaning applied, but a
     # --delete-list line may carry the raw iCloud name (CON.HEIC), so match
     # both; off Windows the cleaned names equal the raw ones
-    return {
-        plain.upper(),
-        clean_windows_filename(plain).upper(),
-        id7.upper(),
-        clean_windows_filename(id7).upper(),
-    }
+    return {variant.upper() for name in names for variant in (name, clean_windows_filename(name))}
+
+
+def _plain_names(asset: PhotoAsset) -> set[str]:
+    """The names without a size suffix: plain, or with the id suffix of `--file-match-policy name-id7`
+    (files downloaded that way carry the iCloud ID in their name, and so do the photos imported from them)."""
+    plain = asset.filename
+    return _with_windows_variants(
+        [plain, apply_file_match_policy(FileMatchPolicy.NAME_ID7, asset.id)(plain)]
+    )
+
+
+def _suffixed_names(filename: str, size: int) -> set[str]:
+    """The name `name-size-dedup-with-suffix` gives a second photo with the same name; the download
+    cleans the name before adding the size (Windows)."""
+    return _with_windows_variants(
+        [add_size_suffix(filename, size), add_size_suffix(clean_windows_filename(filename), size)]
+    )
+
+
+def _asset_names(asset: PhotoAsset, line_size: int | None = None) -> set[str]:
+    """The names an asset can have on disk: its plain names, or with its own size as suffix.
+
+    An asset without a size (no resOriginalRes) may be the one a suffixed line means, so it also gets
+    `line_size` as suffix: that makes the line ambiguous instead of deleting another asset."""
+    size = _asset_size(asset)
+    suffix = line_size if size is None else size
+    names = _plain_names(asset)
+    return names if suffix is None else names | _suffixed_names(asset.filename, suffix)
 
 
 def _asset_size(asset: PhotoAsset) -> int | None:
@@ -1502,6 +1593,50 @@ def _entry_matches(entry: DeleteEntry, asset: PhotoAsset) -> bool:
     return _entry_date_matches(entry, asset)
 
 
+def _log_near_matches(
+    logger: logging.Logger, entry: DeleteEntry, assets: Iterable[PhotoAsset]
+) -> None:
+    """A hint only: a JPEG with the line's name and date that is slightly smaller than the line, as the
+    original is when --set-exif-datetime changed the downloaded file. It may also be a different photo,
+    so the hint never calls it a match. Matching is not relaxed for deletion.
+
+    Only for lines with a date (without one, any photo with that name would fit) and for JPEGs, the only
+    files --set-exif-datetime changes; when several assets fit it says so instead of suggesting one size."""
+    if entry.timestamp is None:
+        return
+    similar = [
+        asset
+        for asset in assets
+        if os.path.splitext(asset.filename)[1].lower() in (".jpg", ".jpeg")
+        and (size := _asset_size(asset)) is not None
+        and 0 < entry.size - size <= DELETE_LIST_NEAR_MATCH_BYTES
+        and entry.key in _asset_names(asset)
+        and _entry_date_matches(entry, asset)
+    ]
+    if len(similar) == 1:
+        size = _asset_size(similar[0])
+        assert size is not None
+        logger.warning(
+            "Similar photo for line %d, not deleted: %s with this date is %d bytes in iCloud, %d fewer "
+            "than the line. It may be this photo before --set-exif-datetime changed the file, or a "
+            "different photo: changing SIZE in the line to %d deletes that photo, so open it in iCloud "
+            "and compare it with your file first",
+            entry.line,
+            similar[0].filename,
+            size,
+            entry.size - size,
+            size,
+        )
+    elif similar:
+        logger.warning(
+            "Similar photos for line %d, not deleted: %d photos in iCloud with this name and date are "
+            "slightly smaller than the line (%s bytes); it can't tell which one, if any, is meant",
+            entry.line,
+            len(similar),
+            ", ".join(str(_asset_size(asset)) for asset in similar),
+        )
+
+
 def _rank_date(
     album: PhotoAlbum, rank: int, cache: Dict[int, float | None] | None = None
 ) -> float | None:
@@ -1519,24 +1654,58 @@ def _rank_date(
     return date
 
 
-def _listing_ended_early(album: PhotoAlbum, size: int) -> bool:
+def _listing_ended_early(
+    logger: logging.Logger, album: PhotoAlbum, size: int, first_listed: str | None
+) -> bool:
     """Whether a listing that stopped short of the count iCloud gave really ended early.
 
     The listing stops at the first page without assets. iCloud's count can include assets
     that the listing never returns (#1523), so a short listing only ended early when iCloud
     still returns an asset at the position where it stopped, or at the last position the
     count expects (#1390). `size` is the count minus the assets deleted during the listing.
+
+    On some accounts iCloud returns the first asset again (`first_listed` is its record name)
+    for every position between the real end and such a count (#1562). So the first asset at
+    the last position is no sign of more, but only if it already comes back right after the
+    stop, as measured there: after an early end, an empty position or an asset that wasn't
+    listed is expected instead.
     Anything that fails counts as ended early."""
+
+    def ask(rank: int) -> str | None:
+        """Record name of the asset iCloud returns at this position, None when there is none"""
+        page = copy.copy(album)
+        page.offset = rank
+        page.page_size = 1
+        try:
+            asset = next(page.photos, None)
+        except Exception as error:
+            logger.debug("Asking iCloud again at position %d failed: %r", rank, error)
+            raise
+        if asset is None:
+            logger.debug("Asking iCloud again at position %d returned no asset", rank)
+            return None
+        name = str(asset._asset_record.get("recordName"))
+        logger.debug(
+            "Asking iCloud again at position %d returned %s",
+            rank,
+            "the first asset again" if name == first_listed else "an asset",
+        )
+        return name
+
+    stopped, last = album.offset, size - 1
     try:
-        for rank in (album.offset, size - 1):
-            page = copy.copy(album)
-            page.offset = rank
-            page.page_size = 1
-            if next(page.photos, None) is not None:
-                return True
+        if ask(stopped) is not None:
+            return True
+        at_last = ask(last)
+        if at_last is None:
+            return False
+        if at_last != first_listed or last == stopped:
+            # with one item too many counted both questions are about the same position, and
+            # it was empty just now: answers that change are no proof of the end
+            return True
+        return stopped + 1 < last and ask(stopped + 1) != first_listed
     except Exception:
         return True
-    return False
 
 
 def _first_rank_at_or_before(
@@ -1604,17 +1773,26 @@ def delete_from_list(
 
     album = library_object.all
     wanted = {(entry.key, entry.size) for entry in entries}
-    wanted_names = {entry.key for entry in entries}
     seen: Dict[str, PhotoAsset] = {}  # matching assets by unique CPLAsset recordName
     unsized: Dict[
         str, PhotoAsset
     ] = {}  # damaged assets missing resOriginalRes whose name matches a line
+    listed_names = {entry.key for entry in entries}
+    named: Dict[
+        str, PhotoAsset
+    ] = {}  # with --dry-run, assets whose name matches a line (near-match hint)
 
     def consider(asset: PhotoAsset) -> None:
         names = _asset_names(asset)
         size = _asset_size(asset)
+        if dry_run and size is not None and any(name in listed_names for name in names):
+            named[asset._asset_record["recordName"]] = asset
         if size is None:
-            if any(name in wanted_names for name in names):
+            plain = _plain_names(asset)
+            if any(
+                key in plain or key in _suffixed_names(asset.filename, line_size)
+                for key, line_size in wanted
+            ):
                 record_id = asset._asset_record["recordName"]
                 if record_id not in unsized:
                     logger.warning(
@@ -1630,6 +1808,7 @@ def delete_from_list(
 
     dated = [entry for entry in entries if entry.timestamp is not None]
     missing: List[DeleteEntry] = []  # dated entries the search by date did not find
+    suffixed: List[DeleteEntry] = []  # dated entries found only through a size suffix
     if dated:
         # Deleted photos are usually among the newest, so one request for the first page (the newest
         # ~100 assets) answers most lists. Only entries older than that page need the binary search.
@@ -1657,6 +1836,16 @@ def delete_from_list(
             for entry in dated
             if not any(_entry_matches(entry, asset) for asset in seen.values())
         ]
+        # A line that matches only through the size suffix may mean another asset really named like
+        # that, listed out of date order; only the whole library shows whether the line is ambiguous
+        suffixed = [
+            entry
+            for entry in dated
+            if any(
+                _entry_matches(entry, asset) and entry.key not in _plain_names(asset)
+                for asset in seen.values()
+            )
+        ]
 
     read_everything = False
     if len(dated) < len(entries):
@@ -1676,6 +1865,15 @@ def delete_from_list(
             missing[0].size,
         )
         read_everything = True
+    elif suffixed:
+        logger.info(
+            "%d entries match only through a size suffix (first: line %d, %s), reading the whole "
+            "iCloud library to rule out another asset with that name",
+            len(suffixed),
+            suffixed[0].line,
+            suffixed[0].name,
+        )
+        read_everything = True
     if read_everything:
         for scanned, asset in enumerate(album, start=1):
             consider(asset)
@@ -1689,7 +1887,7 @@ def delete_from_list(
         possible_damaged = [
             asset
             for asset in unsized.values()
-            if entry.key in _asset_names(asset)
+            if entry.key in _asset_names(asset, entry.size)
             and (_entry_date_matches(entry, asset) or not asset.has_asset_date)
         ]
         described = f"{entry.name} {entry.size}" + (
@@ -1729,6 +1927,8 @@ def delete_from_list(
         elif len(found) == 0 and not possible_damaged:
             logger.warning("Not found in iCloud (line %d): %s", entry.line, described)
             not_found += 1
+            if dry_run:
+                _log_near_matches(logger, entry, named.values())
         else:
             if possible_damaged:
                 logger.warning(
@@ -1821,7 +2021,7 @@ def core_single_run(
     ],
     passer: Callable[[PhotoAsset], bool],
     downloader: Downloader,
-    notificator: Callable[[], None],
+    notificator: Callable[..., None],
     lp_filename_generator: Callable[[str], str],
     *,
     archive: Callable[[Downloader, PhotoLibrary], Downloader] | None = None,
@@ -1850,6 +2050,14 @@ def core_single_run(
     }
     retry_fd = _stream_retry_fd(global_config, user_config)
     delays = iter((5, 15))
+    # Keep deletion protections across immediate retries. Each cleanup attempt
+    # starts a fresh scan with its own manifest or snapshot.
+    deleting_from_icloud = (
+        user_config.delete_after_download or user_config.keep_icloud_recent_days is not None
+    )
+    deleted_records: set[str] = set()
+    sidecars: SidecarTracker | None = None
+    planned_download_sizes: dict[str, int] = {}
     while True:  # retry loop (not watch - only for immediate retries)
         summary_stats = {
             "assets_scanned": 0,
@@ -2007,6 +2215,18 @@ def core_single_run(
                                 logger.debug("Orphan-pruning setup failed", exc_info=True)
                     prune_complete = True
 
+                    if (
+                        user_config.xmp_sidecar
+                        and not global_config.only_print_filenames
+                        and (sidecars is None or not deleting_from_icloud)
+                    ):
+                        sidecars = SidecarTracker(
+                            logger,
+                            dry_run=user_config.dry_run,
+                            prune=prune_snapshot,
+                            auto_delete=auto_delete_manifest,
+                        )
+
                     if user_config.skip_photos or user_config.skip_videos:
                         photo_video_phrase = "photos" if user_config.skip_videos else "videos"
                     else:
@@ -2029,13 +2249,11 @@ def core_single_run(
                         map_, len
                     )
 
-                    def sum_(inp: Iterable[int]) -> int:
-                        return sum(inp)
-
                     album_sizes = list(album_lengths(albums))
-                    photos_count: int | None = sum_(album_sizes)
                     for photo_album, album_size in zip(albums, album_sizes, strict=True):
                         photos_enumerator: Iterable[PhotoAsset] = photo_album
+                        # the progress starts again with each album
+                        photos_count: int | None = album_size
 
                         # Optional: Only download the x most recent photos.
                         if user_config.recent is not None:
@@ -2110,6 +2328,9 @@ def core_single_run(
                             0 if photos_count is None else photos_count
                         )
                         photos_counter = 0
+                        # the first listed asset, which iCloud returns again for positions
+                        # past the end of the listing on some accounts (#1562)
+                        first_record_name: str | None = None
                         # deletes during the listing move the later assets one position up
                         deleted_in_album = 0
 
@@ -2122,6 +2343,14 @@ def core_single_run(
                             auto_delete_manifest=auto_delete_manifest,
                             **({"skip_downloads": True} if rebuild_baseline else {}),
                         )
+                        if sidecars is not None:
+                            download_photo = partial(
+                                download_photo,
+                                sidecars=sidecars,
+                                planned_download_sizes=planned_download_sizes
+                                if user_config.dry_run
+                                else None,
+                            )
 
                         for item in photos_bar:
                             try:
@@ -2174,9 +2403,10 @@ def core_single_run(
                                                 path
                                                 for path in download_result.expected_paths
                                                 if os.path.isfile(path)
+                                                and not (sidecars and path.endswith(".xmp") and path[:-4] in sidecars.cleanup_owners)
                                             ]
                                             auto_delete_manifest.record_active(
-                                                asset_id, matched_paths
+                                                asset_id, matched_paths, failed_sidecars=sidecars.failed_writes if sidecars else ()
                                             )
                                             rebuilt_bound += len(matched_paths)
                                             summary_stats["rebuilt_bound"] = rebuilt_bound
@@ -2188,6 +2418,7 @@ def core_single_run(
                                                     path
                                                     for path in download_result.expected_paths
                                                     if os.path.isfile(path)
+                                                    and not (sidecars and path.endswith(".xmp") and path[:-4] in sidecars.cleanup_owners)
                                                     and (
                                                         path in created_set
                                                         or auto_delete_manifest.is_tracked_path(
@@ -2195,6 +2426,7 @@ def core_single_run(
                                                         )
                                                     )
                                                 ],
+                                                failed_sidecars=sidecars.failed_writes if sidecars else (),
                                             )
                                     except (OSError, ValueError, KeyError) as error:
                                         logger.warning("Skipping auto-delete: %s", error)
@@ -2219,7 +2451,11 @@ def core_single_run(
                                         prune_complete = False
                                     try:
                                         prune_snapshot.record(
-                                            item.id, download_result.created_paths
+                                            item.id,
+                                            download_result.created_paths,
+                                            verify_sidecar=sidecars.verified_writer
+                                            if sidecars is not None
+                                            else None,
                                         )
                                     except Exception as error:
                                         logger.warning("Skipping orphan pruning: %s", error)
@@ -2304,6 +2540,16 @@ def core_single_run(
                                             ),
                                         )
 
+                                if should_delete and sidecars is not None:
+                                    if not sidecars.can_delete(download_result.expected_paths):
+                                        logger.warning(
+                                            "Keeping %s in iCloud: XMP write failed or metadata conflicts",
+                                            item.calculate_filename(),
+                                        )
+                                        should_delete = False
+                                    elif item._asset_record["recordName"] in deleted_records:
+                                        # A stale page can still list an already deleted record.
+                                        should_delete = False
                                 if should_delete:
                                     # Create filename cleaner and builder for delete operations
                                     filename_cleaner_for_delete = build_filename_cleaner(
@@ -2320,20 +2566,36 @@ def core_single_run(
                                             filename_builder_for_delete,
                                         )
                                     else:
-                                        deleted = delete_photo(
-                                            logger,
-                                            library_object,
-                                            item,
-                                            filename_builder_for_delete,
-                                        )
+                                        try:
+                                            deleted = delete_photo(
+                                                logger,
+                                                library_object,
+                                                item,
+                                                filename_builder_for_delete,
+                                            )
+                                        except (RequestException, PyiCloudConnectionErrorException):
+                                            if sidecars is None:
+                                                raise
+                                            # Apple may have applied the change before the response failed.
+                                            logger.error(
+                                                "Cannot confirm iCloud deletion of %s. Stopping without retrying.",
+                                                item.calculate_filename(),
+                                            )
+                                            return 1
 
-                                    # retrier(delete_local, error_handler)
-                                    # a dry run deletes nothing, so the next page still starts after this asset
+                                    # A dry run leaves the album offset unchanged.
                                     if deleted and not user_config.dry_run:
+                                        if sidecars is not None:
+                                            deleted_records.add(item._asset_record["recordName"])
+                                            sidecars.protect_deleted(download_result.expected_paths)
                                         photo_album.increment_offset(-1)
                                         deleted_in_album += 1
 
                                 photos_counter += 1
+                                if photos_counter == 1:
+                                    record_name = item._asset_record.get("recordName")
+                                    if isinstance(record_name, str):
+                                        first_record_name = record_name
                                 status_exchange.get_progress().photos_counter = photos_counter
 
                                 if status_exchange.get_progress().cancel:
@@ -2370,7 +2632,12 @@ def core_single_run(
                         elif (
                             listed_everything
                             and photos_counter < album_size
-                            and _listing_ended_early(photo_album, album_size - deleted_in_album)
+                            and _listing_ended_early(
+                                logger,
+                                photo_album,
+                                album_size - deleted_in_album,
+                                first_record_name,
+                            )
                         ):
                             auto_delete_complete = False
                             prune_complete = False
@@ -2385,7 +2652,7 @@ def core_single_run(
                             status_exchange.get_progress().photos_last_message = message
                         else:
                             if listed_everything and photos_counter < album_size:
-                                # asking again returned nothing more: iCloud counts assets
+                                # asking again returned nothing new: iCloud counts assets
                                 # that it doesn't list, so this is not an early end (#1523)
                                 auto_delete_complete = False
                                 prune_complete = False
@@ -2403,7 +2670,7 @@ def core_single_run(
                                 logger.warning(
                                     "iCloud counts %d items in %s but listed %d. Asking again where "
                                     "the listing ended and at the last counted position returned "
-                                    "nothing more, so the run goes on as complete, but the counts "
+                                    "nothing new, so the run goes on as complete, but the counts "
                                     "still don't match%s",
                                     album_size,
                                     where,
@@ -2453,6 +2720,39 @@ def core_single_run(
                                 logger.info(message)
                             status_exchange.get_progress().photos_last_message = message
                         status_exchange.get_progress().reset()
+
+                    if (
+                        sidecars is not None
+                        and not user_config.dry_run
+                        and (auto_delete_manifest is not None or prune_snapshot is not None)
+                    ):
+                        # A later, lower record name can change the bytes written earlier.
+                        # Attribute the final fingerprint to every owner of that path.
+                        for path, owners in sidecars.cleanup_owners.items():
+                            if status_exchange.get_progress().cancel:
+                                auto_delete_complete = prune_complete = False
+                                break
+                            if path in sidecars.failed_writes:
+                                # Keep this path's previous pruning fingerprint. Auto-delete
+                                # still requires a complete ownership scan.
+                                auto_delete_complete = False
+                                continue
+                            try:
+                                writer, verified = sidecars.verified_writer(path)
+                                sidecar_path = path + ".xmp"
+                                if auto_delete_manifest is not None and auto_delete_complete:
+                                    auto_delete_manifest.record_shared_sidecar(
+                                        writer, sidecar_path, owners
+                                    )
+                                if prune_snapshot is not None and prune_complete:
+                                    prune_snapshot.record_shared_sidecar(
+                                        writer, Path(sidecar_path), owners, verified
+                                    )
+                            except (OSError, ValueError) as error:
+                                logger.warning(
+                                    "Skipping cleanup: cannot track XMP sidecar: %s", error
+                                )
+                                auto_delete_complete = prune_complete = False
 
                     if prune_snapshot is not None:
                         if prune_complete:
@@ -2534,6 +2834,9 @@ def core_single_run(
                                     library_object,
                                     auto_delete_manifest,
                                     cancelled=lambda: status_exchange.get_progress().cancel,
+                                    listing_ended_early=lambda album, size, first: (
+                                        _listing_ended_early(logger, album, size, first)
+                                    ),
                                 )
                                 if not user_config.dry_run:
                                     auto_delete_manifest.commit_generation()
@@ -2570,7 +2873,7 @@ def core_single_run(
             else:
                 return 1
         except PyiCloudFailedMFAException as error:
-            logger.info(str(error))
+            logger.error(str(error))
             dump_responses(logger.debug, captured_responses)
             if global_config.mfa_provider == MFAProvider.WEBUI:
                 update_auth_error_in_webui(status_exchange, str(error))
@@ -2583,7 +2886,7 @@ def core_single_run(
             PyiCloudAPIResponseException,
             PyiCloudConnectionErrorException,
         ) as error:
-            logger.info(error)
+            logger.error(error)
             dump_responses(logger.debug, captured_responses)
             # webui will display error and wait for password again
             if (
