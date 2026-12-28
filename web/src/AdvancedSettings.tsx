@@ -1,3 +1,4 @@
+import { useConfirm } from "./ConfirmDialog";
 import { useState } from "react";
 import { AlertTriangle, RefreshCw, Sparkles } from "lucide-react";
 
@@ -178,6 +179,7 @@ export function AdvancedSettingsPanel({
   taskId?: string;
   onDiscover?: (taskId: string) => Promise<DiscoveryInfo>;
 }) {
+  const confirm = useConfirm();
   const adv = value ?? {};
   const cleaned = cleanAdvanced(adv);
   const count = Object.keys(cleaned).length;
@@ -191,7 +193,7 @@ export function AdvancedSettingsPanel({
     onChange({ ...adv, [key]: next });
   }
 
-  function confirmDangerToggle<K extends keyof Advanced>(
+  async function confirmDangerToggle<K extends keyof Advanced>(
     key: K,
     checked: boolean,
     label: string,
@@ -202,8 +204,9 @@ export function AdvancedSettingsPanel({
       return;
     }
     if (
-      window.confirm(
+      await confirm(
         `高危操作确认：\n\n开启「${label}」后将产生以下后果：\n${consequence}\n\n确定要启用吗？`,
+        { action: "启用规则", danger: true },
       )
     ) {
       update(key, true as Advanced[K]);
@@ -850,7 +853,7 @@ export function AdvancedSettingsPanel({
                   type="checkbox"
                   disabled={!adv.prune_orphans && hasCloudDelete}
                   checked={adv.prune_orphans ?? false}
-                  onChange={(e) => {
+                  onChange={async (e) => {
                     if (!e.target.checked) {
                       onChange({
                         ...adv,
@@ -858,8 +861,9 @@ export function AdvancedSettingsPanel({
                         prune_orphans_adopt_existing: undefined,
                       });
                     } else if (
-                      window.confirm(
+                      await confirm(
                         "高危操作确认：\n\n开启「隔离共享图库孤立文件（--prune-orphans）」后，共享图库中已消失的本地受跟踪文件会被移入 .icloudpd-pruned/ 隔离目录。\n\n确定要启用吗？",
+                        { action: "启用规则", danger: true },
                       )
                     ) {
                       update("prune_orphans", true);

@@ -53,7 +53,11 @@ async def verify(url):
         page.set_default_timeout(4000)
         page.on('pageerror',lambda e: print('page error:',e))
         await page.route('**/api/**',api)
-        page.on('dialog',lambda dialog: dialog.accept())
+        native_dialogs=[]
+        async def unexpected_dialog(dialog):
+            native_dialogs.append(dialog.type)
+            await dialog.dismiss()
+        page.on('dialog',unexpected_dialog)
         await page.goto(url)
         button=lambda name: page.get_by_role('button',name=name,exact=True)
         async def accounts(): await button('Apple 账号').click()
@@ -63,6 +67,7 @@ async def verify(url):
         async def retry():
             async with page.expect_request(lambda r:'/api/start' in r.url):
                 await button('重新试备份').click()
+                await page.get_by_role('dialog').get_by_role('button',name='重新试备份',exact=True).click()
         await retry()
         await page.goto(url)
         await accounts()
@@ -110,13 +115,26 @@ async def verify(url):
                                     taskName='Other', linked=True, recent=[], schedule=None)
         await page.goto(url)
         await accounts()
-        await page.locator('.account-card').filter(has_text='Other').get_by_role('button',name='删除任务',exact=True).click()
+        remove = page.locator('.account-card').filter(has_text='Other').get_by_role('button',name='删除任务',exact=True)
+        await remove.click()
+        dialog = page.get_by_role('dialog')
+        await expect(dialog.get_by_role('button',name='取消',exact=True)).to_be_focused()
+        await expect(dialog.get_by_text('不会删除 NAS',exact=False)).to_be_visible()
+        await page.screenshot(path='/tmp/photojetty-account-confirm.png')
+        await page.keyboard.press('Escape')
+        await expect(dialog).not_to_be_visible()
+        await expect(remove).to_be_focused()
+        assert not any(op == 'task-delete' for op,_ in writes)
+        await remove.click()
+        await dialog.get_by_role('button',name='删除任务',exact=True).click()
         await expect(page.get_by_text('Other',exact=True)).to_have_count(0)
         assert writes[-1] == ('task-delete',dict(task_id=key,version='two',scope='task'))
         await button('删除账号与任务').click()
+        await dialog.get_by_role('button',name='删除账号与任务',exact=True).click()
         await expect(page.locator('.account-card')).to_have_count(0)
         assert writes[-1] == ('task-delete',dict(task_id='primary',version='one',scope='account'))
         await expect(button('新增任务')).to_be_visible()
+        assert not native_dialogs
         await browser.close()
 
 

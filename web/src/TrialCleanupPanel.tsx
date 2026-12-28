@@ -1,3 +1,4 @@
+import { useConfirm } from "./ConfirmDialog";
 import { useState } from "react";
 import { FolderSearch, Trash2 } from "lucide-react";
 import { RunLogsPanel } from "./RunLogsPanel";
@@ -29,6 +30,7 @@ export function TrialCleanupPanel({
   api: (op: string, data?: object) => Promise<any>;
   disabled?: boolean;
 }) {
+  const confirm = useConfirm();
   const [items, setItems] = useState<TrialItem[] | null>(null);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
@@ -57,7 +59,7 @@ export function TrialCleanupPanel({
 
   async function clean() {
     if (!chosen.length) return;
-    if (!window.confirm(`确认删除选中的 ${chosen.length} 个试备份目录（不会触碰正式备份目录）？`)) {
+    if (!await confirm(`确认删除选中的 ${chosen.length} 个试备份目录（不会触碰正式备份目录）？`, { action: "删除试备份目录", danger: true })) {
       return;
     }
     setBusy(true);

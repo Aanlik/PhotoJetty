@@ -1,3 +1,4 @@
+import { useConfirm } from "./ConfirmDialog";
 import { NoticeNotFound } from "./apiErrors";
 import { useEffect, useRef, useState } from "react";
 import { Mail, RotateCw, Trash2, TriangleAlert } from "lucide-react";
@@ -72,6 +73,7 @@ export function Notices({
   api: (op: string, data: object) => Promise<any>;
   onOpenSmtp?: () => void;
 }) {
+  const confirm = useConfirm();
   const [rows, setRows] = useState<RecordRow[]>([]);
   const [query, setQuery] = useState("");
   const panel = useRef<HTMLElement>(null);
@@ -161,9 +163,9 @@ export function Notices({
     show(undefined);
     void perform(() => load());
   }
-  function clearAll() {
+  async function clearAll() {
     if (busy) return;
-    if (!window.confirm("清空所有已完结的通知记录？（发送中和未关闭的告警会保留）")) return;
+    if (!await confirm("清空所有已完结的通知记录？（发送中和未关闭的告警会保留）", { action: "清空通知记录", danger: true })) return;
     void perform(async () => {
       const res = await api("notice-clear", {});
       setPending({});

@@ -1,3 +1,4 @@
+import { useConfirm, ConfirmProvider } from "./ConfirmDialog";
 import { gatewaySignal, rejectGatewayAccess } from "./gatewayAccess";
 import { NoticeNotFound, RequestRejected } from "./apiErrors";
 type NewTaskDraft = {
@@ -360,6 +361,7 @@ function Draft({
   s: State;
   save: (task: Task, v: string, schedule: Rule) => void;
 }) {
+  const confirm = useConfirm();
   const [task, set] = useState<NewTaskDraft["task"]>(
     imported?.task || s.task || defaultNewTask(s.jpegPatchAvailable),
   );
@@ -503,17 +505,18 @@ function Draft({
     preview(undefined);
     updateVersion(s.version);
   }
-  function confirmDestructiveSave(): boolean {
+  async function confirmDestructiveSave(): Promise<boolean> {
     const dangerItems = destructiveSummary(task.advanced);
     if (dangerItems.length === 0) return true;
-    return window.confirm(
+    return confirm(
       `高危参数保存确认：\n\n当前任务启用了以下可能删除/隔离照片的高危选项：\n- ${dangerItems.join("\n- ")}\n\n确定要保存吗？`,
+      { action: "保存设置", danger: true },
     );
   }
   return (
     <form
       className="task-editor-layout"
-      onSubmit={(e) => {
+      onSubmit={async (e) => {
         e.preventDefault();
         if (
           !blocked &&
@@ -521,7 +524,7 @@ function Draft({
           result?.path &&
           !result.schedule?.pending &&
           task.videos !== null &&
-          confirmDestructiveSave()
+          await confirmDestructiveSave()
         ) {
           save({ ...outgoingTask(task), videos: task.videos }, v, schedule);
         }
@@ -899,6 +902,7 @@ function currentNoticeTarget(state: State, target: { id: string; version: string
 type AccountNotice = { version: string; event: number; expired?: boolean };
 
 function ConflictList({taskId,version,count,latest,center=false,title="",email="",pendingImports=0,imports=false,onChange}:{taskId:string;version:string;count:number;latest:string;center?:boolean;title?:string;email?:string;pendingImports?:number;imports?:boolean;onChange?:()=>void}) {
+  const confirm = useConfirm();
   const [open,setOpen]=useState(center),[pages,setPages]=useState<(number|null)[]>([null]);
   const [rows,setRows]=useState<ConflictRow[]>([]),[more,setMore]=useState(false);
   const [busy,setBusy]=useState(false),[message,setMessage]=useState(""),[refresh,reload]=useState(0);
@@ -915,7 +919,7 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
     return ()=>{current=false;};
   },[taskId,version,open,before,refresh,count,latest,imports]);
   async function decide(row:ConflictRow,choice:string){
-    if(choice==="retry" && !window.confirm(`下次备份将重新核对「${row.rule}」：${row.path}。核对通过后会执行该规则，继续吗？`)) return;
+    if(choice==="retry" && !await confirm(`下次备份将重新核对「${row.rule}」：${row.path}。核对通过后会执行该规则，继续吗？`, { action: "重新核对", danger: true })) return;
     setBusy(true);
     try {
       await api("conflict-decision",{task_id:taskId,version,id:row.id,run:row.run,choice});
@@ -924,9 +928,9 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
   }
   const chosen=rows.filter(row=>picked.includes(row.id));
   async function apply(choice:string){
-    if(choice==="retry" && !window.confirm(`下次备份将重新核对选中的 ${chosen.length} 项，并执行符合条件的删除或隔离规则，继续吗？`)) return;
-    if(choice==="dismiss" && !window.confirm(`隐藏此任务当前的 ${count} 条待核验提示？不会删除照片。文件、云端版本或归属发生变化时会重新提示。`)) return;
-    if(choice==="clear" && !window.confirm("只清空此任务已结束的冲突日志？待处理项和待执行选择会保留，不删除照片。")) return;
+    if(choice==="retry" && !await confirm(`下次备份将重新核对选中的 ${chosen.length} 项，并执行符合条件的删除或隔离规则，继续吗？`, { action: "重新核对", danger: true })) return;
+    if(choice==="dismiss" && !await confirm(`隐藏此任务当前的 ${count} 条待核验提示？不会删除照片。文件、云端版本或归属发生变化时会重新提示。`, { action: "隐藏提示" })) return;
+    if(choice==="clear" && !await confirm("只清空此任务已结束的冲突日志？待处理项和待执行选择会保留，不删除照片。", { action: "清空冲突日志", danger: true })) return;
     setBusy(true);
     try {
       if(choice==="dismiss") await api("dismiss-imports",{task_id:taskId,version,through:rows[0].id,count});
@@ -984,11 +988,12 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
     <div className="cf-task-name"><h2>{title}<span>{count}</span></h2><small>{email}</small></div>
     <button className="cf-clear" disabled={busy||!count} onClick={()=>apply("clear")}><Trash2 size={15}/>清空已结束日志</button></div>{body}</div>;
   return <details className="cf-account" open={open} onToggle={e=>{if(e.target===e.currentTarget)setOpen(e.currentTarget.open)}}>
-      <summary>{imports ? `已有文件待核验 · ${count} 项` : `备份异常记录（${count}）`}</summary>{imports && <p>这些文件已保留，不必逐项处理。同名、同大小不能证明归属；不会据此覆盖或删除。</p>}{body}</details>;
+      <summary>已有文件待核验 · {count} 项</summary><p>这些文件已保留，不必逐项处理。同名、同大小不能证明归属；不会据此覆盖或删除。</p>{body}</details>;
 
 }
 
 function App() {
+  const confirm = useConfirm();
   const [imported, select] = useState<NewTaskDraft>();
 
   const [conflictFilter,setConflictFilter]=useState("");
@@ -1557,8 +1562,8 @@ function App() {
   const rootEntries = Object.entries(s.archiveRoots ?? {});
   const needsFolderAuth = Boolean(s.noDefaultShare) && rootEntries.length === 0;
 
-  function dismissRun(rid: string) {
-    if (!window.confirm("放弃本次中止状态并将任务恢复为「立即备份」？（运行记录与已下载照片均会保留）")) return;
+  async function dismissRun(rid: string) {
+    if (!await confirm("放弃本次中止状态并将任务恢复为「立即备份」？（运行记录与已下载照片均会保留）", { action: "取消备份" })) return;
     setDismissedRuns((prev) => {
       const next = prev.includes(rid) ? prev : [...prev.slice(-49), rid];
       try {
@@ -2229,8 +2234,8 @@ function App() {
                                 <>
                                   {retrySample && item.linked && (
                                     <button type="button" className="btn-sm" disabled={s.writeBlocked || busy || !!job || !storeInfo.ok}
-                                      onClick={() => {
-                                        if (window.confirm("重新试备份最近 3 项到新的临时目录？"))
+                                      onClick={async () => {
+                                        if (await confirm("重新试备份最近 3 项到新的临时目录？", { action: "重新试备份" }))
                                           act("start", { action: "sample", task_id: id, version: item.version });
                                       }}>重新试备份</button>
                                   )}
@@ -2238,11 +2243,11 @@ function App() {
                                     <button
                                       type="button"
                                       disabled={s.writeBlocked || item.schedule?.pending || busy || !!job || !storeInfo.ok}
-                                      onClick={() => {
+                                      onClick={async () => {
                                       const prompt = resumable
                                           ? `继续备份「${title}」（${t.email}）到 ${storeInfo.fullPath}？（将自动跳过已下载文件，仅补下剩余部分）`
                                           : `立即备份「${title}」（${t.email}）到 ${storeInfo.fullPath}？`;
-                                        if (window.confirm(prompt)) {
+                                        if (await confirm(prompt, { action: resumable ? "继续备份" : "立即备份" })) {
                                           act("manual", { task_id: id, version: item.version, folder: t.folder });
                                         }
                                       }}
@@ -2546,6 +2551,7 @@ function App() {
                             .some(([peer, entry]) => peer !== id && entry?.task?.email === t.email
                               && entry.task.region === t.region);
                           const removeLabel = shared ? "删除任务" : "删除账号与任务";
+                          const storage = taskStorageInfo(s, t);
                           const last = item.recent?.[0];
                           const resumable = canRetry(last, "backup", dismissedRuns);
                           const retrySample = canRetry(last, "sample", dismissedRuns);
@@ -2557,12 +2563,18 @@ function App() {
                             normal: "会话正常",
                           };
                           return (
-                            <div key={id} className="account-card">
-                              <div className="account-card-head">
-                                <div>
-                                  <div className="account-card-title">{title}</div>
-                                  {destructiveSummary(t.advanced).length > 0 && <strong>已启用高危规则 · 冲突文件不会自动处理</strong>}
+                            <article key={id} className="account-card">
+                              <header className="account-card-head">
+                                <span className="account-card-icon" aria-hidden="true"><UserRound size={21} /></span>
+                                <div className="account-card-identity">
+                                  <h3 className="account-card-title">{title}</h3>
                                   <small>{t.email}</small>
+                                  <div className="account-card-status">
+                                    <span className={`pill ${!item.linked || ["expired", "renew", "late"].includes(item.reminder ?? "") ? "warn" : "ok"}`}>
+                                      {item.linked ? (remMap[item.reminder ?? "normal"] || "已认证") : "待认证"}
+                                    </span>
+                                    <small>{t.region === "cn" ? "中国大陆" : "国际区"}</small>
+                                  </div>
                                 </div>
                                 <button
                                   type="button"
@@ -2573,107 +2585,112 @@ function App() {
                                 >
                                   <Settings size={16} />
                                 </button>
-                              </div>
-                              {<ConflictList onChange={()=>refreshState(n=>n+1)} taskId={id} version={item.version}
-                                count={item.conflictCount ?? 0} latest={item.recent?.[0]?.id+":"+item.recent?.[0]?.stage} />}
+                              </header>
                               <dl className="account-card-meta">
-                                <dt>状态</dt>
-                                <dd>
-                                  <span className={`pill ${item.linked ? (item.reminder === "renew" || item.reminder === "late" ? "warn" : "ok") : "warn"}`}>
-                                    {item.linked ? (remMap[item.reminder ?? "normal"] || "已认证") : "待认证"}
-                                  </span>
-                                </dd>
-                                <dt>区域</dt>
-                                <dd>{t.region === "cn" ? "中国大陆" : "国际区"}</dd>
-                                <dt>最近完整备份</dt><dd>{item.lastVerified ? new Date(item.lastVerified * 1000).toLocaleString() : "暂无验证记录"}</dd>
-                                <dt>NAS 目录</dt>
-                                <dd>
-                                  <code>{taskStorageInfo(s, t).fullPath}</code>
-                                  {!taskStorageInfo(s, t).ok && <span className="pill bad" style={{ marginLeft: 6 }}>目录异常</span>}
-                                </dd>
-                                {item.destinationConflict && <dd role="alert">{item.destinationConflict}</dd>}
-                                {item.quarantineProblem && <dd role="alert">{item.quarantineProblem}</dd>}
-                                <dt>媒体范围</dt>
-                                <dd>{t.videos ? "照片、视频与实况" : "仅静态照片"}</dd>
-                                <dt>最近结果</dt>
-                                <dd>{last ? `${stages[last.stage] || last.stage} · ${new Date(last.started * 1000).toLocaleDateString("zh-CN")}` : "尚未运行"}</dd>
+                                <div className="account-card-path">
+                                  <dt><FolderOpen size={14} aria-hidden="true" /> NAS 目录</dt>
+                                  <dd>
+                                    <code>{storage.fullPath}</code>
+                                    {!storage.ok && <span className="pill bad">目录异常</span>}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt>最近完整备份</dt>
+                                  <dd>{item.lastVerified ? new Date(item.lastVerified * 1000).toLocaleString() : "暂无验证记录"}</dd>
+                                </div>
+                                <div>
+                                  <dt>最近结果</dt>
+                                  <dd>{last ? `${stages[last.stage] || last.stage} · ${new Date(last.started * 1000).toLocaleDateString("zh-CN")}` : "尚未运行"}</dd>
+                                </div>
+                                <div>
+                                  <dt>媒体范围</dt>
+                                  <dd>{t.videos ? "照片、视频与实况" : "仅静态照片"}</dd>
+                                </div>
                               </dl>
-                              <div className="account-card-actions">
+                              {destructiveSummary(t.advanced).length > 0 && (
+                                <p className="account-card-warning"><AlertTriangle size={15} aria-hidden="true" /> 已启用高危规则 · 冲突文件不会自动处理</p>
+                              )}
+                              {item.destinationConflict && <p className="inline-error" role="alert">{item.destinationConflict}</p>}
+                              {item.quarantineProblem && <p className="inline-error" role="alert">{item.quarantineProblem}</p>}
+                              <footer className="account-card-actions">
                                 <button
                                   type="button"
                                   className="btn-ghost btn-sm log-clear-btn"
                                   disabled={s.writeBlocked || item.schedule?.pending || busy || !!job}
-                                  onClick={() => {
+                                  onClick={async () => {
                                     const consequence = shared
                                       ? "会停止此任务的计划，其他任务和账号登录保持不变。"
                                       : "这是该账号的最后一个任务。删除后会移除此任务和 PhotoJetty 保存的登录会话。";
-                                    if (window.confirm(`${removeLabel}「${title}」？\n${consequence}\n不会删除 NAS 或 iCloud 中的照片，也不会删除 Apple 账号。`)) {
+                                    if (await confirm(`${removeLabel}「${title}」？\n${consequence}\n不会删除 NAS 或 iCloud 中的照片，也不会删除 Apple 账号。`, { action: removeLabel, danger: true })) {
                                       void act("task-delete", { task_id: id, version: item.version, scope: shared ? "task" : "account" }, 1);
                                     }
                                   }}
                                 >
                                   <Trash2 size={14} /> {removeLabel}
                                 </button>
-                                <button
-                                  type="button"
-                                  className="btn-ghost btn-sm"
-                                  disabled={s.writeBlocked || busy || !!job}
-                                  onClick={() => {
-                                    choose(id);
-                                    act("start", { action: "auth", version: item.version, task_id: id });
-                                  }}
-                                >
-                                  <ShieldCheck size={14} /> {item.linked ? "重新验证" : "验证登录"}
-                                </button>
-                                {item.linked && (
+                                <div className="account-card-backup-actions">
                                   <button
                                     type="button"
-                                    className="btn-ghost btn-sm"
-                                    title="临时测试下载，会新建 trial- 临时目录，测试后需手动清除"
-                                    disabled={s.writeBlocked || !taskStorageInfo(s, t).ok || busy || !!job}
+                                    className={item.linked ? "btn-ghost btn-sm" : "btn-sm"}
+                                    disabled={s.writeBlocked || busy || !!job}
                                     onClick={() => {
-                                      if (
-                                        window.confirm(
-                                          "「试备份」是临时测试下载（仅拉取最近 3 项），会在目标 NAS 目录下新建临时目录（trial-xxxx）。\n测试完成后需前往「系统设置 → 存储与清理」手动清除该目录，不会影响正式备份目录。\n\n确定开始试备份吗？",
-                                        )
-                                      ) {
-                                        choose(id);
-                                        act("start", { action: "sample", version: item.version, task_id: id });
-                                      }
+                                      choose(id);
+                                      act("start", { action: "auth", version: item.version, task_id: id });
                                     }}
                                   >
-                                    {retrySample ? "重新试备份" : "试备份"}
+                                    <ShieldCheck size={14} /> {item.linked ? "重新验证" : "验证登录"}
                                   </button>
-                                )}
-                                {item.linked && s.manual && (
-                                  <button
-                                    type="button"
-                                    className="btn-sm"
-                                    disabled={s.writeBlocked || item.schedule?.pending || busy || !!job || !taskStorageInfo(s, t).ok}
-                                    onClick={() => {
-                                      const prompt = resumable
-                                        ? `继续备份「${title}」（${t.email}）到 ${taskStorageInfo(s, t).fullPath}？（将自动跳过已下载文件，仅补下剩余部分）`
-                                        : `立即备份「${title}」到 ${taskStorageInfo(s, t).fullPath}？`;
-                                      if (window.confirm(prompt)) {
-                                        act("manual", { task_id: id, version: item.version, folder: t.folder });
-                                      }
-                                    }}
-                                  >
-                                    {resumable ? "继续备份" : "立即备份"}
-                                  </button>
-                                )}
-                                {resumable && last && (
-                                  <button
-                                    type="button"
-                                    className="btn-ghost btn-sm log-clear-btn"
-                                    disabled={clearingLogs || busy || !!job}
-                                    onClick={() => void dismissRun(last.id)}
-                                  >
-                                    取消备份
-                                  </button>
-                                )}
-                              </div>
-                            </div>
+                                  {item.linked && (
+                                    <button
+                                      type="button"
+                                      className="btn-ghost btn-sm"
+                                      title="临时测试下载，会新建 trial- 临时目录，测试后需手动清除"
+                                      disabled={s.writeBlocked || !storage.ok || busy || !!job}
+                                      onClick={async () => {
+                                        if (
+                                          await confirm(
+                                            "「试备份」是临时测试下载（仅拉取最近 3 项），会在目标 NAS 目录下新建临时目录（trial-xxxx）。\n测试完成后需前往「系统设置 → 存储与清理」手动清除该目录，不会影响正式备份目录。\n\n确定开始试备份吗？",
+                                            { action: retrySample ? "重新试备份" : "试备份" },
+                                          )
+                                        ) {
+                                          choose(id);
+                                          act("start", { action: "sample", version: item.version, task_id: id });
+                                        }
+                                      }}
+                                    >
+                                      {retrySample ? "重新试备份" : "试备份"}
+                                    </button>
+                                  )}
+                                  {resumable && last && (
+                                    <button
+                                      type="button"
+                                      className="btn-ghost btn-sm log-clear-btn"
+                                      disabled={clearingLogs || busy || !!job}
+                                      onClick={() => void dismissRun(last.id)}
+                                    >
+                                      取消备份
+                                    </button>
+                                  )}
+                                  {item.linked && s.manual && (
+                                    <button
+                                      type="button"
+                                      className="btn-sm"
+                                      disabled={s.writeBlocked || item.schedule?.pending || busy || !!job || !storage.ok}
+                                      onClick={async () => {
+                                        const prompt = resumable
+                                          ? `继续备份「${title}」（${t.email}）到 ${storage.fullPath}？（将自动跳过已下载文件，仅补下剩余部分）`
+                                          : `立即备份「${title}」到 ${storage.fullPath}？`;
+                                        if (await confirm(prompt, { action: resumable ? "继续备份" : "立即备份" })) {
+                                          act("manual", { task_id: id, version: item.version, folder: t.folder });
+                                        }
+                                      }}
+                                    >
+                                      {resumable ? "继续备份" : "立即备份"}
+                                    </button>
+                                  )}
+                                </div>
+                              </footer>
+                            </article>
                           );
                         })}
                     </div>
@@ -2743,8 +2760,8 @@ function App() {
                                   type="button"
                                   className="light"
                                   disabled={s.writeBlocked || !taskStorageInfo(s, task).ok || busy || !!job}
-                                  onClick={() => {
-                                    if (window.confirm("仅为已验证的本地副本写入 XMP。无法匹配的旧照片会跳过，不会下载或覆盖照片。确定运行一次？"))
+                                  onClick={async () => {
+                                    if (await confirm("仅为已验证的本地副本写入 XMP。无法匹配的旧照片会跳过，不会下载或覆盖照片。确定运行一次？", { action: "写入 XMP" }))
                                       start("xmp_only");
                                   }}
                                 >
@@ -2874,7 +2891,7 @@ function App() {
                         ? "重建基线"
                         : "小批试备份";
             async function clearOneRun(rid: string) {
-              if (!window.confirm("删除这条运行记录及其明细日志？已结束的冲突日志也会清空；待处理决定和照片会保留。")) return;
+              if (!await confirm("删除这条运行记录及其明细日志？已结束的冲突日志也会清空；待处理决定和照片会保留。", { action: "删除运行记录", danger: true })) return;
               setClearingLogs(true);
               try {
                 await api("run-logs-clear", { run_id: rid });
@@ -2888,7 +2905,7 @@ function App() {
               }
             }
             async function clearAllLogs() {
-              if (!window.confirm("清空所有已结束的运行记录、详细日志和失败计数？已结束的冲突日志也会清空；待处理决定和照片会保留。")) return;
+              if (!await confirm("清空所有已结束的运行记录、详细日志和失败计数？已结束的冲突日志也会清空；待处理决定和照片会保留。", { action: "清空运行记录", danger: true })) return;
               setClearingLogs(true);
               try {
                 await api("run-logs-clear", {});
@@ -3209,4 +3226,4 @@ if (gateway)
       </main>,
     );
   }, { once: true });
-root.render(<App />);
+root.render(<ConfirmProvider><App /></ConfirmProvider>);
