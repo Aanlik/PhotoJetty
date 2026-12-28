@@ -938,6 +938,7 @@ class DownloadResult(NamedTuple):
     """every requested file is on disk now, downloaded earlier or in this run"""
     created_paths: tuple[str, ...] = ()
     expected_paths: tuple[str, ...] = ()
+    conflicts: tuple[dict[str, Any], ...] = ()
 
 
 NOT_DOWNLOADED = DownloadResult(downloaded=False, present=False)
@@ -1054,6 +1055,14 @@ def download_builder(
     downloaded_any = False
     created_paths: list[str] = []
     expected_paths: list[str] = []
+    managed = bool(os.environ.get("PHOTOJETTY_SUMMARY_PATH"))
+    conflicts: list[dict[str, Any]] = []
+
+    def conflict(reason, path, expected=None, actual=None):
+        conflicts.append(dict(reason=reason, path=path, expected=expected, actual=actual,
+                              asset=photo._asset_record.get("recordName"),
+                              version=photo._asset_record.get("recordChangeTag")))
+
     # nothing is written in --only-print-filenames mode
     present = not only_print_filenames and not inspect_only
     # --until-found counts photos, not files: with several sizes, a photo counts once when
@@ -1150,6 +1159,14 @@ def download_builder(
                     original_download_path = None
                     logger.debug("%s deduplicated", truncate_middle(download_path, 96))
                     file_exists = exists_in_run(download_path)
+                    if managed and file_exists and size_in_run(download_path) != photo_size:
+                        conflict("size", download_path, photo_size, size_in_run(download_path))
+                        logger.error("Existing candidate %s has %d bytes; expected %d. Keeping both originals.",
+                                     download_path, size_in_run(download_path), photo_size)
+                        present = False
+                        found_missing = True
+                        counter.reset()
+                        continue
             if file_exists:
                 found_existing = True
                 logger.debug("%s already exists", truncate_middle(download_path, 96))
@@ -1236,6 +1253,9 @@ def download_builder(
                         keep_existing=keep_existing,
                     )
                     if update is None:
+                        if managed and download_path in sidecars.failed_writes:
+                            present = False
+                            conflict("xmp", sidecar_path)
                         continue
                     owner, content = update
                 elif keep_existing:
@@ -1260,8 +1280,14 @@ def download_builder(
                         if isinstance(error, InvalidXMPError):
                             # Keep the item in iCloud without aborting unrelated local cleanup.
                             sidecars.preserve(download_path)
+                    if managed:
+                        present = False
+                        conflict("xmp", sidecar_path)
                     logger.warning("Could not write XMP sidecar %s: %s", sidecar_path, error)
                 else:
+                    if managed and not dry_run and not written:
+                        conflict("xmp", sidecar_path)
+                        present = False
                     if not dry_run and not sidecar_existed and os.path.isfile(sidecar_path):
                         created_paths.append(sidecar_path)
                     elif not dry_run and not written and sidecars is not None:
@@ -1336,6 +1362,12 @@ def download_builder(
                             lp_download_path = add_size_suffix(lp_download_path, lp_photo_size)
                             logger.debug("%s deduplicated", truncate_middle(lp_download_path, 96))
                             lp_file_exists = exists_in_run(lp_download_path)
+                            if managed and lp_file_exists and size_in_run(lp_download_path) != lp_photo_size:
+                                conflict("size", lp_download_path, lp_photo_size, size_in_run(lp_download_path))
+                                logger.error("Existing live video %s has the wrong size; keeping both originals", lp_download_path)
+                                present = False
+                                found_missing = True
+                                counter.reset()
                     if lp_file_exists:
                         found_existing = True
                         logger.debug("%s already exists", truncate_middle(lp_download_path, 96))
@@ -1379,6 +1411,7 @@ def download_builder(
         downloaded=downloaded_any and present,
         present=present,
         created_paths=tuple(created_paths),
+        conflicts=tuple(conflicts),
         expected_paths=tuple(dict.fromkeys(expected_paths)),
     )
 
@@ -2371,7 +2404,11 @@ def core_single_run(
                                     else NOT_DOWNLOADED
                                 )
                                 summary_stats["assets_scanned"] += 1
-                                if not passer_result:
+                                if download_result.conflicts:
+                                    summary_stats.setdefault("conflicts", []).extend(download_result.conflicts)
+                                if download_result.conflicts and user_config.xmp_sidecar_only:
+                                    summary_stats["assets_failed"] += 1
+                                elif not passer_result:
                                     summary_stats["assets_filtered"] += 1
                                 elif download_result.downloaded:
                                     summary_stats["assets_downloaded"] += 1

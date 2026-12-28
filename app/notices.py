@@ -160,7 +160,7 @@ class Notices:
         if kind == 'renew' and late_at is not None and self.clock.now >= late_at:
             subject = subject.rsplit(' · ',1)[0] + ' · 建议重新认证'
         account = kind in ('renew','expired')
-        if account or kind in ('storage','deadline','stream_exhausted'):
+        if account or kind in ('storage','deadline','stream_exhausted','incomplete'):
             label = '检查存储' if alert_action(kind,detail)=='storage' else '查看运行记录'
             if self.ingress and self.ingress.origin:
                 base = self.ingress.origin + getattr(self.ingress,'prefix','')
@@ -234,18 +234,21 @@ class Notices:
                           resolved=closed is not None,can_resend=eligible)
             if event is not None:
                 record['attempts'] = self.audit(key)
-                if kind in ('storage','deadline','stream_exhausted'):
+                if kind in ('storage','deadline','stream_exhausted','incomplete'):
                     record['action'] = alert_action(kind,detail)
                     if isinstance(first_run,str) and re.fullmatch('[a-f0-9]{24}',first_run):
                         record['runId'] = first_run
                     if first_task and re.fullmatch(r'主任务|任务 [0-9a-f]{8}',first_task):
                         record['firstTask']=first_task
-                    if kind in ('deadline','stream_exhausted'):
+                    if kind in ('deadline','stream_exhausted','incomplete'):
                         record.update(source='正式备份' if scope.endswith(':backup') else '小批试备份',
-                                      reason='引擎超过时限，已中止' if kind=='deadline' else '流传输重试耗尽，任务已中止')
+                                      reason='引擎超过时限，已中止' if kind=='deadline' else '有文件未核实，请查看运行记录' if kind=='incomplete' else '流传输重试耗尽，任务已中止')
                     else:
                         record.update(source='任务目录' if detail in TARGET else '归档存储',
                                       reason=TARGET.get(detail) or STORAGE.get(detail,'存储检查未通过'))
+                elif kind=='cleanup_hold':
+                    record.update(source='正式备份', reason='旧任务含清理规则，需改为仅下载或保持暂停')
+                    record['firstTask']=first_task
                 elif kind in ('renew','expired') and re.fullmatch(r'[0-9a-f]{32}',scope):
                     record['source']='账号 '+scope[:8]
                     if account_target and closed is None:
@@ -314,6 +317,19 @@ class Notices:
                         f'{stamp}，{alias} · {label} · {name}超过引擎时限，已中止。请查看运行记录。')
         return self._record(scope,'timeout',message,occurred=occurred,first_task=label,run_id=run_id)
 
+    def cleanup_hold(self,scope,alias,label,blocked):
+        if blocked:
+            return self._record(scope,'legacy_cleanup',Message('cleanup_hold',f'{alias} · 正式备份已暂停',
+                f'{label} 包含旧版删除或隔离规则，正式备份未获准运行。请核对备份范围，在高级设置中选择「改为仅下载」并保存；也可以保持暂停。'),first_task=label)
+        with self.db:
+            self.db.execute("UPDATE notice SET closed=? WHERE kind='cleanup_hold' AND scope=? AND closed IS NULL",
+                            (self.clock.now,scope))
+
+    def incomplete(self,scope,alias,label,action,occurred,*,run_id=None):
+        message=Message('incomplete', f'{alias} · 备份未完整完成',
+                        f'{label} 有文件未能验证或下载未完成。请查看运行记录，不要据此清理原件。')
+        return self._record(scope,'incomplete',message,occurred=occurred,first_task=label,run_id=run_id)
+
     def exhausted(self,scope,alias,label,action,occurred,*,run_id=None):
         name='正式备份' if action=='backup' else '小批试备份'
         stamp=datetime.fromtimestamp(occurred,UTC).isoformat()
@@ -324,7 +340,7 @@ class Notices:
 
     def resolve_engine_faults(self,scope):
         with self.db:
-            self.db.execute("""UPDATE notice SET closed=? WHERE kind IN ('deadline','stream_exhausted')
+            self.db.execute("""UPDATE notice SET closed=? WHERE kind IN ('deadline','stream_exhausted','incomplete')
                             AND scope=? AND closed IS NULL""",(self.clock.now,scope))
 
     def storage(self, location, reason, audience, *, aborted, occurred=None, run_id=None):

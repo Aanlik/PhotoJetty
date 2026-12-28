@@ -77,23 +77,6 @@ def _advanced_args(task, action):
             out.extend(['--skip-created-before', start_iso])
         if stop_iso is not None:
             out.extend(['--skip-created-after', stop_iso])
-    if action == 'backup':
-        if adv.auto_delete:
-            out.append('--auto-delete')
-        if adv.prune_orphans:
-            out.append('--prune-orphans')
-        if adv.prune_orphans_adopt_existing:
-            out.append('--prune-orphans-adopt-existing')
-        if adv.delete_after_download:
-            out.append('--delete-after-download')
-        if adv.keep_icloud_recent_days is not None:
-            out.extend(['--keep-icloud-recent-days', str(adv.keep_icloud_recent_days)])
-        if adv.delete_list is not None:
-            out.extend(['--delete-list', adv.delete_list])
-        if adv.delete_list_allow_undated:
-            out.append('--delete-list-allow-undated')
-        if adv.delete_list_max is not None:
-            out.extend(['--delete-list-max', str(adv.delete_list_max)])
     if action in ('backup', 'xmp_only', 'rebuild_baseline'):
         prefix = '' if task.folder == '.' else '../'
         for attr, flag in (
@@ -135,6 +118,10 @@ def preview_options(task, action='backup'):
 
 
 def command(task, action, session):
+    if action == 'rebuild_baseline':
+        raise ValueError('自动清理停用期间不能重新认领旧文件')
+    if action == 'backup' and task.advanced and task.advanced.has_destructive():
+        raise ValueError('旧任务包含清理规则，请明确改为仅下载后再运行')
     common = ['--domain', task.region, '--cookie-directory', str(session)]
     if action == 'verify':
         return cli_policy.validate_argv(
@@ -168,7 +155,6 @@ def command(task, action, session):
     return cli_policy.validate_argv(
         action,
         args,
-        allow_destructive=bool(action == 'backup' and adv and adv.has_destructive()),
     )
 
 
@@ -348,10 +334,7 @@ def execute(task, action, session, job, folder):
         summary_file = None
         if action in ('backup', 'sample', 'xmp_only', 'rebuild_baseline') and session is not None:
             summary_file = Path(session) / '.photojetty-summary.json'
-            try:
-                summary_file.unlink(missing_ok=True)
-            except OSError:
-                pass
+            summary_file.unlink(missing_ok=True)
             env['PHOTOJETTY_SUMMARY_PATH'] = str(summary_file)
         if action == 'rebuild_baseline':
             env['PHOTOJETTY_REBUILD_BASELINE'] = '1'
@@ -373,5 +356,9 @@ def execute(task, action, session, job, folder):
                         job.engine_summary = parsed
                 except (OSError, ValueError):
                     pass
+            if summary_file is not None and (not isinstance(job.engine_summary, dict)
+                    or job.engine_summary.get('listing_complete') is not True
+                    or type(job.engine_summary.get('assets_failed')) is not int):
+                raise Stop('incomplete')
         finally:
             drain(proc)

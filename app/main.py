@@ -18,6 +18,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import backup_conflicts
 from .gateway import Gateway, listener
 from . import deployment
 from . import config as task_config
@@ -388,6 +389,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
             def attach_discovery(desc, plan):
                 snap = plan.config.read()
                 if snap.task:
+                    desc['conflicts'] = backup_conflicts.records(runner.db,plan.task_id,snap.task)
                     desc['discovery'] = discovery_cache.get(snap.task.identity)
                 else:
                     desc['discovery'] = None
@@ -435,6 +437,17 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
             raise HTTPException(401)
         try:
             data = await req.json()
+            if op=='conflict-decision':
+                if (not isinstance(data,dict) or set(data)!={'task_id','version','id','run','keep'}
+                        or type(data['id']) is not int or type(data['keep']) is not bool
+                        or not all(isinstance(data[k],str) for k in ('task_id','version','run'))):
+                    raise ValueError
+                with runner.lock:
+                    snap=catalog.lookup(data['task_id']).config.read()
+                    if not snap.task or snap.version!=data['version'] or not backup_conflicts.decide(
+                            runner.db,data['task_id'],snap.task,data['id'],data['run'],data['keep']):
+                        raise Conflict
+                return {}
             if op=='storage-check':
                 if data!={}:
                     raise ValueError
@@ -914,10 +927,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         return dict(id=key)
                     saved_task = config.read().task
                     _migrate_owner_marker(old_task, saved_task, volume, runner.state)
-                    baseline_reset = _reset_auto_delete_baseline(
-                        old_task, saved_task, volume, runner.state
-                    )
-                    return {'baseline_reset': True} if baseline_reset else {}
+                    return {}
                 elif op in ('start','manual'):
                     snap = config.read()
                     if not snap.task or snap.version != data['version']:
@@ -932,7 +942,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         action = 'backup'
                     else:
                         action = data['action']
-                        if action not in ('auth','sample','xmp_only','list_names','rebuild_baseline'):
+                        if action not in ('auth','sample','xmp_only','list_names'):
                             raise HTTPException(403)
                     # A replaced session can invalidate the link without changing the TOML.
                     if notice_id is not None:
@@ -940,6 +950,8 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         target=dict(id=plans.task_id,version=snap.version)
                         if not rows or target not in rows[0].get('targets',[]):
                             raise Conflict
+                    if action == 'backup' and snap.task.advanced and snap.task.advanced.has_destructive():
+                        raise HTTPException(409, '旧任务含清理规则，请在高级设置中改为仅下载')
                     if action != 'auth' and not runner.linked(snap.task):
                         raise Conflict
                     return dict(id=runner.start(snap.task,action,task_id=plans.task_id))

@@ -6,7 +6,7 @@ type Status = "sent" | "sending" | "failed" | "unknown" | "local" | "skipped";
 type RecordRow = {
   id: number;
   kind:
-    "stream_exhausted" | "deadline" | "storage" | "renew" | "expired" | "test";
+    "cleanup_hold" | "incomplete" | "stream_exhausted" | "deadline" | "storage" | "renew" | "expired" | "test";
   delivery: Status;
   occurred: number;
   resolved: boolean;
@@ -38,6 +38,8 @@ const status = {
 };
 const kind = {
   test: "本地投递测试",
+  cleanup_hold: "旧任务已暂停",
+  incomplete: "备份未完整完成",
   storage: "严重存储异常",
   stream_exhausted: "引擎流传输重试耗尽",
   deadline: "引擎运行超时",

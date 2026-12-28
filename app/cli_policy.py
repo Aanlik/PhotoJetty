@@ -1,4 +1,4 @@
-"""Runtime allowlist matching the 66 official icloudpd v1.36.2 long options."""
+"""Runtime allowlist for the supported PhotoJetty command surface."""
 from __future__ import annotations
 
 SAFE_USER_OPTIONS: frozenset[str] = frozenset({
@@ -207,10 +207,7 @@ def validate_argv(
             or argv[3] != spec['module']):
         raise ValueError(f'unexpected entrypoint for action: {action}')
 
-    destructive_ok = bool(allow_destructive and action == 'backup')
     allowed: frozenset[str] = spec['allowed']  # type: ignore[assignment]
-    if destructive_ok:
-        allowed = allowed | DESTRUCTIVE_USER_OPTIONS
     required: frozenset[str] = spec['required']  # type: ignore[assignment]
     seen: set[str] = set()
     i = 4
@@ -224,7 +221,6 @@ def validate_argv(
             raise ValueError(f'forbidden option: {token}')
         if (
             token in DESTRUCTIVE_USER_OPTIONS
-            and not destructive_ok
             and not (action == 'rebuild_baseline' and token == '--auto-delete')
         ):
             raise ValueError(f'destructive option not enabled: {token}')
@@ -234,7 +230,7 @@ def validate_argv(
             raise ValueError(f'option {token} not allowed for action {action}')
         seen.add(token)
         if token in VALUED_OPTIONS:
-            if i + 1 >= len(argv) or not isinstance(argv[i + 1], str):
+            if i + 1 >= len(argv) or not isinstance(argv[i + 1], str) or argv[i + 1].startswith('--'):
                 raise ValueError(f'missing value for option: {token}')
             i += 2
         else:

@@ -11,6 +11,7 @@ export type RunSummary = {
   files_downloaded?: number;
   skipped: number;
   failed_assets?: number;
+  conflicts?: {reason: string; path: string; expected: number | null; actual: number | null}[];
   rebuilt_bound?: number;
   deleted: number;
   errors: number;
@@ -233,6 +234,11 @@ export function RunLogsPanel({
             >
               {summary.scope_label}
             </span>
+            {!!summary.conflicts?.length && <details>
+              <summary>已保留原件 · {summary.conflicts.length} 项待核对</summary>
+              <ul>{summary.conflicts.map((c,i) => <li key={i}>{c.path}：{c.reason === "size"
+                ? `应有 ${c.expected} 字节，实际 ${c.actual} 字节` : "XMP 未能确认写入"}。本次未清理。</li>)}</ul>
+            </details>}
             {summary.scope_reasons.length > 0 && (
               <div className="coverage-reasons">
                 {summary.scope_reasons.map((reason, idx) => (

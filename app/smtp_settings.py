@@ -137,7 +137,7 @@ class SMTPSettings:
             k for k in ('renew','expired','storage','test')
             if active and (k == 'test' or getattr(cfg,k)))
         if 'storage' in self.notices.subscriptions:
-            self.notices.subscriptions |= {'deadline','stream_exhausted'}
+            self.notices.subscriptions |= {'deadline','stream_exhausted','incomplete','cleanup_hold'}
         self.notices.send = None
         if active:
             def prepare():

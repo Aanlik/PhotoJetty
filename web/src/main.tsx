@@ -107,11 +107,13 @@ type Run = {
   } | null;
 };
 type State = {
+  conflicts?: {id:number; run:string; keep:boolean; path:string; reason:string; expected:number|null; actual:number|null}[];
   id?: string;
   others?: Record<
     string,
     Pick<
       State,
+      | "conflicts"
       | "recent"
       | "version"
       | "linked"
@@ -1961,7 +1963,7 @@ function App() {
                         );
                         const resumable = Boolean(
                           !taskActive &&
-                            last &&
+                            last?.action === "backup" &&
                             !dismissedRuns.includes(last.id) &&
                             ["cancelled", "interrupted", "incomplete", "timeout"].includes(last.stage),
                         );
@@ -2108,7 +2110,8 @@ function App() {
                                       type="button"
                                       disabled={s.writeBlocked || item.schedule?.pending || busy || !!job || !storeInfo.ok}
                                       onClick={() => {
-                                        const prompt = resumable
+                                        if (destructiveSummary(t.advanced).length) { window.alert("旧任务含清理规则，正式备份已暂停。请在高级设置中改为仅下载。"); return; }
+                                      const prompt = resumable
                                           ? `继续备份「${title}」（${t.email}）到 ${storeInfo.fullPath}？（将自动跳过已下载文件，仅补下剩余部分）`
                                           : `立即备份「${title}」（${t.email}）到 ${storeInfo.fullPath}？`;
                                         if (window.confirm(prompt)) {
@@ -2413,7 +2416,7 @@ function App() {
                           const title = item.taskName || item.taskAlias || t.folder;
                           const last = item.recent?.[0];
                           const resumable = Boolean(
-                            last &&
+                            last?.action === "backup" &&
                               !dismissedRuns.includes(last.id) &&
                               ["cancelled", "interrupted", "incomplete", "timeout"].includes(last.stage),
                           );
@@ -2429,6 +2432,7 @@ function App() {
                               <div className="account-card-head">
                                 <div>
                                   <div className="account-card-title">{title}</div>
+                                  {destructiveSummary(t.advanced).length > 0 && <strong>备份已暂停：旧任务含清理规则</strong>}
                                   <small>{t.email}</small>
                                 </div>
                                 <button
@@ -2441,6 +2445,14 @@ function App() {
                                   <Settings size={16} />
                                 </button>
                               </div>
+                              {!!item.conflicts?.length && <details><summary>备份异常记录（{item.conflicts.length}）</summary>
+                                {item.conflicts.map(c => <p key={c.id}><strong>{c.path}</strong><br/>
+                                  {c.reason === "size" ? `本地 ${c.actual} 字节，云端应为 ${c.expected} 字节。` : "未能确认 XMP 写入。"}
+                                  {c.keep ? "已选择保留原件。" : "未处理，两端保留。"}
+                                  <button type="button" disabled={busy} onClick={() => act("conflict-decision", {task_id:id,version:item.version,id:c.id,run:c.run,keep:!c.keep})}>
+                                    {c.keep ? "撤回选择" : "保留原件"}</button>
+                                </p>)}
+                              </details>}
                               <dl className="account-card-meta">
                                 <dt>状态</dt>
                                 <dd>
@@ -2492,32 +2504,13 @@ function App() {
                                     试备份
                                   </button>
                                 )}
-                                {item.linked && (
-                                  <button
-                                    type="button"
-                                    className="btn-ghost btn-sm"
-                                    title="重新扫描云端图库并将本地已有文件重新绑定至自动删除基线（不下载、不删除照片）"
-                                    disabled={s.writeBlocked || !taskStorageInfo(s, t).ok || busy || !!job}
-                                    onClick={() => {
-                                      if (
-                                        window.confirm(
-                                          `「重建本地基线」会扫描 iCloud 图库，并将「${taskStorageInfo(s, t).fullPath}」中已存在的匹配文件重新登记到 .icloudpd-autodelete.json。\n\n此操作不会下载新照片，也不会删除任何本地或云端照片。\n\n确定开始重建基线吗？`,
-                                        )
-                                      ) {
-                                        choose(id);
-                                        act("start", { action: "rebuild_baseline", version: item.version, task_id: id });
-                                      }
-                                    }}
-                                  >
-                                    重建基线
-                                  </button>
-                                )}
                                 {item.linked && s.manual && (
                                   <button
                                     type="button"
                                     className="btn-sm"
                                     disabled={s.writeBlocked || item.schedule?.pending || busy || !!job || !taskStorageInfo(s, t).ok}
                                     onClick={() => {
+                                      if (destructiveSummary(t.advanced).length) { window.alert("旧任务含清理规则，正式备份已暂停。请在高级设置中改为仅下载。"); return; }
                                       const prompt = resumable
                                         ? `继续备份「${title}」（${t.email}）到 ${taskStorageInfo(s, t).fullPath}？（将自动跳过已下载文件，仅补下剩余部分）`
                                         : `立即备份「${title}」到 ${taskStorageInfo(s, t).fullPath}？`;

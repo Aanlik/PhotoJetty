@@ -244,6 +244,8 @@ class Scheduler:
             if expected_version is not None and snap.version != expected_version:
                 return None
             due = self._sync(snap,now)
+            if snap.task and snap.task.advanced and snap.task.advanced.has_destructive():
+                return None
             if due is None or due > now:
                 return None
             if self.db.execute('SELECT 1 FROM schedule_pause WHERE account_id=?',

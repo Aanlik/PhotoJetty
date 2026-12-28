@@ -12,6 +12,7 @@ import time
 import uuid
 from pathlib import Path
 
+from . import backup_conflicts
 from .config import task_folders
 from .authorized_mounts import resolve_volume
 from .volume import RootFault, TargetFault
@@ -185,6 +186,8 @@ def build_run_summary(
         'duration_sec': max(0, int(finished) - int(started)),
         'completed_traversal': scope != 'incomplete',
     }
+    if engine_summary and engine_summary.get('conflicts'):
+        result['conflicts'] = engine_summary['conflicts']
     if rebuilt_bound is not None:
         result['rebuilt_bound'] = rebuilt_bound
     return result
@@ -292,6 +295,7 @@ class Runner:
             CREATE TABLE IF NOT EXISTS sessions(
                 id TEXT PRIMARY KEY, generation TEXT, refreshed INTEGER, needs_auth INTEGER);
         """)
+        backup_conflicts.init(self.db)
         run_cols = {row[1] for row in self.db.execute('PRAGMA table_info(runs)')}
         if 'summary' not in run_cols:
             self.db.execute('ALTER TABLE runs ADD COLUMN summary TEXT')
@@ -607,6 +611,8 @@ class Runner:
                 fault='deadline'
         except Stop as error:
             status = error.status if isinstance(error.status,str) and error.status in TERMINAL else 'unknown'
+            if status == 'incomplete' and job.action in ('backup','sample'):
+                fault='incomplete'
         except RootFault as exc:
             fault=exc.reason
             status='storage_lost'
@@ -697,6 +703,8 @@ class Runner:
                 self.db.execute('UPDATE sessions SET needs_auth=1 WHERE id=?',
                                 (task.identity,))
                 record_auth(self.db, task.identity, self._now(), verified=False)
+            if job.action == 'backup' and job.engine_summary and job.engine_summary.get('conflicts'):
+                backup_conflicts.observe(self.db,job.task_id or 'primary',task,job.id,job.engine_summary['conflicts'])
             summary = build_run_summary(
                 task,
                 job.action,

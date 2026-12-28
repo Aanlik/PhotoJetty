@@ -1,12 +1,14 @@
 """Handles file downloads with retries and error handling"""
 
-import base64
+import ctypes
 import datetime
 import errno
 import logging
 import os
 import re
 import stat
+import sys
+import tempfile
 import time
 from functools import partial
 from typing import Callable
@@ -50,14 +52,21 @@ def _publish_no_overwrite(
             errno.ENOSYS,
         ):
             raise
-        if os.path.lexists(download_path):
-            logger.warning("Destination already exists, refusing to overwrite: %s", download_path)
-            try:
+        # A check followed by rename can overwrite a file another writer just created.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+            result = libc.renamex_np(os.fsencode(temp_download_path), os.fsencode(download_path), 4)  # RENAME_EXCL
+        elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+            result = libc.renameat2(-100, os.fsencode(temp_download_path), -100, os.fsencode(download_path), 1)  # RENAME_NOREPLACE
+        else:
+            raise OSError(errno.ENOTSUP, "Filesystem cannot publish without overwriting")
+        if result != 0:
+            err = ctypes.get_errno()
+            if err == errno.EEXIST:
+                logger.warning("Destination already exists, refusing to overwrite: %s", download_path)
                 os.unlink(temp_download_path)
-            except OSError:
-                pass
-            return False
-        os.rename(temp_download_path, download_path)
+                return False
+            raise OSError(err, os.strerror(err))
         return True
     try:
         os.unlink(temp_download_path)
@@ -257,11 +266,18 @@ def download_media(
     if not mkdirs_local(logger, download_path):
         return False
 
-    checksum = base64.b64decode(version.checksum)
-    checksum32 = base64.b32encode(checksum).decode()
-    download_dir = os.path.dirname(download_path)
-    temp_download_path = os.path.join(download_dir, checksum32) + temp_suffix
+    # Only resume bytes written by this invocation. Never consume or remove a
+    # pre-existing partial from the archive, even when its name and size match.
+    if not dry_run:
+        with tempfile.TemporaryDirectory(prefix=".photojetty-", dir=os.path.dirname(download_path) or ".") as staging:
+            return _download_to_temp(logger, dry_run, icloud, photo, download_path, version,
+                                     size, filename_builder, os.path.join(staging, "media" + temp_suffix))
+    return _download_to_temp(logger, dry_run, icloud, photo, download_path, version,
+                             size, filename_builder, download_path + temp_suffix)
 
+
+def _download_to_temp(logger, dry_run, icloud, photo, download_path, version, size,
+                      filename_builder, temp_download_path):
     download_local = (
         partial(download_response_to_path_dry_run, logger)
         if dry_run

@@ -179,7 +179,7 @@ class ScheduleAdmin:
         sync_required=current and self._needs_sync(snap,state)
         due=None
         label=None
-        if not isinstance(rule,Manual) and not pending and not sync_required:
+        if not isinstance(rule,Manual) and not pending and not sync_required and not (task.advanced and task.advanced.has_destructive()):
             if state and snap.task==task and state['version']==snap.version:
                 due=Scheduler.recovered_due(db,state,rule,int(state['due']))
             else:
