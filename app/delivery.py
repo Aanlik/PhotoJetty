@@ -120,13 +120,13 @@ class DeliveryLedger:
                                   WHERE event=? ORDER BY id""",(event,))
         return [dict(zip(('mode','actor','at','outcome'),row)) for row in rows]
 
-    def eligible(self, event, expected, subscriptions):
+    def eligible(self, event, subscriptions):
         row = self.db.execute("""
             SELECT n.kind FROM notice n
             JOIN notice_message m ON n.id=m.event
-            WHERE n.id=? AND n.closed IS NULL AND n.delivery=?
+            WHERE n.id=? AND n.closed IS NULL AND n.delivery='unknown'
             AND NOT EXISTS (SELECT 1 FROM delivery_attempt WHERE event=n.id AND mode='manual')
-        """,(event,expected)).fetchone()
+        """,(event,)).fetchone()
         return row is not None and row[0] in subscriptions
 
     def claim(self, event, mode):
@@ -144,7 +144,7 @@ class DeliveryLedger:
 
     def review(self, event, token, subscriptions):
         if (not self.admin or not self.admin.valid(token)
-                or not self.eligible(event,'unknown',subscriptions)):
+                or not self.eligible(event,subscriptions)):
             raise PermissionError
         review = Review(secrets.token_urlsafe(24))
         self.pending[event] = (token,review.nonce,self.clock.now+300)

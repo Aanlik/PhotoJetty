@@ -20,7 +20,7 @@ from pyicloud_ipd.exceptions import (
     PyiCloudConnectionErrorException,
     PyiCloudServiceUnavailableException,
 )
-from pyicloud_ipd.services.photos import PhotoAlbum, PhotoLibrary
+from pyicloud_ipd.services.photos import PhotoLibrary
 
 
 class Inventory(PhotoLibrary):
@@ -33,7 +33,7 @@ class Inventory(PhotoLibrary):
         return records
 
 
-def _inventory(library: PhotoLibrary) -> tuple[list[dict[str, str | None]], dict[str, PhotoAlbum]]:
+def catalog(library: PhotoLibrary) -> list[dict[str, str | None]]:
     if library.endpoint_type == "shared":
         raise ValueError("Album listing unavailable")
     view = Inventory(
@@ -65,19 +65,7 @@ def _inventory(library: PhotoLibrary) -> tuple[list[dict[str, str | None]], dict
                 "key": name if selectable else None,
             }
         )
-    return rows, lookup
-
-
-def catalog(library: PhotoLibrary) -> list[dict[str, str | None]]:
-    return _inventory(library)[0]
-
-
-def sole_user_album(library: PhotoLibrary) -> PhotoAlbum:
-    rows, lookup = _inventory(library)
-    keys = [row["key"] for row in rows if row["kind"] == "user"]
-    if len(keys) != 1 or keys[0] is None:
-        raise ValueError("Expected one unambiguous user album")
-    return lookup[keys[0]]
+    return rows
 
 
 def discover(

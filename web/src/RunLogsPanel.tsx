@@ -12,7 +12,7 @@ export type RunSummary = {
   skipped: number;
   failed_assets?: number;
   pending_import?: number;
-  conflicts?: {reason: string; path: string; expected: number | null; actual: number | null}[];
+  conflict_count?: number;
   rebuilt_bound?: number;
   deleted: number;
   quarantined?: number;
@@ -72,6 +72,7 @@ export function RunLogsPanel({
   active = false,
   title,
   summary,
+  onConflicts,
   onClear,
   clearing = false,
   refreshKey = 0,
@@ -80,6 +81,7 @@ export function RunLogsPanel({
   active?: boolean;
   title?: string;
   summary?: RunSummary | null;
+  onConflicts?: () => void;
   onClear?: () => void;
   clearing?: boolean;
   refreshKey?: number;
@@ -238,13 +240,14 @@ export function RunLogsPanel({
             >
               {summary.scope_label}
             </span>
-            {!!summary.conflicts?.length && <details>
-              <summary>已保留原件 · {summary.conflicts.length} 项待核对</summary>
-              <ul>{summary.conflicts.map((c,i) => <li key={i}>{c.path}：{c.reason === "size"
-                ? `应有 ${c.expected} 字节，实际 ${c.actual} 字节` : "XMP 未能确认写入"}。本次未清理。</li>)}</ul>
-            </details>}
             {summary.cleanup_notice && (
               <p className="coverage-cleanup-notice"><strong>清理未完成：</strong>{summary.cleanup_notice}</p>
+            )}
+            {!!summary.conflict_count && (
+              <>
+                <span>本次运行发现 {summary.conflict_count} 项冲突</span>
+                {onConflicts && <button className="link-btn" onClick={onConflicts}>查看当前冲突</button>}
+              </>
             )}
             {summary.scope_reasons.length > 0 && (
               <div className="coverage-reasons">

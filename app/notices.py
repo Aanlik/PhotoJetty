@@ -80,6 +80,10 @@ class Notices:
         if not any(row[1]=='first_run' for row in self.db.execute('PRAGMA table_info(notice)')):
             self.db.execute('ALTER TABLE notice ADD COLUMN first_run TEXT')
         self.ledger = DeliveryLedger(self.db,clock,admin)
+        # Retire old holds once at startup, including those for removed tasks.
+        with self.db:
+            self.db.execute("UPDATE notice SET closed=? WHERE kind='cleanup_hold' AND closed IS NULL",
+                            (clock.now,))
 
     def close(self):
         self.db.close()
@@ -231,7 +235,7 @@ class Notices:
         rows = []
         for key,kind,at,outcome,closed,scope,detail,first_task,first_run in self.db.execute(sql+" ORDER BY id DESC LIMIT 31",args):
             eligible = (outcome == 'unknown' and closed is None and
-                        bool(self.ledger.eligible(key,'unknown',self.subscriptions)))
+                        bool(self.ledger.eligible(key,self.subscriptions)))
             record = dict(id=key,kind=kind,occurred=at,delivery=outcome,
                           resolved=closed is not None,can_resend=eligible)
             if event is not None:
@@ -265,21 +269,11 @@ class Notices:
 
     def resend(self, event, token, nonce, *, confirmed):
         self.ledger.confirm(event,token,nonce,confirmed)
-        result = self._repeat(event,'manual')
-        if result is None:
-            raise PermissionError
-        return result
-
-    def retry_failed(self, event):
-        return self._repeat(event,'retry')
-
-    def _repeat(self, event, mode):
-        expected = 'unknown' if mode == 'manual' else 'failed'
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
-            if not self.ledger.eligible(event,expected,self.subscriptions):
-                return None
-            attempt = self.ledger.claim(event,mode)
+            if not self.ledger.eligible(event,self.subscriptions):
+                raise PermissionError
+            attempt = self.ledger.claim(event,'manual')
             self.db.execute("UPDATE notice SET delivery='sending' WHERE id=?",(event,))
         return self._deliver(event,attempt)
 
@@ -319,17 +313,10 @@ class Notices:
                         f'{stamp}，{alias} · {label} · {name}超过引擎时限，已中止。请查看运行记录。')
         return self._record(scope,'timeout',message,occurred=occurred,first_task=label,run_id=run_id)
 
-    def cleanup_hold(self,scope,alias,label,blocked):
-        if blocked:
-            return self._record(scope,'legacy_cleanup',Message('cleanup_hold',f'{alias} · 正式备份已暂停',
-                f'{label} 包含旧版删除或隔离规则，正式备份未获准运行。请核对备份范围，在高级设置中选择「改为仅下载」并保存；也可以保持暂停。'),first_task=label)
-        with self.db:
-            self.db.execute("UPDATE notice SET closed=? WHERE kind='cleanup_hold' AND scope=? AND closed IS NULL",
-                            (self.clock.now,scope))
-
     def incomplete(self,scope,alias,label,action,occurred,*,run_id=None,detail="incomplete"):
         reason = {"not_started":"任务没有启动：归档目录重叠或其他任务目录不能核实","unverified":"任务中断或失败，无法确认结果","listing_incomplete":"云端清单不完整","many_incomplete":"至少十项资产未完成","cleanup_conflict":"有清理项已跳过，其他文件继续备份"}.get(detail,"有文件未能验证或下载未完成")
-        message=Message('incomplete', f'{alias} · 备份未完整完成',
+        name = '正式备份' if action == 'backup' else '试备份'
+        message=Message('incomplete', f'{alias} · {name}未完整完成',
                         f'{label}：{reason}。请到侧边栏「冲突处理」查看对应任务；未处理的文件继续保留。')
         return self._record(scope,detail,message,occurred=occurred,first_task=label,run_id=run_id)
 

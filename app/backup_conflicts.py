@@ -67,6 +67,11 @@ def count(db, task_id, task):
     return count_view(db, task_id, task, VISIBLE)
 
 
+def run_count(db, run):
+    return db.execute(f"SELECT count(*) FROM backup_conflict WHERE last_run=? AND {VISIBLE}",
+                      (run,)).fetchone()[0]
+
+
 def pending_imports(db, task_id, task):
     return db.execute("""SELECT count(*) FROM backup_conflict WHERE grouped=1 AND archived=0 AND decision='open'
                          AND task=? AND account=? AND destination=?""",
@@ -245,6 +250,7 @@ def setup_inventory(db):
         CREATE TABLE IF NOT EXISTS inventory_mov_equivalence(
             task TEXT, account TEXT, destination TEXT, resource TEXT, path TEXT, stamp TEXT,
             PRIMARY KEY(task,account,destination,resource,path));
+        CREATE INDEX IF NOT EXISTS conflict_by_run ON backup_conflict(last_run) WHERE grouped!=1;
         CREATE INDEX IF NOT EXISTS conflict_group ON backup_conflict(task,account,destination,grouped,decision);
         CREATE INDEX IF NOT EXISTS grouped_path ON backup_conflict(json_extract(observation,'$.path')) WHERE grouped=1;
         CREATE INDEX IF NOT EXISTS conflict_page ON backup_conflict(task,account,destination,id);

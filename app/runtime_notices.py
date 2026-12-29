@@ -31,8 +31,6 @@ class RuntimeNotices:
     def scan(self):
         with self.runner.lock:
             targets=audiences(self.catalog)
-            holds = [(key,snap.task) for key,plan in self.catalog.items.items()
-                     if (snap:=plan.config.read()).task]
             observations=self.runner.db.execute(
                 'SELECT seq,reason,account_id,task_id,occurred,destination,run_id,root_id,coverage FROM volume_observation ORDER BY seq LIMIT 100').fetchall()
             sessions=[Session(row[0],row[1],row[2],bool(row[3])) for row in self.runner.db.execute(
@@ -40,9 +38,6 @@ class RuntimeNotices:
         # Never hold the runner lock across credential lookup or delivery.
         if (sessions or observations) and self.refresh:
             self.refresh()
-        for key,task in holds:
-            self.notices.cleanup_hold(f'{task.identity}:{key}:backup',task.email,task_alias(key),
-                                     False)
         for seq,reason,account,key,occurred,destination,run_id,root_id,coverage in observations:
             location='target:'+destination if destination else None
             archive_scope=f'archive:{root_id or "default"}'

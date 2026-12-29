@@ -122,10 +122,6 @@ export function cleanAdvanced(raw?: Advanced): Advanced {
   return out;
 }
 
-export function hasAdvancedOverrides(raw?: Advanced): boolean {
-  return Object.keys(cleanAdvanced(raw)).length > 0;
-}
-
 export function destructiveSummary(raw?: Advanced): string[] {
   const adv = cleanAdvanced(raw);
   const items: string[] = [];

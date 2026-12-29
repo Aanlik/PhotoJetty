@@ -30,8 +30,8 @@ from .events import EventLog, TERMINAL
 from .retention import load_retention, save_retention
 from .run_logs import CATEGORIES as LOG_CATEGORIES
 from .discovery import DiscoveryCache, discover_account
-from .trial_cleanup import _has_owner_marker, cleanup_trials, preview_trials
-from .authorized_mounts import AuthorizedVolume, NoDefaultVolume, migrate_legacy_bindings, ROOT_ID, _read_regular_marker, _write_marker_nofollow, list_roots, load_mounts, probe_permission, resolve_volume
+from .trial_cleanup import cleanup_trials, preview_trials
+from .authorized_mounts import AuthorizedVolume, NoDefaultVolume, migrate_legacy_bindings, ROOT_ID, _read_regular_marker, _write_marker_nofollow, list_roots, resolve_volume
 from .update_check import check_latest_release
 from .proxy import Ingress
 from .runner import LaunchFailed, Runner
@@ -45,34 +45,6 @@ from .volume import Volume, matches_mount, mount_id, storage_paths
 
 
 HISTORY_MAINTENANCE_SECONDS = 1800
-
-
-def _auto_delete_scope_key(task):
-    if task is None:
-        return None
-    adv = task.advanced
-    return (
-        task.identity,
-        getattr(task, 'archive_root', None) or 'default',
-        task_config.folder_key(task.folder),
-        bool(task.videos),
-        getattr(adv, 'library', None) if adv else None,
-        getattr(adv, 'archive_timezone', None) if adv else None,
-        getattr(adv, 'folder_structure', None) if adv else None,
-        getattr(adv, 'file_match_policy', None) if adv else None,
-        bool(getattr(adv, 'keep_unicode_in_filenames', False)) if adv else False,
-        getattr(adv, 'size', None) if adv else None,
-        bool(getattr(adv, 'force_size', False)) if adv else False,
-        getattr(adv, 'live_photo_size', None) if adv else None,
-        getattr(adv, 'live_photo_mov_filename_policy', None) if adv else None,
-        getattr(adv, 'align_raw', None) if adv else None,
-        bool(getattr(adv, 'skip_live_photos', False)) if adv else False,
-        bool(getattr(adv, 'xmp_sidecar', False)) if adv else False,
-        bool(getattr(adv, 'set_exif_datetime', False)) if adv else False,
-        getattr(adv, 'live_photo_directory', None) if adv else None,
-        getattr(adv, 'screenshot_directory', None) if adv else None,
-        getattr(adv, 'video_directory', None) if adv else None,
-    )
 
 
 def _migrate_owner_marker(old_task, new_task, default_volume, state) -> bool:
@@ -119,61 +91,6 @@ def _migrate_owner_marker(old_task, new_task, default_volume, state) -> bool:
         return False
     finally:
         os.close(dir_fd)
-
-
-def _reset_auto_delete_baseline(old_task, new_task, volume, state) -> bool:
-    """Safely remove .icloudpd-autodelete.json when the same account+exact folder changes scope."""
-    if old_task is None or new_task is None:
-        return False
-    if old_task.identity != new_task.identity:
-        return False
-    if (getattr(old_task, 'archive_root', None) or 'default') != (getattr(new_task, 'archive_root', None) or 'default'):
-        return False
-    if old_task.folder != new_task.folder:
-        return False
-    if not (new_task.advanced and new_task.advanced.auto_delete):
-        return False
-    if _auto_delete_scope_key(old_task) == _auto_delete_scope_key(new_task):
-        return False
-    dir_fd = None
-    lock_fd = None
-    try:
-        active_volume = resolve_volume(getattr(new_task, 'archive_root', None), volume, state)
-        active_volume.check()
-        root_fd = os.open(active_volume.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        if new_task.folder == '.':
-            dir_fd = root_fd
-        else:
-            try:
-                dir_fd = os.open(new_task.folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
-            finally:
-                os.close(root_fd)
-        if not _has_owner_marker(dir_fd, volume=active_volume, name=new_task.folder, valid_accounts={new_task.identity}):
-            return False
-        try:
-            lock_fd = os.open('.icloudpd-autodelete.lock', os.O_RDWR | os.O_NOFOLLOW, dir_fd=dir_fd)
-        except FileNotFoundError:
-            lock_fd = None
-        if lock_fd is not None:
-            linfo = os.fstat(lock_fd)
-            if not stat.S_ISREG(linfo.st_mode):
-                return False
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return False
-        info = os.lstat('.icloudpd-autodelete.json', dir_fd=dir_fd)
-        if not stat.S_ISREG(info.st_mode):
-            return False
-        os.unlink('.icloudpd-autodelete.json', dir_fd=dir_fd)
-        return True
-    except OSError:
-        return False
-    finally:
-        if lock_fd is not None:
-            os.close(lock_fd)
-        if dir_fd is not None:
-            os.close(dir_fd)
 
 
 class UTCClock:

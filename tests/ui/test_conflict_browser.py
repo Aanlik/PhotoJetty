@@ -24,7 +24,7 @@ async def run(url):
                    cloud_total=2,downloaded=1,skipped=0,deleted=0,errors=1,duration_sec=2)
     state['history'] = [
         dict(id='new-run',task_id='primary',started=200,stage='cleanup_pending',action='backup',
-             summary=dict(summary,scope='full',scope_label='全量遍历',scope_reasons=[],errors=0,cleanup_held=1)),
+             summary=dict(summary,scope='full',scope_label='全量遍历',scope_reasons=[],errors=0,cleanup_held=1,conflict_count=3)),
         dict(id='old-run',task_id='primary',started=100,stage='incomplete',action='backup',scheduled=True,
              summary=dict(summary,cleanup_notice=notice)),
     ]
@@ -126,8 +126,11 @@ async def run(url):
         await expect(page.locator('.account-card')).to_have_count(2)
         await expect(page.get_by_text('备份异常记录（4）',exact=True)).to_have_count(0)
         await page.screenshot(path='/tmp/photojetty-accounts-desktop.png')
-        await page.get_by_role('button',name='冲突处理',exact=True).click()
-        await page.get_by_label('按任务筛选').select_option('primary')
+        await page.get_by_role('button',name='运行日志',exact=True).click()
+        await expect(page.get_by_text('本次运行发现 3 项冲突')).to_be_visible()
+        await page.screenshot(path='/tmp/photojetty-log-conflicts.png')
+        await page.get_by_role('button',name='查看当前冲突').click()
+        await expect(page.get_by_label('按任务筛选')).to_have_value('primary')
         section=page.locator('.cf-panel')
         grant=section.get_by_role('button',name='放行删除',exact=True)
         local=section.locator('.cf-row').filter(has_text='IMG_4826.HEIC')

@@ -97,14 +97,6 @@ def load_mounts(state: Path) -> list[dict]:
     return result
 
 
-def _dir_is_empty(dir_fd: int) -> bool:
-    dup_fd = os.open('.', DIR, dir_fd=dir_fd)
-    try:
-        with os.scandir(dup_fd) as entries:
-            return next(entries, None) is None
-    finally:
-        os.close(dup_fd)
-
 
 _BINDINGS_FILE = 'root-bindings.json'
 _ROOT_MARKER = '.photojetty-root'

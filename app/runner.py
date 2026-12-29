@@ -38,10 +38,6 @@ def _observe_stats(job, message: str, level: str | None, *, event: LogEvent | No
             stats['cloud_total'] = count
     elif action in ('downloaded', 'skipped', 'deleted'):
         stats[action] += 1
-    elif action == 'rebuild':
-        scanned, total, bound = event.values
-        pct = min(100, int(scanned * 100 / total)) if total > 0 else 100
-        job.progress = {'scanned': scanned, 'total': total, 'bound': bound, 'percent': pct}
     elif action == 'early_stop':
         stats['early_stopped'] = True
     if (level if level in LEVELS else event.level) == 'error':
@@ -69,8 +65,6 @@ def build_run_summary(
         reasons.append('仅写入 XMP')
     elif action == 'list_names':
         reasons.append('仅列出文件名')
-    elif action == 'rebuild_baseline':
-        reasons.append('重建本地自动删除基线（不下载、不删除照片）')
     if not getattr(task, 'videos', True):
         reasons.append('仅静态照片（跳过视频与实况）')
     if adv is not None:
@@ -125,8 +119,6 @@ def build_run_summary(
     )
     if not enumerated:
         scope, scope_label = 'incomplete', '未完整遍历'
-    elif action == 'rebuild_baseline':
-        scope, scope_label = 'baseline', '基线已重建'
     elif is_partial:
         scope, scope_label = 'partial', '局部范围'
     else:
@@ -156,12 +148,9 @@ def build_run_summary(
         ):
             skipped = max(skipped, max(0, int(cloud_total) - downloaded))
     deleted = int(stats.get('deleted', 0))
-    rebuilt_bound = None
     if isinstance(engine_summary, dict):
         if 'files_deleted' in engine_summary:
             deleted = max(deleted, int(engine_summary.get('files_deleted', 0)))
-        if 'rebuilt_bound' in engine_summary and action == 'rebuild_baseline':
-            rebuilt_bound = int(engine_summary.get('rebuilt_bound', 0))
     result = {
         'scope': scope,
         'scope_label': scope_label,
@@ -184,8 +173,6 @@ def build_run_summary(
         result['pending_import'] = int(engine_summary['assets_pending_import'])
     if engine_summary and engine_summary.get('conflicts'):
         result['conflict_count'] = len(engine_summary['conflicts'])
-    if rebuilt_bound is not None:
-        result['rebuilt_bound'] = rebuilt_bound
     return result
 
 
@@ -247,7 +234,6 @@ class Job:
         self.guard = lambda: None
         self.files = None
         self.engine_summary = None
-        self.progress = None
         self.stats = {
             'downloaded': 0,
             'skipped': 0,
@@ -440,10 +426,6 @@ class Runner:
                 WHERE code='running' ORDER BY seq DESC LIMIT 100
             """)]
 
-    def export_events(self, **filters):
-        with self.lock:
-            return self.log.export_page(**filters)
-
     def phase(self, job, code):
         with self.lock:
             if self.current is job:
@@ -477,8 +459,7 @@ class Runner:
                 return dict(id=self.current.id, action=self.current.action, stage=self.current.stage,
                             cancelling=self.current.cancelled, started=self.current.started,
                             task_id=self.current.task_id,
-                            account=self.current.account, region=self.current.region,
-                            progress=self.current.progress)
+                            account=self.current.account, region=self.current.region, progress=None)
             return next(iter(self.history()), {})
 
     def current_coverage(self, task):
@@ -522,7 +503,7 @@ class Runner:
             self.lock.release()
 
     def _start(self, task, action, claim, task_id=None):
-        if action not in ('auth', 'sample', 'backup', 'xmp_only', 'list_names', 'rebuild_baseline'):
+        if action not in ('auth', 'sample', 'backup', 'xmp_only', 'list_names'):
             raise ValueError
         with self.lock:
             if self.write_blocked:
@@ -764,6 +745,11 @@ class Runner:
                 self._now(),
                 engine_summary=job.engine_summary,
             )
+            if job.action == 'backup' and summary is not None:
+                # Inventory writers persist observations directly, without a summary array.
+                count = backup_conflicts.run_count(self.db, job.id)
+                if count or 'conflict_count' in summary:
+                    summary['conflict_count'] = count
             self.db.execute(
                 'UPDATE runs SET stage=?,files=?,summary=? WHERE id=?',
                 (status, job.files, json.dumps(summary, ensure_ascii=False) if summary else None, job.id),

@@ -139,9 +139,6 @@ class EventLog:
         return ''.join(json.dumps({k:row[k] for k in columns},ensure_ascii=False) + '\n'
                        for row in rows)
 
-    def export_page(self, **filters):
-        return self.encode(self.read(**filters))
-
     def _protected_run_ids(self):
         rows = self.db.execute("""
             SELECT id FROM runs WHERE stage='running'

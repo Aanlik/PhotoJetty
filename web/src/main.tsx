@@ -27,7 +27,6 @@ import { Notices, type Detail } from "./Notices";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  Waves,
   LayoutDashboard,
   UserRound,
   History,
@@ -103,12 +102,6 @@ type Run = {
   started: number;
   files: number | null;
   summary?: RunSummary | null;
-  progress?: {
-    scanned: number;
-    total: number;
-    bound: number;
-    percent: number;
-  } | null;
 };
 type ConflictRow = {can_dismiss?:boolean;id:number; run:string; keep:boolean; decision:"open"|"keep"|"save"|"verify"|"mismatch"|"running"|"retry"|"allow_delete"|"changed"|"saved"|"interrupted"|"verified"; can_save?:boolean; can_verify?:boolean; can_retry?:boolean; can_allow_delete?:boolean; stale_cleanup?:boolean; rule?:string; detail?:string; asset?:string; version?:string; component?:string; copy_path?:string; recovery_paths?:string[]; path:string; reason:string; expected:number|null; actual:number|null};
 type State = {
@@ -1129,7 +1122,7 @@ function App() {
   const [readback, setReadback] = useState<
     | { answer: "accepted" | "unknown" | "rejected"; id: string; stage: string }
     | { cancel: "accepted" | "unknown" | "ended"; id: string }
-    | { savedId?: string; baselineReset?: boolean }
+    | { savedId?: string }
     | { launch: "accepted" | "unknown" }
   >();
   const [answerHint, setAnswerHint] = useState("");
@@ -1406,7 +1399,6 @@ function App() {
       if (saving) {
         setReadback({
           savedId: op === "task-add" ? response.id : selected,
-          baselineReset: Boolean(response?.baseline_reset),
         });
         return;
       }
@@ -1583,7 +1575,6 @@ function App() {
         </section>
       </main>
     );
-  const installedVolume = archiveLabel(s);
   const task = s.task;
   const changedTask = !task || s.version !== accountNotice?.version;
   const staleAccount = page === 1 && accountEditor && accountNotice && (changedTask || accountNotice.expired);
@@ -1794,11 +1785,6 @@ function App() {
                 : "任务列表"}
               ，不会重复提交。
             </p>
-            {"savedId" in readback && readback.baselineReset && (
-              <p className="status-note ok" style={{ marginTop: 8 }}>
-                检测到文件名或目录规则变更，已自动重置旧的同步删除基线，下次完整备份将按新规则重新建立基线。
-              </p>
-            )}
             <button className="light" onClick={() => retryRead((n) => n + 1)}>
               重新读取状态
             </button>
@@ -1953,15 +1939,8 @@ function App() {
                       ? "列出预计下载文件名"
                       : job.action === "xmp_only"
                         ? "仅写入 XMP"
-                        : job.action === "rebuild_baseline"
-                          ? "重建本地基线"
-                          : "小批试备份"}
+                        : "小批试备份"}
                 …{" "}
-                {job.progress && job.progress.total > 0 && (
-                  <span style={{ marginRight: 8 }}>
-                    {job.progress.scanned}/{job.progress.total}（{job.progress.percent}% · 已绑定 {job.progress.bound}）
-                  </span>
-                )}
                 <button
                   className="light"
                   disabled={busy}
@@ -2151,10 +2130,6 @@ function App() {
                           const elapsed = Math.max(0, Math.round(Date.now() / 1000 - job.started));
                           if (job.cancelling) {
                             metaText = "正在中止，等待进程退出…";
-                          } else if (job.action === "rebuild_baseline" && job.progress && job.progress.total > 0) {
-                            metaText = `已扫描 ${job.progress.scanned} / ${job.progress.total}（${job.progress.percent}%）· 已绑定 ${job.progress.bound} 个文件`;
-                          } else if (job.action === "rebuild_baseline") {
-                            metaText = `已启动 ${elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒`} · 正在扫描云端图库并重建基线…`;
                           } else {
                             metaText = `已启动 ${elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒`} · 正在同步并跳过已有文件`;
                           }
@@ -2197,9 +2172,7 @@ function App() {
                                         ? "验证中"
                                         : job.action === "sample"
                                           ? "试备份中"
-                                          : job.action === "rebuild_baseline"
-                                            ? "重建基线中"
-                                            : "正在备份…"}
+                                          : "正在备份…"}
                                   </span>
                                 ) : resumable ? (
                                   <span className="pill warn">可继续备份</span>
@@ -2232,18 +2205,7 @@ function App() {
                               <div className="task-hero-meta">{metaText}</div>
                               {taskActive && job && !job.cancelling && (
                                 <div className="task-progress-bar">
-                                  <div
-                                    className={
-                                      job.progress && job.progress.total > 0
-                                        ? "task-progress-bar-fill determinate"
-                                        : "task-progress-bar-fill"
-                                    }
-                                    style={
-                                      job.progress && job.progress.total > 0
-                                        ? { width: `${job.progress.percent}%` }
-                                        : undefined
-                                    }
-                                  />
+                                  <div className="task-progress-bar-fill" />
                                 </div>
                               )}
                             </div>
@@ -2976,6 +2938,7 @@ function App() {
                     filteredHistory.some((r) => r.id === activeRunId)
                       ? activeRunId
                       : filteredHistory[0]?.id || "";
+                  const selectedRun = filteredHistory.find((r) => r.id === effectiveRunId);
                   return (
                   <div className="logs-master-detail">
                     <div className="logs-rail">
@@ -3058,7 +3021,12 @@ function App() {
                     <RunLogsPanel
                       runId={effectiveRunId}
                       active={Boolean(s.active && effectiveRunId === s.active.id)}
-                      summary={filteredHistory.find((r) => r.id === effectiveRunId)?.summary ?? null}
+                      summary={selectedRun?.summary ?? null}
+                      onConflicts={() => {
+                        const id = selectedRun?.task_id;
+                        setConflictFilter(id && taskLookup[id] ? id : "");
+                        go(4);
+                      }}
                       clearing={clearingLogs}
                       refreshKey={logRefreshKey}
                       onClear={() => void clearAllLogs()}

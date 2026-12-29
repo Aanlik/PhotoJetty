@@ -4,7 +4,6 @@ import fcntl
 import os
 import secrets
 import stat
-from pathlib import Path
 from .volume import DIR, Volume, mount_id, writable, matches_mount, storage_paths
 
 

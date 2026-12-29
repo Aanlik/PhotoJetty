@@ -1,5 +1,4 @@
 """Core data-safety and reliability regression tests for PhotoJetty."""
-import fcntl
 import hmac
 import io
 import json
@@ -15,7 +14,7 @@ from unittest.mock import patch
 
 import app.config as cfg
 import app.update_check as uc
-from app.main import UTCClock, _reset_auto_delete_baseline
+from app.main import UTCClock
 from app.notices import Notices
 from app.run_logs import RunLogStore
 from app.runner import Job, Runner, _observe_stats, build_run_summary
@@ -51,37 +50,8 @@ def _make_task_dict(folder='Photos', **overrides):
     return data
 
 
-def _make_scope_task(identity='a' * 32, folder='Photos', *, archive_root=None,
-                     videos=True, keep_unicode=False, auto_delete=True,
-                     bounded_retry=False, display_name='Main'):
-    adv = SimpleNamespace(
-        auto_delete=auto_delete,
-        library=None,
-        archive_timezone='Asia/Shanghai',
-        folder_structure='{:%Y/%m}',
-        file_match_policy='name-size-dedup-with-suffix',
-        keep_unicode_in_filenames=keep_unicode,
-        size=None,
-        force_size=False,
-        live_photo_size=None,
-        live_photo_mov_filename_policy='original',
-        align_raw=None,
-        skip_live_photos=False,
-        xmp_sidecar=False,
-        set_exif_datetime=False,
-        live_photo_directory=None,
-        screenshot_directory=None,
-        video_directory=None,
-    )
-    return SimpleNamespace(
-        identity=identity,
-        archive_root=archive_root,
-        folder=folder,
-        videos=videos,
-        bounded_retry=bounded_retry,
-        display_name=display_name,
-        advanced=adv,
-    )
+def _make_scope_task():
+    return SimpleNamespace(videos=True, advanced=None, bounded_retry=False)
 
 
 class TestTaskValidationAndTrialNamespace(unittest.TestCase):
@@ -159,82 +129,124 @@ class TestTrialCleanupProtection(unittest.TestCase):
             self.assertTrue((root / name / 'photo.jpg').exists())
 
 
-class TestAutoDeleteBaselineReset(unittest.TestCase):
-    def _setup(self, root: Path, acct: str, folder: str = 'Photos'):
-        vol = _make_volume(root)
-        _write_owner(vol, folder, acct)
-        manifest = root / folder / '.icloudpd-autodelete.json'
-        manifest.write_text('{"version":2}', encoding='utf-8')
-        return vol, manifest
+class TestApplicationPaths(unittest.TestCase):
+    def test_active_progress_and_run_conflict_snapshot(self):
+        from app import backup_conflicts
+        with tempfile.TemporaryDirectory() as td:
+            runner = Runner(Path(td), None, None, schedule_clock=UTCClock())
+            self.addCleanup(runner.db.close)
+            self.addCleanup(runner.logs_db.close)
+            task = cfg.Task.parse(dict(email='u@example.com', folder='Photos', region='com', videos=True))
+            job = Job('backup', task.email, 'primary', 'com')
+            runner.current = job
+            self.assertIsNone(runner.status()['progress'])
+            runner.db.execute("INSERT INTO runs(id, action, stage) VALUES(?, 'backup', 'running')", (job.id,))
+            backup_conflicts.observe(runner.db, 'primary', task, job.id, [{'path': 'a'}, {'path': 'b'}])
+            runner.db.execute('UPDATE backup_conflict SET grouped=1 WHERE id=2')
+            backup_conflicts.observe(runner.db, 'primary', task, 'other', [{'path': 'c'}])
+            runner._finish(task, job, 'completed', None)
+            runner.db.execute("UPDATE backup_conflict SET decision='saved'")
+            summary = runner.history()[0]['summary']
+            self.assertEqual(summary['conflict_count'], 1)
+            self.assertNotIn('conflicts', summary)
 
-    def test_resets_manifest_when_same_account_exact_folder_scope_changes(self):
+    def test_retired_hold_closed_on_startup_without_losing_history(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'notices.db'
+            clock = SimpleNamespace(now=20)
+            old = Notices(path, clock, None)
+            with old.db:
+                old.db.execute("INSERT INTO notice(kind,scope,detail,occurred,delivery) "
+                               "VALUES('cleanup_hold','removed','legacy_cleanup',10,'sent')")
+                old.db.execute("INSERT INTO delivery_attempt(event,mode,actor,at,outcome) "
+                               "VALUES(1,'retry','system',11,'sent')")
+            old.close()
+            for now in (20, 30):
+                clock.now = now
+                current = Notices(path, clock, None)
+                try:
+                    row, = current.records(event=1)
+                    self.assertTrue(row['resolved'])
+                    self.assertEqual(row['attempts'][0]['mode'], 'retry')
+                    self.assertEqual(current.db.execute('SELECT closed FROM notice').fetchone()[0], 20)
+                finally:
+                    current.close()
+
+    def test_incomplete_notice_names_action(self):
+        sent = []
+        notices = Notices(':memory:', UTCClock(), lambda msg: sent.append(msg.subject) or 'sent',
+                          enabled=True, subscriptions=['incomplete'])
+        self.addCleanup(notices.close)
+        for action, name in [('sample', '试备份'), ('backup', '正式备份')]:
+            notices.incomplete(action, '账号', '任务', action, 10)
+            self.assertIn(name + '未完整完成', sent[-1])
+
+    def test_export_pages_stop_at_requested_event(self):
+        import asyncio
+        import json
+        from app.main import event_response
+
+        with tempfile.TemporaryDirectory() as td:
+            runner = Runner(Path(td), None, None, schedule_clock=UTCClock())
+            self.addCleanup(runner.db.close)
+            self.addCleanup(runner.logs_db.close)
+            runner.db.executemany(
+                "INSERT INTO run_events(run_id,account_id,action,at,code) VALUES(?,?,'backup',1,'running')",
+                [(str(i), 'private-account') for i in range(202)])
+            response = event_response(runner, {'through': 201}, True)
+
+            async def collect():
+                return [json.loads(line) async for page in response.body_iterator for line in page.splitlines()]
+
+            rows = asyncio.run(collect())
+            self.assertEqual([row['seq'] for row in rows], list(range(1, 202)))
+            self.assertTrue(all('account_id' not in row for row in rows))
+
+
+    def test_save_preserves_legacy_manifests(self):
+        from app.scheduler import ScheduledTask
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            acct = 'a' * 32
-            vol, manifest = self._setup(root, acct, 'Photos')
-            old_t = _make_scope_task(identity=acct, folder='Photos', keep_unicode=False)
-            new_t = _make_scope_task(identity=acct, folder='Photos', keep_unicode=True)
-            self.assertTrue(_reset_auto_delete_baseline(old_t, new_t, vol, root))
-            self.assertFalse(manifest.exists())
+            volume = _make_volume(root)
+            runner = Runner(root, volume, None, schedule_clock=UTCClock())
+            self.addCleanup(runner.db.close)
+            self.addCleanup(runner.logs_db.close)
+            config = cfg.Config(root / 'task.toml', ScheduledTask)
+            admin = ScheduleAdmin(config, runner, UTCClock())
+            task = dict(email='u@example.com', folder='Photos', region='com', videos=True,
+                        advanced={'auto_delete': True})
+            admin.save(dict(version='new', task=task))
+            _write_owner(volume, 'Photos', config.read().task.identity)
+            manifest = root / 'Photos' / '.icloudpd-autodelete.json'
+            original = b'{"version":2}'
+            manifest.write_bytes(original)
+            for change in [dict(display_name='New'), dict(videos=False), dict(folder='photos')]:
+                task.update(change)
+                admin.save(dict(version=config.read().version, task=task))
+                self.assertEqual(manifest.read_bytes(), original)
+            target = root / 'other.json'
+            manifest.rename(target)
+            manifest.symlink_to(target)
+            task.update(folder='Photos', advanced={})
+            admin.save(dict(version=config.read().version, task=task))
+            self.assertTrue(manifest.is_symlink())
+            self.assertEqual(target.read_bytes(), original)
 
-    def test_refuses_case_changed_folder_name(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            acct = 'a' * 32
-            vol, manifest = self._setup(root, acct, 'Photos')
-            old_t = _make_scope_task(identity=acct, folder='Photos', keep_unicode=False)
-            new_t = _make_scope_task(identity=acct, folder='photos', keep_unicode=True)
-            self.assertFalse(_reset_auto_delete_baseline(old_t, new_t, vol, root))
-            self.assertTrue(manifest.exists())
-
-    def test_refuses_missing_or_wrong_owner(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            vol, manifest = self._setup(root, 'b' * 32, 'Photos')
-            old_t = _make_scope_task(identity='a' * 32, folder='Photos', keep_unicode=False)
-            new_t = _make_scope_task(identity='a' * 32, folder='Photos', keep_unicode=True)
-            self.assertFalse(_reset_auto_delete_baseline(old_t, new_t, vol, root))
-            self.assertTrue(manifest.exists())
-
-    def test_refuses_non_scope_change(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            acct = 'a' * 32
-            vol, manifest = self._setup(root, acct, 'Photos')
-            old_t = _make_scope_task(identity=acct, folder='Photos', display_name='A', bounded_retry=False)
-            new_t = _make_scope_task(identity=acct, folder='Photos', display_name='B', bounded_retry=True)
-            self.assertFalse(_reset_auto_delete_baseline(old_t, new_t, vol, root))
-            self.assertTrue(manifest.exists())
-
-    def test_refuses_symlink_manifest(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            acct = 'a' * 32
-            vol = _make_volume(root)
-            _write_owner(vol, 'Photos', acct)
-            real = root / 'real.json'
-            real.write_text('{}', encoding='utf-8')
-            link = root / 'Photos' / '.icloudpd-autodelete.json'
-            link.symlink_to(real)
-            old_t = _make_scope_task(identity=acct, folder='Photos', keep_unicode=False)
-            new_t = _make_scope_task(identity=acct, folder='Photos', keep_unicode=True)
-            self.assertFalse(_reset_auto_delete_baseline(old_t, new_t, vol, root))
-            self.assertTrue(link.is_symlink())
-            self.assertTrue(real.exists())
-
-    def test_refuses_when_autodelete_lock_held(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            acct = 'a' * 32
-            vol, manifest = self._setup(root, acct, 'Photos')
-            lock_path = root / 'Photos' / '.icloudpd-autodelete.lock'
-            lock_path.touch()
-            with lock_path.open('r+b') as fh:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                old_t = _make_scope_task(identity=acct, folder='Photos', keep_unicode=False)
-                new_t = _make_scope_task(identity=acct, folder='Photos', keep_unicode=True)
-                self.assertFalse(_reset_auto_delete_baseline(old_t, new_t, vol, root))
-                self.assertTrue(manifest.exists())
+    def test_only_unknown_delivery_can_be_manually_resent_once(self):
+        outcomes = iter(['failed', 'unknown', 'sent'])
+        notices = Notices(':memory:', UTCClock(), lambda msg: next(outcomes), enabled=True,
+                          subscriptions=['incomplete'], admin=SimpleNamespace(valid=lambda token: True))
+        self.addCleanup(notices.close)
+        for scope in ('first', 'second'):
+            notices.incomplete(scope, '账号', '任务', 'backup', 10, detail='incomplete')
+        failed, unknown = [row[0] for row in notices.db.execute('SELECT id FROM notice ORDER BY id')]
+        with self.assertRaises(PermissionError):
+            notices.review(failed, 'test')
+        nonce = notices.review(unknown, 'test').nonce
+        self.assertEqual(notices.resend(unknown, 'test', nonce, confirmed=True), 'sent')
+        with self.assertRaises(PermissionError):
+            notices.resend(unknown, 'test', nonce, confirmed=True)
 
 
 class TestMultiVolumeAlertIsolation(unittest.TestCase):
@@ -588,8 +600,6 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
             folder.mkdir()
 
             task = _make_scope_task()
-            task.advanced = None
-            task.bounded_retry = False
 
             job = Job('backup', 'test@example.com', 'primary', 'com')
             job.check = lambda: None
@@ -955,7 +965,6 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
 
     def test_build_run_summary_uses_engine_files_deleted(self):
         task = _make_scope_task()
-        task.advanced = None
         summary = build_run_summary(
             task, 'backup', 'completed',
             {'cloud_total': 10, 'deleted': 0, 'errors': 0}, 100, 120,
@@ -1172,60 +1181,32 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
             finally:
                 sched.close()
 
-    def test_rebuild_baseline_cli_policy_and_progress_parsing(self):
-        from app import cli_policy
+    def test_rebuild_rejected_but_historical_summary_readable(self):
+        from app import cli_policy, engine
         from app.run_logs import classify_log_line
-        from app.runner import _observe_stats
 
-        # cli_policy allows --auto-delete for rebuild_baseline, rejects --delete-after-download
-        argv_ok = [
-            'python', '-P', '-m', 'starters.icloudpd',
-            '--domain', 'com', '--cookie-directory', '/tmp/s',
-            '--directory', '.', '--auto-delete',
-        ]
-        self.assertEqual(cli_policy.validate_argv('rebuild_baseline', argv_ok), argv_ok)
+        action = 'rebuild_baseline'
+        argv = ['python', '-P', '-m', 'starters.icloudpd', '--domain', 'com',
+                '--cookie-directory', '/tmp/s', '--directory', '.', '--auto-delete']
+        for operation in (action, 'backup'):
+            with self.assertRaises(ValueError):
+                cli_policy.validate_argv(operation, argv)
         with self.assertRaises(ValueError):
-            cli_policy.validate_argv('rebuild_baseline', [*argv_ok, '--delete-after-download'])
-
-        # Progress log parsed into job.progress and classified as system
+            engine.command(_make_scope_task(), action, '/tmp/s')
+        with tempfile.TemporaryDirectory() as td:
+            runner = Runner(Path(td), None, None, schedule_clock=UTCClock())
+            self.addCleanup(runner.db.close)
+            self.addCleanup(runner.logs_db.close)
+            with self.assertRaises(ValueError):
+                runner.start(_make_scope_task(), action)
+            self.assertEqual(runner.history(), [])
+            runner.db.execute("INSERT INTO runs(id, action, stage, summary) VALUES(?,?,?,?)",
+                              ('old', action, 'completed', '{"scope":"baseline","rebuilt_bound":98}'))
+            old, = runner.history()
+            self.assertEqual(old['action'], action)
+            self.assertEqual(old['summary']['rebuilt_bound'], 98)
         line = '2026-12-27 02:30:00 INFO     Baseline rebuild progress: 40/100 (bound 38)'
         self.assertEqual(classify_log_line(line)[1], 'system')
-        job = SimpleNamespace(
-            progress=None,
-            stats={
-                'downloaded': 0,
-                'skipped': 0,
-                'deleted': 0,
-                'errors': 0,
-                'cloud_total': None,
-                'early_stopped': False,
-            },
-        )
-        _observe_stats(job, line, None)
-        self.assertEqual(job.progress, {'scanned': 40, 'total': 100, 'bound': 38, 'percent': 40})
-
-        # build_run_summary includes rebuilt_bound
-        task = _make_scope_task()
-        task.advanced = None
-        summary = build_run_summary(
-            task, 'rebuild_baseline', 'completed',
-            {'cloud_total': 100, 'deleted': 0, 'errors': 0}, 100, 140,
-            engine_summary={
-                'assets_scanned': 100,
-                'assets_downloaded': 0,
-                'assets_existing': 95,
-                'assets_failed': 0,
-                'assets_filtered': 0,
-                'files_downloaded': 0,
-                'files_deleted': 0,
-                'rebuilt_bound': 98,
-                'early_stopped': False,
-                'listing_complete': True,
-            },
-        )
-        self.assertEqual(summary['scope'], 'baseline')
-        self.assertEqual(summary['scope_label'], '基线已重建')
-        self.assertEqual(summary['rebuilt_bound'], 98)
 
     def test_event_log_start_fences_manual_schedule_pause(self):
         from app.events import EventLog
@@ -1280,7 +1261,8 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
 
     def test_direct_root_folder_dot_support(self):
         from app.authorized_mounts import AuthorizedVolume
-        from app.config import Task, folders_overlap
+        from app.config import Task
+        from app.destinations import Destinations
         from app import engine as eng
 
         t_root = Task.parse({
@@ -1291,9 +1273,13 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
             'advanced': {'video_directory': 'Videos'},
         })
         self.assertEqual(t_root.folder, '.')
-        self.assertTrue(folders_overlap('ext-aaaaaaaaaaaa', ['.'], 'ext-aaaaaaaaaaaa', ['Photos']))
-        self.assertTrue(folders_overlap('ext-aaaaaaaaaaaa', ['Photos'], 'ext-aaaaaaaaaaaa', ['.']))
-        self.assertFalse(folders_overlap('ext-aaaaaaaaaaaa', ['.'], 'ext-bbbbbbbbbbbb', ['Photos']))
+        with tempfile.TemporaryDirectory() as td:
+            targets = Destinations(Path(td), _make_volume(Path(td)))
+            child = t_root.model_copy(update={'folder': 'Photos', 'advanced': None})
+            other = child.model_copy(update={'archive_root': 'ext-bbbbbbbbbbbb'})
+            self.assertIsNotNone(targets.overlap(t_root, child))
+            self.assertIsNotNone(targets.overlap(child, t_root))
+            self.assertIsNone(targets.overlap(t_root, other))
 
         argv = eng.command(t_root, 'backup', '/tmp/s')
         idx = argv.index('--video-directory')

@@ -179,14 +179,6 @@ _ACTION_SPECS: dict[str, dict[str, frozenset[str] | bool | str]] = {
             _MEDIA_USER - frozenset({'--until-found', '--set-exif-datetime'})
         ) | frozenset({'--only-print-filenames'}),
     },
-    'rebuild_baseline': {
-        'module': 'starters.icloudpd',
-        'allow_scheduled': False,
-        'required': frozenset({'--auto-delete'}),
-        'allowed': _COMMON_BACKEND | (
-            _MEDIA_USER - frozenset({'--until-found', '--set-exif-datetime'})
-        ) | frozenset({'--auto-delete'}),
-    },
 }
 
 
@@ -197,7 +189,10 @@ def validate_argv(
     scheduled: bool = False,
     allow_destructive: bool = False,
 ) -> list[str]:
-    """Validate an icloudpd subprocess argv against the V1 CLI allowlist policy."""
+    """Validate subprocess arguments. Deprecated allow_destructive is ignored.
+
+    Older callers can still supply it; no flag can grant deletion rights.
+    """
     spec = _ACTION_SPECS.get(action)
     if spec is None:
         raise ValueError(f'unsupported action: {action}')
@@ -219,10 +214,7 @@ def validate_argv(
             raise ValueError(f'inline option assignment forbidden: {token!r}')
         if token in FORBIDDEN_OPTIONS:
             raise ValueError(f'forbidden option: {token}')
-        if (
-            token in DESTRUCTIVE_USER_OPTIONS
-            and not (action == 'rebuild_baseline' and token == '--auto-delete')
-        ):
+        if token in DESTRUCTIVE_USER_OPTIONS:
             raise ValueError(f'destructive option not enabled: {token}')
         if token not in ALL_OFFICIAL_OPTIONS and token not in FORK_OPTIONS:
             raise ValueError(f'unknown option: {token}')

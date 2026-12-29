@@ -8,7 +8,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Iterable, Literal
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import tomlkit
@@ -337,22 +337,6 @@ def task_folders(task: Task) -> tuple[str, ...]:
             if value is not None:
                 folders.append(value)
     return tuple(folders)
-
-
-def folders_overlap(
-    root_a: str | None,
-    folders_a: Iterable[str],
-    root_b: str | None,
-    folders_b: Iterable[str],
-) -> bool:
-    """Return True if two tasks share or nest within the same archive root."""
-    if (root_a or 'default') != (root_b or 'default'):
-        return False
-    keys_a = {folder_key(f) for f in folders_a}
-    keys_b = {folder_key(f) for f in folders_b}
-    if '.' in keys_a or '.' in keys_b:
-        return True
-    return bool(keys_a & keys_b)
 
 
 @dataclass(frozen=True)
