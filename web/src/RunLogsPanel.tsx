@@ -245,8 +245,8 @@ export function RunLogsPanel({
             )}
             {!!summary.conflict_count && (
               <>
-                <span>本次运行发现 {summary.conflict_count} 项冲突</span>
-                {onConflicts && <button className="link-btn" onClick={onConflicts}>查看当前冲突</button>}
+                <span>本次运行涉及 {summary.conflict_count} 项冲突</span>
+                {onConflicts && <button type="button" className="link-btn" onClick={onConflicts}>查看当前冲突</button>}
               </>
             )}
             {summary.scope_reasons.length > 0 && (

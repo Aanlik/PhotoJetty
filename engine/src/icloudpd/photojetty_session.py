@@ -44,7 +44,11 @@ class Check(PyiCloudService):
         if not self.session_data.get("session_token"):
             raise Outcome("unknown")
         self.session.hooks["response"].append(check_response)
-        self.data = self._validate_token()
+        try:
+            self.data = self._validate_token()
+        finally:
+            if check_response in self.session.hooks["response"]:
+                self.session.hooks["response"].remove(check_response)
         if self.requires_2fa or self.requires_2sa:
             raise Outcome("challenge")
         if not self.data.get("dsInfo", {}).get("dsid") or not self.data.get("webservices"):

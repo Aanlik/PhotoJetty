@@ -99,14 +99,19 @@ class Cleanup:
             if approval is not None:
                 logger.warning("Cleanup held: 放行已变化，未删除 — %s",_log_path(paths[0][0]))
             return
+        ticket_id = permit if type(permit) is int else None
         try:
             if approval is not None:
-                self.move_batch(list(paths), remove=remove, approved=True)
+                self.move_batch(list(paths), remove=remove, approved=True, ticket_id=ticket_id)
             else:
-                self.move_batch(list(paths), remove=remove)
+                self.move_batch(list(paths), remove=remove, ticket_id=ticket_id)
         except Exception:
-            if type(permit) is int:
-                self.db.execute("UPDATE backup_conflict SET decision='interrupted',claim=NULL WHERE id=?",(permit,))
+            if ticket_id is not None:
+                self.db.execute(
+                    "UPDATE backup_conflict SET decision='interrupted',claim=NULL,approval_stamp=NULL "
+                    "WHERE id=? AND decision='running'",
+                    (ticket_id,),
+                )
             raise
         self.finish_ticket(permit)
 
@@ -363,80 +368,88 @@ class Cleanup:
                 if permit:
                     self.move_group(permit,[(p,proof)],remove=False)
 
-    def move_batch(self, paths, *, remove, approved=False):
+    def move_batch(self, paths, *, remove, approved=False, ticket_id=None):
         if not paths:
             return
         inv = self.inv
-        inv.guard()
-        if not all(self.matches(path, proof) for path, proof in paths):
-            raise ValueError('本地文件发生变化')
-
-        # Use one batch ID but stage on each source volume, with a recovery map
-        # written before any rename. An interrupted batch is never replayed.
-        batch = uuid.uuid4().hex
-        quarantine = '.icloudpd-pruned'
-        manifest = 'recovery.json'
-        components = [
-            (path, proof, next(Path(r) for r in inv.roots if path.is_relative_to(r)), str(i))
-            for i, (path, proof) in enumerate(paths)
-        ]
-        recovery = [
-            {'original': str(path), 'quarantined': str(root / quarantine / batch / slot / path.name)}
-            for path, _, root, slot in components
-        ]
-        flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
-
-        def proof_at(fd, name):
-            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        moved = deleted = 0
+        recovery_id = None
+        manifests = []
+        slots = []
+        created_slots = []
+        created_manifests = []
+        created_batches = []
+        try:
+            inv.guard()
+            if not all(self.matches(path, proof) for path, proof in paths):
                 raise ValueError('本地文件发生变化')
-            return file_proof(st)
 
-        with ExitStack() as stack:
-            def pin(name, parent=None):
-                fd = os.open(name, flags, dir_fd=parent)
-                stack.callback(os.close, fd)
-                return fd
+            # Use one batch ID but stage on each source volume, with a recovery map
+            # written before any rename. An interrupted batch is never replayed.
+            batch = uuid.uuid4().hex
+            quarantine = '.icloudpd-pruned'
+            manifest = 'recovery.json'
+            components = [
+                (path, proof, next(Path(r) for r in inv.roots if path.is_relative_to(r)), str(i))
+                for i, (path, proof) in enumerate(paths)
+            ]
+            recovery = [
+                {'original': str(path), 'quarantined': str(root / quarantine / batch / slot / path.name)}
+                for path, _, root, slot in components
+            ]
+            flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
 
-            roots = {}
-            for root in dict.fromkeys(c[2] for c in components):
-                inv.guard()
-                rootfd = pin(root)
-                try:
-                    os.mkdir(quarantine, 0o700, dir_fd=rootfd)
-                except FileExistsError:
-                    pass
-                qfd = pin(quarantine, rootfd)
-                os.mkdir(batch, 0o700, dir_fd=qfd)
-                bfd = pin(batch, qfd)
-                fd = os.open(manifest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=bfd)
-                with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                    json.dump(recovery, stream, ensure_ascii=True, indent=2)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                for parent in (bfd, qfd, rootfd):
-                    os.fsync(parent)
-                roots[root] = rootfd, qfd, bfd
+            def proof_at(fd, name):
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    raise ValueError('本地文件发生变化')
+                return file_proof(st)
 
-            manifests = [str(root / quarantine / batch / manifest) for root in roots]
-            observation = encode(dict(reason='cleanup_recovery', path=str(components[0][0]),
-                                      recovery_paths=manifests))
-            # The worker connection is autocommit. This is visible to the server
-            # before the first rename, even if the worker never emits a log.
-            recovery_id = self.db.execute("""INSERT INTO backup_conflict
-                (task,account,destination,observation,last_run,decision,claim)
-                VALUES (?,?,?,?,?,'running',?)""", (*inv.scope, observation, inv.run, inv.run)).lastrowid
+            with ExitStack() as stack:
+                def pin(name, parent=None):
+                    fd = os.open(name, flags, dir_fd=parent)
+                    stack.callback(os.close, fd)
+                    return fd
 
-            staged = []
-            moved = deleted = 0
-            slots = []
-            try:
+                roots = {}
+                for root in dict.fromkeys(c[2] for c in components):
+                    inv.guard()
+                    rootfd = pin(root)
+                    try:
+                        os.mkdir(quarantine, 0o700, dir_fd=rootfd)
+                    except FileExistsError:
+                        pass
+                    qfd = pin(quarantine, rootfd)
+                    os.mkdir(batch, 0o700, dir_fd=qfd)
+                    created_batches.append(root / quarantine / batch)
+                    bfd = pin(batch, qfd)
+                    fd = os.open(manifest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=bfd)
+                    created_manifests.append(root / quarantine / batch / manifest)
+                    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                        json.dump(recovery, stream, ensure_ascii=True, indent=2)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    for parent in (bfd, qfd, rootfd):
+                        os.fsync(parent)
+                    roots[root] = rootfd, qfd, bfd
+
+                manifests = [str(root / quarantine / batch / manifest) for root in roots]
+                observation = encode(dict(reason='cleanup_recovery', path=str(components[0][0]),
+                                          recovery_paths=manifests))
+                # The worker connection is autocommit. This is visible to the server
+                # before the first rename, even if the worker never emits a log.
+                recovery_id = self.db.execute("""INSERT INTO backup_conflict
+                    (task,account,destination,observation,last_run,decision,claim)
+                    VALUES (?,?,?,?,?,'running',?)""", (*inv.scope, observation, inv.run, inv.run)).lastrowid
+
+                staged = []
                 for path, proof, root, slot in components:
                     rootfd, _, bfd = roots[root]
                     src = rootfd
                     for segment in path.relative_to(root).parts[:-1]:
                         src = pin(segment, src)
                     os.mkdir(slot, 0o700, dir_fd=bfd)
+                    created_slots.append(root / quarantine / batch / slot)
                     dst = pin(slot, bfd)
                     slots.append((bfd, slot))
                     inv.guard()
@@ -471,30 +484,62 @@ class Cleanup:
                     self.quarantined += moved
                     for entry in recovery:
                         logger.info("Quarantined %s to %s", _log_path(entry['original']), _log_path(entry['quarantined']))
-            except Exception:
-                self.quarantined += moved - deleted
-                if moved:
+
+                self.db.execute("DELETE FROM backup_conflict WHERE id=?", (recovery_id,))
+                recovery_id = None
+                if remove:
+                    # The media has already been deleted. A metadata cleanup failure
+                    # must not misreport it as an interrupted media operation.
+                    try:
+                        for bfd, slot in slots:
+                            os.rmdir(slot, dir_fd=bfd)
+                        for _, qfd, bfd in roots.values():
+                            os.unlink(manifest, dir_fd=bfd)
+                            os.rmdir(batch, dir_fd=qfd)
+                    except OSError as exc:
+                        logger.warning("Could not remove empty cleanup batch %s: %s", batch, exc)
+        except Exception:
+            self.quarantined += moved - deleted
+            if moved:
+                if ticket_id is not None:
+                    self.db.execute(
+                        """UPDATE backup_conflict SET decision='interrupted',claim=NULL,approval_stamp=NULL,
+                           observation=json_set(observation,'$.interrupted_state','partial','$.recovery_paths',json(?))
+                           WHERE id=?""",
+                        (json.dumps(manifests), ticket_id),
+                    )
+                    if recovery_id is not None:
+                        self.db.execute("DELETE FROM backup_conflict WHERE id=?", (recovery_id,))
+                elif recovery_id is not None:
                     self.db.execute("""UPDATE backup_conflict SET decision='interrupted',claim=NULL
                         WHERE id=?""", (recovery_id,))
-                    for path in manifests:
-                        logger.warning("Cleanup batch interrupted: %d deleted, %d left in quarantine; recovery map: %s",
-                                       deleted, moved - deleted, path)
-                else:
+                for path in manifests:
+                    logger.warning("Cleanup batch interrupted: %d deleted, %d left in quarantine; recovery map: %s",
+                                   deleted, moved - deleted, path)
+            else:
+                if recovery_id is not None:
                     self.db.execute("DELETE FROM backup_conflict WHERE id=?", (recovery_id,))
-                raise
-
-            self.db.execute("DELETE FROM backup_conflict WHERE id=?", (recovery_id,))
-            if remove:
-                # The media has already been deleted. A metadata cleanup failure
-                # must not misreport it as an interrupted media operation.
-                try:
-                    for bfd, slot in slots:
-                        os.rmdir(slot, dir_fd=bfd)
-                    for _, qfd, bfd in roots.values():
-                        os.unlink(manifest, dir_fd=bfd)
-                        os.rmdir(batch, dir_fd=qfd)
-                except OSError as exc:
-                    logger.warning("Could not remove empty cleanup batch %s: %s", batch, exc)
+                if ticket_id is not None:
+                    self.db.execute(
+                        "UPDATE backup_conflict SET decision='open',claim=NULL,approval_stamp=NULL WHERE id=?",
+                        (ticket_id,),
+                    )
+                for p in created_slots:
+                    try:
+                        os.rmdir(p)
+                    except OSError:
+                        pass
+                for p in created_manifests:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+                for p in created_batches:
+                    try:
+                        os.rmdir(p)
+                    except OSError:
+                        pass
+            raise
 
     def finish(self, library, full, delete):
         if self.rules.get('auto_delete') or self.rules.get('prune_orphans'):

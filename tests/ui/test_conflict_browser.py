@@ -36,8 +36,9 @@ async def run(url):
     recovery_paths=['/archive/Photos/.icloudpd-pruned/test-batch/recovery.json',
                     '/other/Photos/.icloudpd-pruned/test-batch/recovery.json']
     recovery_pending=False
+    interrupted_cleanup_pending=False
     async def api(route):
-        nonlocal recovery_pending
+        nonlocal recovery_pending, interrupted_cleanup_pending
         op=route.request.url.rsplit('/',1)[1]
         data=route.request.post_data_json or {}
         if op=='state': result=state
@@ -68,6 +69,10 @@ async def run(url):
             if not second and recovery_pending:
                 result['rows'].insert(0, dict(id=10,run='crashed',decision='interrupted',
                     reason='cleanup_recovery',path='/archive/Photos/live.JPG',recovery_paths=recovery_paths))
+            if not second and interrupted_cleanup_pending:
+                result['rows'].insert(0, dict(id=11,run='interrupted-run',decision='interrupted',
+                    reason='cleanup',rule='同步删除本地文件',interrupted_state='partial',
+                    path='/archive/Photos/partial.JPG',recovery_paths=recovery_paths))
             if not second and data['task_id']=='primary' and not queued:
                 result['verify_all']=dict(count=1200,through=99)
             if second:
@@ -91,14 +96,21 @@ async def run(url):
             state['pendingImports']=0
             result={'cleared':1200}
         elif op=='conflict-batch':
-            assert data['task_id']=='primary' and data['items']==[dict(id=2,run='r',decision='open')]
-            decisions.append(data['choice']);result={'updated':1}
+            if data['items']==[dict(id=4,run='r',decision='allow_delete')]:
+                local_actions.append(data['choice']);result={'updated':1}
+            else:
+                assert data['task_id']=='primary' and data['items']==[dict(id=2,run='r',decision='open')]
+                decisions.append(data['choice']);result={'updated':1}
         elif op=='conflict-clear':
             cleared.append(data['task_id']);state['conflictHistory']=0;result={'cleared':1}
         elif op=='conflict-decision':
             if data['id']==10:
                 assert data['choice']=='acknowledge-recovery' and data['run']=='crashed'
                 recovery_pending=False
+                state['conflictCount']=2
+            elif data['id']==11:
+                assert data['choice']=='acknowledge-recovery' and data['run']=='interrupted-run'
+                interrupted_cleanup_pending=False
                 state['conflictCount']=2
             elif data['id']==8:
                 assert data['run']=='current'
@@ -127,7 +139,7 @@ async def run(url):
         await expect(page.get_by_text('备份异常记录（4）',exact=True)).to_have_count(0)
         await page.screenshot(path='/tmp/photojetty-accounts-desktop.png')
         await page.get_by_role('button',name='运行日志',exact=True).click()
-        await expect(page.get_by_text('本次运行发现 3 项冲突')).to_be_visible()
+        await expect(page.get_by_text('本次运行涉及 3 项冲突')).to_be_visible()
         await page.screenshot(path='/tmp/photojetty-log-conflicts.png')
         await page.get_by_role('button',name='查看当前冲突').click()
         await expect(page.get_by_label('按任务筛选')).to_have_value('primary')
@@ -146,9 +158,17 @@ async def run(url):
         await confirm.get_by_role('button',name='放行删除',exact=True).click()
         await expect(local.get_by_text('待执行删除',exact=True)).to_be_visible()
         assert local_actions==['allow-delete']
-        await local.get_by_role('button',name='撤回放行').click()
+        await page.get_by_label('选择记录 4',exact=True).check()
+        await page.get_by_role('button',name='批量撤回').click()
         await expect(grant).to_be_visible()
         assert local_actions==['allow-delete','open']
+        await grant.click()
+        await confirm.get_by_role('button',name='放行删除',exact=True).click()
+        await expect(local.get_by_text('待执行删除',exact=True)).to_be_visible()
+        assert local_actions==['allow-delete','open','allow-delete']
+        await local.get_by_role('button',name='撤回放行').click()
+        await expect(grant).to_be_visible()
+        assert local_actions==['allow-delete','open','allow-delete','open']
         await section.get_by_role('button',name='保留旧文件，下次另存一份').click()
         await expect(section.get_by_text('待另存',exact=False)).to_be_visible()
         await section.locator('.cf-row').filter(has_text='test-5.JPG').get_by_role('button',name='撤回选择').click()
@@ -257,6 +277,17 @@ async def run(url):
         await recovery.get_by_role('button',name='确认已处理').click()
         await page.get_by_role('dialog').get_by_role('button',name='确认已处理').click()
         await expect(recovery).to_have_count(0)
+        interrupted_cleanup_pending=True
+        state['conflictCount']=3
+        await page.get_by_role('button',name='冲突处理',exact=True).click()
+        await page.get_by_label('按任务筛选').select_option('primary')
+        partial = page.locator('.cf-row').filter(has_text='partial.JPG')
+        await expect(partial.get_by_text('待核查',exact=True)).to_be_visible()
+        await expect(partial.get_by_text('部分文件可能已移入隔离目录',exact=False)).to_be_visible()
+        await expect(partial.get_by_role('checkbox')).to_have_count(0)
+        await partial.get_by_role('button',name='确认已处理').click()
+        await page.get_by_role('dialog').get_by_role('button',name='确认已处理').click()
+        await expect(partial).to_have_count(0)
         await browser.close()
 
 

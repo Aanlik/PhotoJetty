@@ -63,3 +63,35 @@ class TaskDeleteTests(unittest.TestCase):
                 with sqlite3.connect(state/'runtime.db') as db:
                     self.assertIsNone(db.execute('SELECT id FROM sessions').fetchone())
                     self.assertIsNone(db.execute('SELECT account_id FROM discovery_cache').fetchone())
+
+    def test_delete_primary_revokes_cleanup_approvals_before_recreate(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, archive = root/'state', root/'archive'
+            state.mkdir()
+            (archive/'One').mkdir(parents=True)
+            data = dict(email='me@example.com', region='com', videos=True, folder='One')
+            primary = Config(state/'config.toml', ScheduledTask)
+            version = primary.save(data, 'new').version
+            task = primary.read().task
+            Admin(state).initialize('test-password-123')
+            vol = SimpleNamespace(root=archive, token=b'a'*32, check=lambda: None)
+            app = create(state, vol, engine=lambda *args: None, allow_http=True)
+            headers = {'Origin':'http://localhost', 'X-PhotoJetty':'1'}
+            with TestClient(app, base_url='http://localhost', headers=headers) as client:
+                self.assertEqual(client.post('/api/login', json={'password':'test-password-123'}).status_code, 200)
+                with sqlite3.connect(state/'runtime.db') as db:
+                    db.executemany(
+                        """INSERT INTO backup_conflict(task,account,destination,observation,last_run,decision,approval_stamp)
+                           VALUES(?,?,?,?,?,?,?)""",
+                        [
+                            ('primary', task.identity, '["null","One",null]', '{"reason":"cleanup","path":"/a"}', 'r1', 'retry', None),
+                            ('primary', task.identity, '["null","One",null]', '{"reason":"cleanup","path":"/b"}', 'r1', 'allow_delete', '["stamp"]'),
+                        ],
+                    )
+                    db.commit()
+                res = client.post('/api/task-delete', json=dict(task_id='primary', version=version, scope='account'))
+                self.assertEqual(res.status_code, 200, res.text)
+                with sqlite3.connect(state/'runtime.db') as db:
+                    rows = db.execute("SELECT decision, approval_stamp FROM backup_conflict ORDER BY id").fetchall()
+                self.assertEqual(rows, [('open', None), ('open', None)])

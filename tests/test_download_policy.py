@@ -174,6 +174,89 @@ class CleanupApprovalTests(unittest.TestCase):
         self.assertTrue(c.select_action(db, 'primary', edited, new['id'], new['run'], 'open'))
         self.assertEqual(c.records(db, 'primary', edited)[0]['decision'], 'open')
 
+    def test_interrupted_cleanup_distinguishes_unmoved_and_partial_and_acknowledges(self):
+        import json, sqlite3, tempfile
+        from types import SimpleNamespace
+        from app import backup_conflicts as c
+        from icloudpd.photojetty_cleanup import Cleanup
+        from icloudpd.photojetty_inventory import stamp
+
+        task = Task.parse(dict(email='example@example.invalid', region='com',
+                               folder='Photos', videos=True, advanced={'auto_delete': True}))
+        db = sqlite3.connect(':memory:', isolation_level=None)
+        self.addCleanup(db.close)
+        c.init(db)
+        scope = ('primary', task.identity, c.destination(task))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / 'first.JPG'
+            second = root / 'second.MOV'
+            first.write_bytes(b'one')
+            second.write_bytes(b'two')
+            first_proof = stamp(first)
+            second_proof = stamp(second)
+            settings = c.begin_scan(db, 'primary', task, 'run1')
+
+            def make_cleanup(guard=lambda: None):
+                db.execute('DROP TABLE IF EXISTS cleanup_candidates')
+                inv = SimpleNamespace(db=db, run='run1', scope=scope, roots=[root],
+                                      zone='zone', volume=[1,2,3], settings=settings, guard=guard)
+                return Cleanup(inv, {'auto_delete': True})
+
+            # Pre-move failure (moved == 0): reverts approval to open without marking interrupted.
+            gate_unmoved = json.dumps(['同步删除本地文件', 'a1', 'r1', str(first), 'zone', [1,2,3], settings, None])
+            obs1 = json.dumps(dict(gate=gate_unmoved, asset='a1', version='r1', path=str(first),
+                                   reason='cleanup', rule='同步删除本地文件', detail='d', can_retry=True,
+                                   cleanup_settings=settings))
+            t1 = db.execute("""INSERT INTO backup_conflict(task,account,destination,observation,last_run,decision,approval_stamp)
+                VALUES(?,?,?,?,?,'retry',NULL)""", (*scope, obs1, 'prev')).lastrowid
+            stale_proof = list(first_proof)
+            stale_proof[2] = first_proof[2] + 99
+            with self.assertRaises(ValueError):
+                make_cleanup().move_group(t1, [(first, stale_proof)], remove=False)
+            self.assertEqual(db.execute('SELECT decision, claim, approval_stamp FROM backup_conflict WHERE id=?', (t1,)).fetchone(),
+                             ('open', None, None))
+            self.assertEqual(db.execute("SELECT count(*) FROM backup_conflict WHERE json_extract(observation,'$.reason')='cleanup_recovery'").fetchone()[0], 0)
+
+            # Mid-batch failure (moved == 1): marks ticket interrupted with partial state and recovery_paths.
+            gate_partial = json.dumps(['同步删除本地文件', 'a2', 'r2', str(first), 'zone', [1,2,3], settings, None])
+            obs2 = json.dumps(dict(gate=gate_partial, asset='a2', version='r2', path=str(first),
+                                   reason='cleanup', rule='同步删除本地文件', detail='d', can_retry=True,
+                                   cleanup_settings=settings))
+            t2 = db.execute("""INSERT INTO backup_conflict(task,account,destination,observation,last_run,decision,approval_stamp)
+                VALUES(?,?,?,?,?,'retry',NULL)""", (*scope, obs2, 'prev')).lastrowid
+            calls = {'n': 0}
+            def fail_after_first_move():
+                calls['n'] += 1
+                # Guard calls: 1 initial, 1 root setup, 1 before first move, 1 before second move.
+                if calls['n'] >= 4:
+                    raise RuntimeError('stop mid-batch')
+            with self.assertRaises(RuntimeError):
+                make_cleanup(guard=fail_after_first_move).move_group(
+                    t2, [(first, first_proof), (second, second_proof)], remove=False)
+            row = db.execute('SELECT decision, observation FROM backup_conflict WHERE id=?', (t2,)).fetchone()
+            self.assertEqual(row[0], 'interrupted')
+            parsed = json.loads(row[1])
+            self.assertEqual(parsed['interrupted_state'], 'partial')
+            self.assertTrue(parsed['recovery_paths'])
+            self.assertFalse(first.exists())
+            self.assertTrue(second.exists())
+            self.assertEqual(db.execute("SELECT count(*) FROM backup_conflict WHERE json_extract(observation,'$.reason')='cleanup_recovery'").fetchone()[0], 0)
+
+            # Stale run must fail cleanly without recording the gate as completed.
+            self.assertFalse(c.select_action(db, 'primary', task, t2, 'stale-run', 'acknowledge-recovery'))
+            self.assertIsNone(db.execute(
+                'SELECT 1 FROM cleanup_completed_gate WHERE (task,account,destination,gate)=(?,?,?,?)',
+                (*scope, gate_partial)).fetchone())
+
+            # acknowledge-recovery closes the cleanup ticket and records the gate as spent.
+            self.assertTrue(c.select_action(db, 'primary', task, t2, 'prev', 'acknowledge-recovery'))
+            self.assertEqual(db.execute('SELECT archived, decision FROM backup_conflict WHERE id=?', (t2,)).fetchone(),
+                             (1, 'changed'))
+            self.assertIsNotNone(db.execute(
+                'SELECT 1 FROM cleanup_completed_gate WHERE (task,account,destination,gate)=(?,?,?,?)',
+                (*scope, gate_partial)).fetchone())
+
 
 class ConflictRetentionTests(unittest.TestCase):
     def test_prune_only_terminal_history_and_keep_current_evidence(self):

@@ -67,3 +67,24 @@ class DiscoveryDiagnosticsTests(unittest.TestCase):
             self.assertEqual(service._fetch_libraries('private', report), {'PrimarySync':service})
         self.assertEqual(report, dict(status='catalog_error', http_status=200, returned=3,
                                      errors=1, deleted=0, accepted=2, available=1, shared=0))
+
+    def test_check_authenticate_removes_response_hook(self):
+        from icloudpd.photojetty_session import Check, Outcome, check_response
+
+        for raises in (False, True):
+            with self.subTest(raises=raises):
+                checker = object.__new__(Check)
+                checker.session_data = {'session_token': 'tok'}
+                checker.session = Mock(hooks={'response': []})
+                checker.params = {}
+                if raises:
+                    checker._validate_token = Mock(side_effect=Outcome('limited'))
+                    with self.assertRaises(Outcome):
+                        checker.authenticate()
+                else:
+                    checker._validate_token = Mock(return_value={
+                        'dsInfo': {'dsid': '1'}, 'webservices': {'photos': {}},
+                        'hsaChallengeRequired': False,
+                    })
+                    checker.authenticate()
+                self.assertNotIn(check_response, checker.session.hooks['response'])

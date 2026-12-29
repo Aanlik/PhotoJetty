@@ -172,7 +172,7 @@ def queue_verification(db, scope, ids, active_run):
 def records(db, task_id, task, before=None, limit=21, *, imports=False, history=False, queued=False):
     scope=(task_id,task.identity,destination(task))
     visibility="grouped=1 AND archived=0 AND decision='open'" if imports else HISTORY if history else QUEUED if queued else VISIBLE
-    fields=('asset','version','path','expected','actual','reason','component','can_save','xmp','copy_path','detail','rule','recovery_paths')
+    fields=('asset','version','path','expected','actual','reason','component','can_save','xmp','copy_path','detail','rule','recovery_paths','interrupted_state')
     rows=db.execute(f"""SELECT id,last_run,keep,observation,decision,grouped FROM backup_conflict
                WHERE {visibility} AND task=? AND account=? AND destination=? AND id<? ORDER BY id DESC LIMIT ?""",
                (*scope,before if before is not None else 2**63-1,limit))
@@ -319,10 +319,29 @@ def finish_scan(db, run, status, full_scan):
 
 def select_action(db, task_id, task, key, run, choice, *, active_run=None):
     if choice=='acknowledge-recovery':
-        return db.execute("""UPDATE backup_conflict SET archived=1,decision='changed'
-            WHERE id=? AND last_run=? AND (task,account,destination)=(?,?,?) AND archived=0
-            AND decision='interrupted' AND json_extract(observation,'$.reason')='cleanup_recovery'""",
-            (key,run,task_id,task.identity,destination(task))).rowcount==1
+        scope = (task_id,task.identity,destination(task))
+        def _apply_ack():
+            row = db.execute("""SELECT json_extract(observation,'$.reason'), json_extract(observation,'$.gate')
+                FROM backup_conflict
+                WHERE id=? AND last_run=? AND (task,account,destination)=(?,?,?) AND archived=0
+                AND decision='interrupted' AND json_extract(observation,'$.reason') IN ('cleanup_recovery','cleanup')""",
+                (key,run,*scope)).fetchone()
+            if row is None:
+                return False
+            reason, gate = row
+            updated = db.execute("""UPDATE backup_conflict SET archived=1,decision='changed',claim=NULL,approval_stamp=NULL
+                WHERE id=? AND last_run=? AND (task,account,destination)=(?,?,?) AND archived=0
+                AND decision='interrupted'""",
+                (key,run,*scope)).rowcount==1
+            if updated and reason=='cleanup' and gate is not None:
+                db.execute("""INSERT OR IGNORE INTO cleanup_completed_gate(task,account,destination,gate)
+                    VALUES(?,?,?,?)""", (*scope,gate))
+            return updated
+        if db.in_transaction:
+            return _apply_ack()
+        db.execute('BEGIN IMMEDIATE')
+        with db:
+            return _apply_ack()
     if choice=='dismiss':
         return db.execute("""UPDATE backup_conflict SET archived=1,grouped=1,decision='open',keep=0
             WHERE id=? AND last_run=? AND (task,account,destination)=(?,?,?) AND archived=0 AND

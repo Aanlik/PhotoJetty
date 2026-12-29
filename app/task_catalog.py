@@ -3,6 +3,7 @@ from contextlib import closing
 import secrets
 import json
 
+from . import backup_conflicts
 from .notices import reminder
 from .config import Config, Conflict, task_files, quarantine_problem
 from .authorized_mounts import resolve_volume
@@ -152,6 +153,7 @@ class Catalog:
                 with db:
                     for table in ('schedule_state', 'schedule_prior_resume', 'schedule_manual_pause'):
                         db.execute(f'DELETE FROM {table} WHERE task_id=?', (plan.task_id,))
+                    backup_conflicts.revoke_cleanup_approvals(db, plan.task_id)
                     if remove_account:
                         row = db.execute('SELECT generation FROM sessions WHERE id=?',
                                          (account,)).fetchone()

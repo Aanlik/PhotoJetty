@@ -16,7 +16,13 @@ export function OtpInput({
   autoFocus?: boolean;
 }) {
   const refs = useRef<Array<HTMLInputElement | null>>([]);
-  const digits = Array.from({ length: 6 }, (_, i) => value[i] ?? "");
+  const digits = Array.from({ length: 6 }, (_, i) =>
+    /^\d$/.test(value[i] ?? "") ? value[i] : "",
+  );
+
+  function emit(next: string[]) {
+    onChange(next.some(Boolean) ? next.map((d) => d || " ").join("") : "");
+  }
 
   useEffect(() => {
     if (autoFocus && !disabled) {
@@ -29,17 +35,29 @@ export function OtpInput({
     if (!clean) {
       const next = digits.slice();
       next[index] = "";
-      onChange(next.join(""));
+      emit(next);
       return;
     }
     const next = digits.slice();
+    if (digits[index] && clean.length === 2) {
+      const single =
+        clean[0] === digits[index]
+          ? clean[1]
+          : clean[1] === digits[index]
+            ? clean[0]
+            : clean[0];
+      next[index] = single;
+      emit(next);
+      refs.current[Math.min(index + 1, 5)]?.focus();
+      return;
+    }
     let cursor = index;
     for (const c of clean) {
       if (cursor >= 6) break;
       next[cursor] = c;
       cursor += 1;
     }
-    onChange(next.join(""));
+    emit(next);
     const focusIdx = Math.min(cursor, 5);
     refs.current[focusIdx]?.focus();
   }
@@ -69,7 +87,7 @@ export function OtpInput({
               } else if (i > 0) {
                 const next = digits.slice();
                 next[i - 1] = "";
-                onChange(next.join(""));
+                emit(next);
                 refs.current[i - 1]?.focus();
               }
             } else if (e.key === "ArrowLeft" && i > 0) {
