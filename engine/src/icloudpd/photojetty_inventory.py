@@ -14,6 +14,13 @@ active = ContextVar("photojetty_inventory", default=None)
 published = ContextVar("photojetty_published", default=None)
 
 
+_CONTENT_FIELDS = ('zone', 'volume', 'asset', 'master', 'component', 'resource', 'media_type', 'expected')
+
+
+def _same_content(a, b):
+    return all(a.get(k) and a.get(k) == b.get(k) for k in _CONTENT_FIELDS)
+
+
 def stamp(path):
     try:
         info = os.stat(path, follow_symlinks=False)
@@ -109,13 +116,29 @@ class Inventory:
     def record(self, resource, path, sig, verified, *, created=None):
         if self.metadata_only:
             return
+        encoded_resource = encode(resource)
         self.db.execute("""INSERT INTO inventory_local VALUES(?,?,?)
                          ON CONFLICT(path,stamp) DO UPDATE SET source='created' WHERE excluded.source='created'""",
                         (path,encode(sig),'created' if (verified if created is None else created) else 'unknown'))
         self.db.execute("""INSERT OR REPLACE INTO inventory_reference VALUES(?,?,?,?,?,?,?,?)""",
-                        (*self.scope, encode(resource), path,encode(sig), verified,self.run))
+                        (*self.scope, encoded_resource, path,encode(sig), verified,self.run))
 
         if verified:
+            for (old_raw,) in self.db.execute(
+                """SELECT resource FROM inventory_reference
+                   WHERE (task,account,destination)=(?,?,?) AND path=? AND resource!=?""",
+                (*self.scope, path, encoded_resource),
+            ).fetchall():
+                try:
+                    old_ref = json.loads(old_raw)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(old_ref, dict) and _same_content(old_ref, resource):
+                    self.db.execute(
+                        """DELETE FROM inventory_reference
+                           WHERE (task,account,destination)=(?,?,?) AND path=? AND resource=?""",
+                        (*self.scope, path, old_raw),
+                    )
             self.db.execute("""UPDATE backup_conflict SET decision='verified',keep=0,last_run=?
                 WHERE task=? AND account=? AND destination=? AND json_extract(observation,'$.asset')=?
                 AND json_extract(observation,'$.component')=? AND json_extract(observation,'$.reason')='transfer'
@@ -127,6 +150,14 @@ class Inventory:
     def trusted(self, resource, path):
         if not all(resource[k] for k in ('zone','asset','master','resource','expected')):
             return None
+        def valid_match(p, s):
+            absolute = Path(p)
+            if (not any(absolute.is_relative_to(root) for root in self.roots)
+                    or absolute.parent.resolve() != absolute.parent
+                    or absolute.parent != Path(path).parent):
+                return None
+            sig = stamp(p)
+            return sig if sig and encode(sig) == s else None
         lookup = """SELECT path,stamp,1 AS exact FROM inventory_reference WHERE
             (task,account,destination,resource)=(?,?,?,?) AND verified=1"""
         args = (*self.scope,encode(resource))
@@ -135,13 +166,26 @@ class Inventory:
                 WHERE (task,account,destination,resource)=(?,?,?,?)"""
             args += args
         for p,s,exact in self.db.execute("SELECT * FROM ("+lookup+") ORDER BY exact DESC,path=? DESC", (*args,path)):
-            absolute=Path(p)
-            if (not any(absolute.is_relative_to(root) for root in self.roots)
-                    or absolute.parent.resolve()!=absolute.parent
-                    or absolute.parent!=Path(path).parent):
+            sig = valid_match(p, s)
+            if sig:
+                return p,sig,bool(exact)
+        if self.metadata_only or not all(resource.get(k) for k in _CONTENT_FIELDS):
+            return None
+        fb_lookup = """SELECT resource,path,stamp,1 AS exact FROM inventory_reference WHERE
+            (task,account,destination)=(?,?,?) AND json_extract(resource,'$.asset')=? AND verified=1
+            UNION ALL SELECT resource,path,stamp,0 FROM inventory_mov_equivalence
+            WHERE (task,account,destination)=(?,?,?) AND json_extract(resource,'$.asset')=?"""
+        fb_args = (*self.scope, resource['asset'], *self.scope, resource['asset'])
+        for raw_res,p,s,exact in self.db.execute(
+                "SELECT * FROM ("+fb_lookup+") ORDER BY exact DESC,path=? DESC", (*fb_args,path)):
+            try:
+                ref = json.loads(raw_res)
+            except (TypeError, ValueError):
                 continue
-            sig=stamp(p)
-            if sig and encode(sig)==s:
+            if not isinstance(ref, dict) or not _same_content(ref, resource):
+                continue
+            sig = valid_match(p, s)
+            if sig:
                 return p,sig,bool(exact)
         return None
 
@@ -226,6 +270,33 @@ class Inventory:
             if known:
                 selected, proof, exact = known
                 self.record(resource,selected,proof,exact,created=False)
+                if not exact:
+                    encoded_resource = encode(resource)
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO inventory_mov_equivalence VALUES(?,?,?,?,?,?)",
+                        (*self.scope, encoded_resource, selected, encode(proof)),
+                    )
+                    for (old_raw,) in self.db.execute(
+                        """SELECT resource FROM inventory_mov_equivalence
+                           WHERE (task,account,destination)=(?,?,?) AND path=? AND resource!=?""",
+                        (*self.scope, selected, encoded_resource),
+                    ).fetchall():
+                        try:
+                            old_ref = json.loads(old_raw)
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(old_ref, dict) and _same_content(old_ref, resource):
+                            self.db.execute(
+                                """DELETE FROM inventory_mov_equivalence
+                                   WHERE (task,account,destination)=(?,?,?) AND path=? AND resource=?""",
+                                (*self.scope, selected, old_raw),
+                            )
+                self.db.execute(
+                    """UPDATE backup_conflict SET decision='verified',keep=0,claim=NULL,last_run=?
+                       WHERE task=? AND account=? AND destination=? AND observation=?
+                       AND decision IN ('open','keep','verify','mismatch')""",
+                    (self.run, *self.scope, encoded),
+                )
                 return selected,True,None
             if sig is None and not os.path.lexists(path):
                 self.record(resource,path,None,False)

@@ -257,3 +257,48 @@ def test_indexed_metadata_only(tmp_path,monkeypatch,media_writer,change):
     assert target.read_bytes()==({'same_size':b'other','during_publish':b'raced'}.get(change,b'photo'))
     if change=='suffix':
         assert plain.read_bytes()==b'other file' and not (root/'test.JPG.xmp').exists()
+
+
+def test_verified_asset_reused_when_only_record_change_tag_updates(tmp_path, monkeypatch, media_writer):
+    import sqlite3
+    from types import SimpleNamespace
+    from app import backup_conflicts as conflicts
+    from tests.test_autodelete_integration import library
+    root = tmp_path / 'archive'
+    root.mkdir()
+    database = tmp_path / 'state.db'
+    task = SimpleNamespace(identity='account', archive_root=None, advanced=None, folder='archive',
+                           model_dump=lambda **kwargs: {'folder': 'archive'})
+    db = sqlite3.connect(database, isolation_level=None)
+    conflicts.init(db)
+    items = shared((0,))
+    items[0]._asset_record['recordChangeTag'] = '3m60'
+    summary = tmp_path / 'summary.json'
+    monkeypatch.setenv('PHOTOJETTY_SUMMARY_PATH', str(summary))
+    monkeypatch.setattr('icloudpd.photojetty_inventory.check_host', lambda fd: None)
+
+    def run(run_id):
+        conflicts.begin_scan(db, 'primary', task, run_id)
+        monkeypatch.setenv('PHOTOJETTY_INVENTORY', json.dumps(dict(
+            db=str(database), run=run_id, volume=[1, 2, 3], guard_fd=-1, roots=[str(root)])))
+        current = library(*items)
+        current.indexing_state_ignored = False
+        sync(root, items, '--folder-structure', 'none', current=current)
+        conflicts.finish_scan(db, run_id, 'completed', False)
+        return json.loads(summary.read_text())
+
+    try:
+        assert run('first')['assets_downloaded'] == 1
+        items[0]._asset_record['recordChangeTag'] = '3m64'
+        result = run('second')
+        assert result['assets_failed'] == 0 and result['assets_existing'] == 1
+        assert conflicts.records(db, 'primary', task) == []
+        versions = [
+            json.loads(raw)['version']
+            for (raw,) in db.execute(
+                "SELECT resource FROM inventory_reference WHERE path=?", (str(root / 'test.JPG'),)
+            ).fetchall()
+        ]
+        assert versions == ['3m64']
+    finally:
+        db.close()

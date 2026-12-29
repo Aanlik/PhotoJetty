@@ -229,11 +229,30 @@ class Cleanup:
                 self.ticket('按清单删除',asset,rev,e.name,'不在本轮已备份范围')
 
     def referenced_elsewhere(self, asset, path, proof):
-        return self.db.execute("""SELECT 1 FROM inventory_reference WHERE (path=? OR
+        rows = self.db.execute("""SELECT path, stamp FROM inventory_reference WHERE (path=? OR
             (json_extract(stamp,'$[0]')=? AND json_extract(stamp,'$[1]')=?))
             AND NOT ((task,account,destination)=(?,?,?) AND json_extract(resource,'$.asset')=?
-            AND json_extract(resource,'$.zone')=json(?)) LIMIT 1""",
-            (str(path),proof[0],proof[1],*self.inv.scope,asset,encode(self.inv.zone))).fetchone() is not None
+            AND json_extract(resource,'$.zone')=json(?))""",
+            (str(path),proof[0],proof[1],*self.inv.scope,asset,encode(self.inv.zone))).fetchall()
+        target = str(path)
+        for other_path, raw_stamp in rows:
+            if other_path == target:
+                try:
+                    other_stamp = json.loads(raw_stamp) if raw_stamp else None
+                except (TypeError, ValueError):
+                    return True
+                if other_stamp is None or other_stamp == proof:
+                    return True
+                continue
+            try:
+                st = os.stat(other_path, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            if (st.st_dev, st.st_ino) == (proof[0], proof[1]):
+                return True
+        return False
 
     def local_blockers(self, asset, refs, media, require_xmp):
         if not media or not media[0]['version']:
@@ -487,6 +506,18 @@ class Cleanup:
 
                 self.db.execute("DELETE FROM backup_conflict WHERE id=?", (recovery_id,))
                 recovery_id = None
+                for original, proof, *_ in components:
+                    encoded_proof = encode(proof)
+                    self.db.execute(
+                        """DELETE FROM inventory_reference
+                           WHERE (task,account,destination)=(?,?,?) AND path=? AND stamp=?""",
+                        (*inv.scope, str(original), encoded_proof),
+                    )
+                    self.db.execute(
+                        """DELETE FROM inventory_mov_equivalence
+                           WHERE (task,account,destination)=(?,?,?) AND path=? AND stamp=?""",
+                        (*inv.scope, str(original), encoded_proof),
+                    )
                 if remove:
                     # The media has already been deleted. A metadata cleanup failure
                     # must not misreport it as an interrupted media operation.

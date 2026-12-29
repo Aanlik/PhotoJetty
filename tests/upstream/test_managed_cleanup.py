@@ -611,3 +611,29 @@ def test_local_batch_logs_each_confirmed_deletion_and_hold(backup, caplog):
     assert 'Cleanup held: ' in caplog.text and '已登记的 XMP 缺失' in caplog.text
     assert f'Deleted {root / "second.JPG"}' in caplog.text
     assert f'Deleted {root / "second.JPG.xmp"}' in caplog.text
+
+
+def test_local_cleanup_ignores_stale_inode_reuse_and_cleans_refs(backup):
+    run, root, db, task = backup
+    a, b = assets()
+    rules = {'auto_delete': True}
+    run([a, b], rules, xmp=False)
+    media = root / 'first.JPG'
+    raw_stamp, = db.execute(
+        "SELECT stamp FROM inventory_reference WHERE path=?", (str(media),)
+    ).fetchone()
+    db.execute(
+        """INSERT INTO inventory_reference
+           SELECT 'stale-task',account,destination,json_set(resource,'$.asset','GONE'),
+                  ?,stamp,1,'old'
+           FROM inventory_reference WHERE path=?""",
+        (str(root / 'already-deleted.JPG'), str(media)),
+    )
+    run([b], rules, [a], xmp=False)
+    summary, _ = run([b], rules, [a], xmp=False)
+    assert summary['cleanup_held'] == 0 and summary['files_deleted'] == 1
+    assert not media.exists()
+    assert db.execute(
+        "SELECT 1 FROM inventory_reference WHERE task='primary' AND path=? AND stamp=?",
+        (str(media), raw_stamp),
+    ).fetchone() is None
