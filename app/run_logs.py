@@ -9,6 +9,12 @@ LEVELS = frozenset({'info', 'warn', 'error'})
 
 MAX_LOGS_PER_RUN = 500
 MAX_BYTES_PER_RUN = 131072
+# Managed cleanup runs after download/skip output. Keep part of the same
+# per-run budget for its late evidence, including on a very large library.
+CLEANUP_LOGS_PER_RUN = 100
+CLEANUP_BYTES_PER_RUN = 32768
+_TRUNCATED = '日志已达到单次运行上限，后续明细已截断'
+_CLEANUP_TRUNCATED = '清理日志已达到单次运行上限，后续明细已截断'
 MAX_LINE_LEN = 400
 RETAIN_RUNS = 100
 MAX_TOTAL_ROWS = 10000
@@ -83,11 +89,12 @@ def parse_log_event(text: str) -> LogEvent:
     prefix = _LOG_PREFIX.match(message)
     if prefix:
         severity = prefix[1]
+        message = message[prefix.end():]
         if severity in ('ERROR', 'CRITICAL'):
             return LogEvent('error', 'error')
         if severity in ('WARNING', 'WARN'):
-            return LogEvent('warn', 'error')
-        message = message[prefix.end():]
+            return LogEvent('warn', 'delete' if message.startswith(
+                ('Cleanup held: ', 'Cleanup deferred: ', 'Cleanup batch interrupted: ')) else 'error')
 
     if match := _DOWNLOAD_TOTAL.match(message):
         return LogEvent('info', 'system', 'total', (int(match[1]),) if match[1] else ())
@@ -159,7 +166,7 @@ class RunLogStore:
             CREATE INDEX IF NOT EXISTS run_logs_run ON run_logs(run_id, seq);
             CREATE INDEX IF NOT EXISTS run_logs_at ON run_logs(at);
         """)
-        self._counts: dict[str, tuple[int, int, bool]] = {}
+        self._counts: dict[str, dict[bool, tuple[int, int, bool]]] = {}
 
     def append(self, run_id: str, message: str, *, level: str | None = None,
                category: str | None = None, email: str | None = None, at: int | None = None,
@@ -170,30 +177,36 @@ class RunLogStore:
         event = event or parse_log_event(clean)
         lvl = level if level in LEVELS else event.level
         cat = category if category in CATEGORIES else event.category
-        state = self._counts.get(run_id)
+        cleanup = cat == 'delete'
+        buckets = self._counts.setdefault(run_id, {})
+        state = buckets.get(cleanup)
+        marker = _CLEANUP_TRUNCATED if cleanup else _TRUNCATED
         if state is None:
             row = self.db.execute(
-                'SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(message AS BLOB))), 0) FROM run_logs WHERE run_id=?',
-                (run_id,),
+                """SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(message AS BLOB))),0), MAX(message=?)
+                   FROM run_logs WHERE run_id=? AND (category='delete')=?""",
+                (marker,run_id,cleanup),
             ).fetchone()
-            state = (int(row[0]), int(row[1]), False)
+            state = buckets[cleanup] = (int(row[0]),int(row[1]),bool(row[2]))
         count, total_bytes, truncated = state
         if truncated:
             return False
         msg_bytes = len(clean.encode('utf-8'))
         ts = int(time.time()) if at is None else int(at)
-        if count >= MAX_LOGS_PER_RUN or total_bytes + msg_bytes > MAX_BYTES_PER_RUN:
+        row_limit = CLEANUP_LOGS_PER_RUN if cleanup else MAX_LOGS_PER_RUN - CLEANUP_LOGS_PER_RUN
+        byte_limit = CLEANUP_BYTES_PER_RUN if cleanup else MAX_BYTES_PER_RUN - CLEANUP_BYTES_PER_RUN
+        if count >= row_limit or total_bytes + msg_bytes > byte_limit:
             self.db.execute(
                 'INSERT INTO run_logs(run_id, at, level, category, message) VALUES(?,?,?,?,?)',
-                (run_id, ts, 'warn', 'system', '日志已达到单次运行上限，后续明细已截断'),
+                (run_id, ts, 'warn', 'delete' if cleanup else 'system', marker),
             )
-            self._counts[run_id] = (count + 1, total_bytes, True)
+            buckets[cleanup] = (count + 1, total_bytes, True)
             return False
         self.db.execute(
             'INSERT INTO run_logs(run_id, at, level, category, message) VALUES(?,?,?,?,?)',
             (run_id, ts, lvl, cat, clean),
         )
-        self._counts[run_id] = (count + 1, total_bytes + msg_bytes, False)
+        buckets[cleanup] = (count + 1, total_bytes + msg_bytes, False)
         return True
 
     def prune_old(
@@ -286,8 +299,8 @@ class RunLogStore:
             if cat in counts:
                 counts[cat] = int(cnt)
         if self.db.execute(
-            "SELECT 1 FROM run_logs WHERE run_id=? AND message='日志已达到单次运行上限，后续明细已截断' LIMIT 1",
-            (run_id,),
+            'SELECT 1 FROM run_logs WHERE run_id=? AND message IN (?,?) LIMIT 1',
+            (run_id,_TRUNCATED,_CLEANUP_TRUNCATED),
         ).fetchone():
             truncated = True
         return {

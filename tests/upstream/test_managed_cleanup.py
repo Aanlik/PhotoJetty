@@ -506,3 +506,108 @@ def test_legacy_rows_do_not_inflate_active_conflicts_or_block_batch_verification
     assert summary['assets_existing']==2 and summary['assets_downloaded']==0
     assert not c.records(db,'primary',t,queued=True)
     delete.assert_not_called()
+
+
+@pytest.mark.parametrize('change', [
+    None, 'replace', 'shared', 'active', 'withdraw', 'withdraw_at_claim', 'same_run', 'partial', 'no_recent',
+])
+def test_local_conflict_one_file_approval(backup, caplog, monkeypatch, change):
+    run, root, db, task = backup
+    a, b = assets()
+    rules = {'auto_delete': True}
+    run([a,b], rules)
+    media = root/'first.JPG'
+    (root/'first.JPG.xmp').unlink()
+    # A later cloud revision also points to the same proven original file.
+    db.execute("""INSERT INTO inventory_reference SELECT task,account,destination,
+                  json_set(resource,'$.version','older'),path,stamp,verified,last_run
+                  FROM inventory_reference WHERE path=?""", (str(media),))
+    run([b], rules, [a], xmp=False)
+    held, _ = run([b], rules, [a], xmp=False)
+    assert media.exists() and held['cleanup_held']==1
+    row, = c.records(db, 'primary', task)
+    assert row['can_allow_delete']
+    assert '已登记的 XMP 缺失' in row['detail'] and '原件登记版本冲突' in row['detail']
+    assert c.select_action(db, 'primary', task, row['id'], row['run'], 'allow-delete',
+                           active_run='4' if change=='same_run' else None)
+
+    if change=='replace':
+        media.write_bytes(b'new user file')
+    elif change=='shared':
+        db.execute("""INSERT INTO inventory_reference SELECT 'other',account,destination,
+                       resource,path,stamp,verified,last_run FROM inventory_reference
+                       WHERE path=? LIMIT 1""", (str(media),))
+    elif change=='withdraw':
+        assert c.select_action(db, 'primary', task, row['id'], row['run'], 'open')
+    elif change=='withdraw_at_claim':
+        from icloudpd.photojetty_cleanup import Cleanup
+        claim = Cleanup.claim_ticket
+        def withdraw_before_claim(self, permit, **options):
+            assert c.select_action(db,'primary',task,row['id'],row['run'],'open',active_run='4')
+            return claim(self,permit,**options)
+        monkeypatch.setattr(Cleanup,'claim_ticket',withdraw_before_claim)
+    with caplog.at_level('INFO'):
+        outcome, remove = run([b], rules, [] if change=='no_recent' else [a], [a] if change=='active' else (),
+                              xmp=False, limits=('--recent', '1') if change=='partial' else ())
+    remove.assert_not_called()
+    assert (root/'second.JPG').read_bytes()==b'photo'
+    assert (root/'second.JPG.xmp').exists()
+    if change is None:
+        assert not media.exists() and outcome['files_deleted']==1
+        assert 'Deleted ' in caplog.text and '(单文件放行)' in caplog.text
+        assert c.records(db, 'primary', task)==[]
+    else:
+        assert media.exists() and outcome['files_deleted']==0
+        if change in ('same_run','partial'):
+            assert c.records(db, 'primary', task)[0]['decision']=='allow_delete'
+            later,_=run([b],rules,[a],xmp=False)
+            assert not media.exists() and later['files_deleted']==1
+        else:
+            assert all(r['decision']!='allow_delete' for r in c.records(db, 'primary', task))
+            assert outcome['cleanup_held']==1
+
+
+def test_allow_delete_is_not_a_group_or_task_override(backup):
+    run, root, db, task = backup
+    a,b = assets()
+    third = shared((2,))[0]
+    third._master_record['recordName'] = 'third.jpg'
+    third._master_record['fields']['filenameEnc']['value'] = 'third.jpg'
+    rules = {'auto_delete': True}
+    run([a,b,third], rules)
+    # One conflict has a retained XMP for an older revision; the other has a missing sidecar.
+    db.execute("""UPDATE inventory_reference SET resource=json_set(resource,'$.version','older')
+                  WHERE path=?""", (str(root/'first.JPG.xmp'),))
+    (root/'second.JPG.xmp').unlink()
+    for _ in range(2):
+        run([third],rules,[a,b],xmp=False)
+    rows = {Path(r['path']).name:r for r in c.records(db,'primary',task)}
+    first = rows['first.JPG']
+    assert c.select_action(db,'primary',task,first['id'],first['run'],'allow-delete')
+    result, delete = run([third],rules,[a,b],xmp=False)
+    delete.assert_not_called()
+    assert result['files_deleted']==1 and result['cleanup_held']==1
+    assert (root/'first.JPG.xmp').is_file() and not (root/'first.JPG').exists()
+    assert (root/'second.JPG').is_file() and (root/'third.JPG').is_file()
+    row, = c.records(db,'primary',task)
+    assert row['id']==rows['second.JPG']['id'] and row['decision']=='open'
+    for choice in ['allow-delete','retry']:
+        assert not c.select_action(db,'primary',task,first['id'],first['run'],choice)
+
+
+def test_local_batch_logs_each_confirmed_deletion_and_hold(backup, caplog):
+    run, root, db, task = backup
+    a,b = assets()
+    third = shared((2,))[0]
+    third._master_record['recordName'] = 'third.jpg'
+    third._master_record['fields']['filenameEnc']['value'] = 'third.jpg'
+    rules = {'auto_delete': True}
+    run([a,b,third], rules)
+    (root/'first.JPG.xmp').unlink()
+    run([third], rules, [a,b], xmp=False)
+    with caplog.at_level('INFO'):
+        summary,_=run([third],rules,[a,b],xmp=False)
+    assert summary['files_deleted']==2 and summary['cleanup_held']==1
+    assert 'Cleanup held: ' in caplog.text and '已登记的 XMP 缺失' in caplog.text
+    assert f'Deleted {root / "second.JPG"}' in caplog.text
+    assert f'Deleted {root / "second.JPG.xmp"}' in caplog.text

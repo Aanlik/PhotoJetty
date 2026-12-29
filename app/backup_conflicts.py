@@ -86,12 +86,58 @@ def task_settings(task):
 
 def revoke_cleanup_approvals(db, task_id):
     """Settings changes revoke queued grants, including grants for older destinations."""
-    return db.execute("""UPDATE backup_conflict SET decision='open', keep=0, claim=NULL
-                         WHERE task=? AND decision='retry'""",(task_id,)).rowcount
+    return db.execute("""UPDATE backup_conflict SET decision='open', keep=0, claim=NULL, approval_stamp=NULL
+                         WHERE task=? AND decision IN ('retry','allow_delete')""",(task_id,)).rowcount
 
 
 def retry_eligible(observation, settings):
     return bool(observation.get("can_retry")) and observation.get("cleanup_settings") == settings
+
+
+def local_delete_gate(observation, settings):
+    asset, version, path = (observation.get(k) for k in ('asset','version','path'))
+    if (observation.get('reason') != 'cleanup'
+            or observation.get('rule') != '同步删除本地文件'
+            or not retry_eligible(observation, settings)
+            or not all(isinstance(v,str) and v for v in (asset,version,path))
+            or not Path(path).is_absolute()):
+        return None
+    try:
+        gate = json.loads(observation.get('gate'))
+    except (TypeError, ValueError):
+        return None
+    if (not isinstance(gate,list) or len(gate) != 8
+            or gate[:4] != [observation['rule'],asset,version,path]
+            or gate[6:] != [settings,None]):
+        return None
+    return gate
+
+
+def local_original_stamps(db, scope, gate):
+    _, asset, version, path, zone, volume, *_ = gate
+    rows = db.execute("""SELECT resource, stamp FROM inventory_reference WHERE (task,account,destination)=(?,?,?)
+        AND path=? AND verified=1 AND json_extract(resource,'$.asset')=?
+        AND json_extract(resource,'$.version')=?""", (*scope,path,asset,version))
+    for raw, proof in rows:
+        ref = json.loads(raw)
+        if (ref.get('zone')==zone and ref.get('volume')==volume and ref.get('master')
+                and ref.get('resource') and ref.get('component')=='AssetVersionSize:original'):
+            yield proof
+
+
+def local_delete_stamp(db, scope, gate):
+    """Bind the approval to an already verified original at the exact displayed path."""
+    from icloudpd.photojetty_inventory import encode, stamp
+
+    path = Path(gate[3])
+    try:
+        proof = stamp(path)
+        if not proof or path.parent.resolve() != path.parent:
+            return None
+    except (OSError, RuntimeError):
+        return None
+    encoded = encode(proof)
+    return encoded if encoded in local_original_stamps(db, scope, gate) else None
 
 
 def verification_eligible(observation, settings):
@@ -129,6 +175,7 @@ def records(db, task_id, task, before=None, limit=21, *, imports=False, history=
     settings=task_settings(task)
     for key,run,keep,raw,decision,grouped in rows:
         obs=json.loads(raw)
+        gate = local_delete_gate(obs, settings) if decision=='open' else None
         if obs.get('can_retry'):
             obs['stale_cleanup'] = not retry_eligible(obs, settings)
         if decision=='saved':
@@ -137,6 +184,7 @@ def records(db, task_id, task, before=None, limit=21, *, imports=False, history=
         result.append(dict(can_verify=decision in ('open','keep','mismatch') and verification_eligible(obs,settings),
                            can_dismiss=(imports or (decision=="keep" and grouped==0 and obs.get("reason")=="unverified" and bool(obs.get("actual")) and obs.get("actual")==obs.get("expected"))),id=key,run=run,keep=bool(keep),decision=decision,
                            can_retry=decision=='open' and retry_eligible(obs,settings),
+                           can_allow_delete=gate is not None and any(local_original_stamps(db,scope,gate)),
                            stale_cleanup=decision=='open' and obs.get('stale_cleanup',False),
                            **{k:obs[k] for k in fields if k in obs}))
     return result
@@ -159,6 +207,8 @@ def setup_inventory(db):
         db.execute("ALTER TABLE backup_conflict ADD COLUMN claim TEXT")
     if 'excluded_run' not in columns:
         db.execute("ALTER TABLE backup_conflict ADD COLUMN excluded_run TEXT")
+    if 'approval_stamp' not in columns:
+        db.execute('ALTER TABLE backup_conflict ADD COLUMN approval_stamp TEXT')
     if 'finished_at' not in columns:
         db.execute("ALTER TABLE backup_conflict ADD COLUMN finished_at INTEGER")
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
@@ -274,7 +324,7 @@ def select_action(db, task_id, task, key, run, choice, *, active_run=None):
             json_extract(observation,'$.reason')='unverified' AND json_extract(observation,'$.actual')>0
             AND json_extract(observation,'$.actual')=json_extract(observation,'$.expected')))""",
             (key,run,task_id,task.identity,destination(task))).rowcount==1
-    if choice not in ('open','keep','save','retry','verify'):
+    if choice not in ('open','keep','save','retry','verify','allow-delete'):
         return False
     row = db.execute("""SELECT observation, decision FROM backup_conflict WHERE NOT (grouped=1 AND archived=1) AND id=? AND last_run=?
                      AND task=? AND account=? AND destination=?""",
@@ -287,10 +337,22 @@ def select_action(db, task_id, task, key, run, choice, *, active_run=None):
         return False
     if choice=='retry' and not retry_eligible(obs,task_settings(task)):
         return False
+    approval = None
+    if choice=='allow-delete':
+        gate = local_delete_gate(obs,task_settings(task))
+        if row[1]!='open' or gate is None:
+            return False
+        approval = local_delete_stamp(db,(task_id,task.identity,destination(task)),gate)
+        if approval is None:
+            return False
+        choice = 'allow_delete'
+    if row[1]=='allow_delete' and choice not in ('open','keep'):
+        return False
     if choice=='save' and (not obs.get('can_save') or
                            obs.get('settings')!=json.dumps(task.model_dump(exclude={'display_name'}),sort_keys=True)):
         return False
-    return db.execute("""UPDATE backup_conflict SET decision=?,keep=?,grouped=CASE WHEN grouped=1 THEN 0 ELSE grouped END,excluded_run=COALESCE(?,(
+    return db.execute("""UPDATE backup_conflict SET decision=?,keep=?,approval_stamp=?,grouped=CASE WHEN grouped=1 THEN 0 ELSE grouped END,excluded_run=COALESCE(?,(
                       SELECT run FROM inventory_scan WHERE task=? AND state='scanning'
                       ORDER BY rowid DESC LIMIT 1)) WHERE id=?
-                      AND last_run=? AND decision=?""",(choice,choice=='keep',active_run,task_id,key,run,row[1])).rowcount==1
+                      AND last_run=? AND decision=? AND archived=0""",
+                      (choice,choice=='keep',approval,active_run,task_id,key,run,row[1])).rowcount==1

@@ -1,5 +1,6 @@
 """Run after building web/. Synthetic choices never contact the backup engine."""
 import asyncio
+import re
 from functools import partial
 from http.server import SimpleHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
@@ -16,18 +17,21 @@ async def run(url):
     state['others']={'b'*32:dict(task=dict(email='other@example.invalid',folder='B',region='com',videos=True),
         version='two',taskName='其他任务',conflictCount=0,history=[],recent=[])}
     file_log = 'Downloaded /vol1/1000/Home/Photos/IMG_123456 原件.JPG'
+    local_path = '/archive/Photos/IMG_4826.HEIC'
+    cleanup_log = f'WARNING Cleanup held: 已登记的 XMP 缺失 — {local_path}'
     notice = '本轮云端清单不足以验证清理范围'
     summary = dict(scope='partial',scope_label='局部范围',scope_reasons=['仅最近 1 项'],
                    cloud_total=2,downloaded=1,skipped=0,deleted=0,errors=1,duration_sec=2)
     state['history'] = [
-        dict(id='new-run',task_id='primary',started=200,stage='completed',action='backup',
-             summary=dict(summary,scope='full',scope_label='全量遍历',scope_reasons=[],errors=0)),
+        dict(id='new-run',task_id='primary',started=200,stage='cleanup_pending',action='backup',
+             summary=dict(summary,scope='full',scope_label='全量遍历',scope_reasons=[],errors=0,cleanup_held=1)),
         dict(id='old-run',task_id='primary',started=100,stage='incomplete',action='backup',scheduled=True,
              summary=dict(summary,cleanup_notice=notice)),
     ]
     decisions=[]
     cleared=[]
     clean_decisions={}
+    local_actions=[]
     queued=[]
     recovery_paths=['/archive/Photos/.icloudpd-pruned/test-batch/recovery.json',
                     '/other/Photos/.icloudpd-pruned/test-batch/recovery.json']
@@ -38,8 +42,12 @@ async def run(url):
         data=route.request.post_data_json or {}
         if op=='state': result=state
         elif op=='run-logs':
-            result=dict(rows=[dict(seq=1,run_id=data['run_id'],at=123,level='info',
-                                   category='download',message=file_log)])
+            logs = [dict(seq=1,run_id=data['run_id'],at=123,level='info',category='download',message=file_log)]
+            if data['run_id']=='new-run':
+                logs.append(dict(seq=2,run_id=data['run_id'],at=124,level='warn',category='delete',message=cleanup_log))
+            result=dict(rows=[log for log in logs if not data.get('category') or log['category']==data['category']],
+                        counts={cat:sum(log['category']==cat for log in logs)
+                                for cat in ('download','skip','delete','error','auth','system')})
         elif op=='conflict-list':
             if data.get('history'):
                 await route.fulfill(json={'rows':[dict(id=3,run='r',decision='saved',reason='xmp_preserved',path='/archive/海边日落.JPG.xmp')], 'more':False})
@@ -70,8 +78,9 @@ async def run(url):
                          rule='按清单删除',detail='请确认此项清理对象',stale_cleanup=True,path='/archive/listed.JPG'),
                 ]
             if not second:
-                result['rows'] += [dict(id=4,run='r',decision='retry',asset='record-D',reason='cleanup',
-                    rule='同步删除本地文件',detail='其他资产仍引用这份文件',path='/archive/IMG_4826.HEIC')]
+                result['rows'] += [dict(id=4,run='r',decision='allow_delete' if local_actions[-1:]==['allow-delete'] else 'open',
+                    asset='record-D',reason='cleanup', rule='同步删除本地文件',detail='已登记的 XMP 缺失',
+                    path=local_path,can_allow_delete=True,can_retry=True)]
         elif op=='conflict-verify-all':
             assert data==dict(task_id='primary',version='one',count=1200,through=99)
             queued.append(data['count'])
@@ -94,6 +103,10 @@ async def run(url):
             elif data['id']==8:
                 assert data['run']=='current'
                 clean_decisions[8]=data['choice']
+            elif data['id']==4:
+                assert data==dict(task_id='primary',version='one',id=4,run='r',choice=data['choice'])
+                assert data['choice'] in ('allow-delete','open')
+                local_actions.append(data['choice'])
             else:
                 decisions.append(data['choice'])
             result={}
@@ -116,6 +129,23 @@ async def run(url):
         await page.get_by_role('button',name='冲突处理',exact=True).click()
         await page.get_by_label('按任务筛选').select_option('primary')
         section=page.locator('.cf-panel')
+        grant=section.get_by_role('button',name='放行删除',exact=True)
+        local=section.locator('.cf-row').filter(has_text='IMG_4826.HEIC')
+        await expect(grant).to_have_count(1)
+        await local.get_by_role('button',name='放行删除').click()
+        confirm=page.get_by_role('dialog')
+        await expect(confirm.get_by_text(local_path,exact=False)).to_be_visible()
+        await expect(confirm.get_by_text('不删除 iCloud 文件',exact=False)).to_be_visible()
+        await confirm.get_by_role('button',name='取消',exact=True).click()
+        assert not local_actions
+        await grant.click()
+        await confirm.screenshot(path='/tmp/photojetty-allow-delete-dialog.png')
+        await confirm.get_by_role('button',name='放行删除',exact=True).click()
+        await expect(local.get_by_text('待执行删除',exact=True)).to_be_visible()
+        assert local_actions==['allow-delete']
+        await local.get_by_role('button',name='撤回放行').click()
+        await expect(grant).to_be_visible()
+        assert local_actions==['allow-delete','open']
         await section.get_by_role('button',name='保留旧文件，下次另存一份').click()
         await expect(section.get_by_text('待另存',exact=False)).to_be_visible()
         await section.locator('.cf-row').filter(has_text='test-5.JPG').get_by_role('button',name='撤回选择').click()
@@ -126,6 +156,7 @@ async def run(url):
         await expect(stale).to_be_visible()
         assert not await stale.get_by_role('button',name='下次复核并按规则处理').count()
         current=section.locator('.cf-row').filter(has_text='listed.JPG').filter(has_not_text='来自旧任务设置')
+        await expect(grant).to_have_count(0)
         await current.get_by_role('button',name='下次复核并按规则处理').click()
         await page.get_by_role('dialog').get_by_role('button',name='重新核对',exact=True).click()
         await expect(current.get_by_text('待复核',exact=True)).to_be_visible()
@@ -179,6 +210,11 @@ async def run(url):
         assert await mobile.locator('.shell > aside').evaluate('(el)=>el.offsetHeight<110')
         assert await mobile.locator('nav button, .cf-panel').evaluate_all('(els)=>els.every(el=>el.getBoundingClientRect().left>=0&&el.getBoundingClientRect().right<=innerWidth)')
         await mobile.screenshot(path='/tmp/photojetty-conflict-mobile.png')
+        await mobile.get_by_role('button',name='放行删除',exact=True).click()
+        mobile_dialog=mobile.get_by_role('dialog')
+        assert await mobile_dialog.evaluate('(el)=>el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right < innerWidth')
+        await mobile_dialog.screenshot(path='/tmp/photojetty-allow-delete-mobile.png')
+        await mobile_dialog.get_by_role('button',name='取消',exact=True).click()
         await mobile.locator('.cf-info summary').first.click()
         await expect(mobile.get_by_text('record-B · rev-7')).to_be_visible()
         await mobile.get_by_text('已有文件待核验 · 1200 项',exact=True).click()
@@ -196,6 +232,10 @@ async def run(url):
         await expect(page.get_by_text('云端清单不完整',exact=False)).to_be_visible()
         await page.get_by_role('button',name='运行日志',exact=True).click()
         await expect(page.get_by_text(file_log,exact=True)).to_be_visible()
+        await expect(page.locator('.logs-rail-item').get_by_text('备份完成 · 清理待核对',exact=True)).to_be_visible()
+        await page.get_by_role('tab',name=re.compile(r'^清理\s*1$')).click()
+        await expect(page.get_by_text(cleanup_log,exact=True)).to_be_visible()
+        await expect(page.get_by_text(file_log,exact=True)).to_have_count(0)
         await expect(page.locator('.coverage-cleanup-notice')).to_have_count(0)
         await page.locator('.logs-rail-item').filter(has_text='计划备份').click()
         await expect(page.locator('.coverage-cleanup-notice')).to_have_text(f'清理未完成：{notice}')

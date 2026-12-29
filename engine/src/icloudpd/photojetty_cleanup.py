@@ -13,11 +13,19 @@ from icloudpd.photojetty_inventory import encode, file_proof, stamp
 from icloudpd.prune import library_photo_ids, MEDIA_EXTENSIONS
 from pyicloud_ipd.services.photos import missing_master_ids
 
+logger = logging.getLogger(__name__)
+LOCAL_DELETE = '同步删除本地文件'
+
+
+def _log_path(path):
+    return str(path).replace('\r', '\\r').replace('\n', '\\n')
+
 
 class Cleanup:
     def __init__(self, inv, rules):
         self.inv, self.rules, self.db = inv, rules, inv.db
         self.held = self.done = self.quarantined = 0
+        self.local_holds = set()
         self.notice: str | None = None
         self.db.execute("""CREATE TEMP TABLE cleanup_candidates(
             asset TEXT PRIMARY KEY, revision TEXT, master TEXT, name TEXT, required TEXT, outcome TEXT, age INTEGER)""")
@@ -33,10 +41,14 @@ class Cleanup:
             (item._asset_record.get('recordName'),item._asset_record.get('recordChangeTag'),
              item.id,item.filename,encode(required),outcome,age))
 
+    def gate(self, rule, asset, rev, path, evidence=None):
+        inv = self.inv
+        return encode([rule,asset,rev,str(path),inv.zone,inv.volume,inv.settings,evidence])
+
     def ticket(self, rule, asset, rev, path, detail=None, *, require_choice=False, evidence=None):
         """A previously disputed operation never becomes automatic just because evidence improved."""
         inv=self.inv
-        key=encode([rule,asset,rev,str(path),inv.zone,inv.volume,inv.settings,evidence])
+        key=self.gate(rule,asset,rev,path,evidence)
         row=self.db.execute("""SELECT id,decision,excluded_run FROM backup_conflict
             WHERE (task,account,destination)=(?,?,?) AND json_extract(observation,'$.gate')=?""",(*inv.scope,key)).fetchone()
         if (row and row[1]=='verified') or self.db.execute("""
@@ -58,25 +70,40 @@ class Cleanup:
             else:
                 self.db.execute("""UPDATE backup_conflict SET last_run=?,decision=CASE
                     WHEN decision='retry' AND ? AND excluded_run IS NOT ? THEN 'open' ELSE decision END
-                    WHERE id=?""",(inv.run,bool(detail),inv.run,row[0]))
+                    ,observation=CASE WHEN ? IS NOT NULL
+                    THEN json_set(observation,'$.detail',?) ELSE observation END
+                    WHERE id=?""",(inv.run,bool(detail),inv.run,detail,detail,row[0]))
+            if rule == LOCAL_DELETE:
+                self.local_holds.add(str(path))
+                logger.warning("Cleanup held: %s — %s",detail or '待确认本地清理',_log_path(path))
             self.held+=1
             return False
         return True
 
-    def claim_ticket(self, permit):
+    def claim_ticket(self, permit, *, approval=None):
         if type(permit) is int:
-            changed=self.db.execute("""UPDATE backup_conflict SET decision='running',claim=?
-                WHERE id=? AND decision='retry' AND excluded_run IS NOT ?""",(self.inv.run,permit,self.inv.run))
+            changed=self.db.execute("""UPDATE backup_conflict
+                SET decision='running',claim=?,approval_stamp=NULL,
+                    last_run=CASE WHEN decision='allow_delete' THEN ? ELSE last_run END
+                WHERE id=? AND decision=? AND excluded_run IS NOT ?
+                AND approval_stamp IS ? AND archived=0""",
+                (self.inv.run,self.inv.run,permit,'allow_delete' if approval is not None else 'retry',
+                 self.inv.run,approval))
             if changed.rowcount!=1:
                 self.held+=1
                 return False
         return True
 
-    def move_group(self,permit,paths,*,remove):
-        if not self.claim_ticket(permit):
+    def move_group(self,permit,paths,*,remove,approval=None):
+        if not self.claim_ticket(permit,approval=approval):
+            if approval is not None:
+                logger.warning("Cleanup held: 放行已变化，未删除 — %s",_log_path(paths[0][0]))
             return
         try:
-            self.move_batch(list(paths), remove=remove)
+            if approval is not None:
+                self.move_batch(list(paths), remove=remove, approved=True)
+            else:
+                self.move_batch(list(paths), remove=remove)
         except Exception:
             if type(permit) is int:
                 self.db.execute("UPDATE backup_conflict SET decision='interrupted',claim=NULL WHERE id=?",(permit,))
@@ -196,10 +223,76 @@ class Cleanup:
             else:
                 self.ticket('按清单删除',asset,rev,e.name,'不在本轮已备份范围')
 
+    def referenced_elsewhere(self, asset, path, proof):
+        return self.db.execute("""SELECT 1 FROM inventory_reference WHERE (path=? OR
+            (json_extract(stamp,'$[0]')=? AND json_extract(stamp,'$[1]')=?))
+            AND NOT ((task,account,destination)=(?,?,?) AND json_extract(resource,'$.asset')=?
+            AND json_extract(resource,'$.zone')=json(?)) LIMIT 1""",
+            (str(path),proof[0],proof[1],*self.inv.scope,asset,encode(self.inv.zone))).fetchone() is not None
+
+    def local_blockers(self, asset, refs, media, require_xmp):
+        if not media or not media[0]['version']:
+            return '缺少已登记的原件或版本'
+        revision = media[0]['version']
+        issues = []
+        if require_xmp and not any(p == Path(str(media[1])+'.xmp') for _,p,_,_ in refs):
+            issues.append('缺少已登记的原件 XMP')
+        for ref,path,proof,verified in refs:
+            sidecar = ref['component'].startswith('xmp:')
+            kind = 'XMP' if sidecar else '媒体'
+            if not os.path.lexists(path):
+                issues.append(f'已登记的 {kind} 缺失：{_log_path(path.name)}')
+            elif not verified or not ref.get('resource') or not ref.get('master'):
+                issues.append(f'{kind} 未通过归属核验：{_log_path(path.name)}')
+            elif not self.matches(path,proof):
+                issues.append(f'{kind} 文件状态变化：{_log_path(path.name)}')
+            elif self.referenced_elsewhere(asset,path,proof):
+                issues.append(f'其他资产仍引用此文件：{_log_path(path.name)}')
+            if ref['version'] != revision:
+                issues.append(f'{"XMP" if sidecar else "原件"}登记版本冲突：{_log_path(path.name)}')
+        return '；'.join(dict.fromkeys(issues))
+
+    def approved_local(self, asset, media, refs, deleted):
+        ref,path = media
+        inv = self.inv
+        row = self.db.execute("""SELECT id,approval_stamp FROM backup_conflict
+            WHERE (task,account,destination)=(?,?,?) AND decision='allow_delete' AND archived=0
+            AND excluded_run IS NOT ? AND json_extract(observation,'$.gate')=?""",
+            (*inv.scope,inv.run,self.gate(LOCAL_DELETE,asset,ref['version'],path))).fetchone()
+        if not row:
+            return False
+        key, raw = row
+        if not raw:
+            return False
+        proof = json.loads(raw)
+        # A grant waives sidecar/history checks, never a change to the approved
+        # file, an active reference, or an unproven cloud/local match.
+        bound = any(p==path and s==proof and verified and r['component']=='AssetVersionSize:original'
+                    and r['version']==ref['version'] and r.get('resource') and (asset,r.get('master')) in deleted
+                    for r,p,s,verified in refs)
+        if not bound or not self.matches(path,proof) or self.referenced_elsewhere(asset,path,proof):
+            return False
+        self.move_group(key,[(path,proof)],remove=True,approval=raw)
+        return True
+
+    def expire_local_approvals(self):
+        # A valid scan that could not claim a queued grant revokes it, rather
+        # than leaving it armed for an unrelated later scan.
+        inv = self.inv
+        revoked = self.db.execute("""UPDATE backup_conflict
+            SET decision='open',approval_stamp=NULL,last_run=?
+            WHERE (task,account,destination)=(?,?,?) AND decision='allow_delete'
+            AND excluded_run IS NOT ? RETURNING json_extract(observation,'$.path')""",
+            (inv.run,*inv.scope,inv.run)).fetchall()
+        for path, in revoked:
+            if path not in self.local_holds:
+                self.held += 1
+            logger.warning("Cleanup held: 单文件放行未通过复核，已撤销 — %s", _log_path(path))
+
     def local(self, library, full):
         inv=self.inv
         require_xmp=bool(self.rules.get('prune_orphans'))
-        rule='隔离孤立文件' if require_xmp else '同步删除本地文件'
+        rule='隔离孤立文件' if require_xmp else LOCAL_DELETE
         if not full or (rule=='隔离孤立文件' and library.library_type!='shared'):
             self.notice = '未取得所需图库的完整清单，未检查本地文件是否失去引用'
             return
@@ -231,30 +324,16 @@ class Cleanup:
             media=next(((r,p) for r,p,_,_ in refs if r['component']=='AssetVersionSize:original'),None)
             rev=media[0]['version'] if media else None
             paths={p:s for _,p,s,_ in refs}
-            def eligible():
-                if not rev or not media or (require_xmp and Path(str(media[1])+'.xmp') not in paths):
-                    return False
-                for r,p,s,v in refs:
-                    if (not v or not r.get('resource') or not r.get('master') or r['version']!=rev
-                            or not self.matches(p,s)):
-                        return False
-                    # A second task, zone or asset may still require this same inode.
-                    if self.db.execute("""SELECT 1 FROM inventory_reference WHERE (path=? OR
-                        (json_extract(stamp,'$[0]')=? AND json_extract(stamp,'$[1]')=?))
-                        AND NOT ((task,account,destination)=(?,?,?) AND json_extract(resource,'$.asset')=?
-                        AND json_extract(resource,'$.zone')=json(?)) LIMIT 1""",
-                        (str(p),s[0],s[1],*inv.scope,asset,encode(inv.zone))).fetchone():
-                        return False
-                return True
             inv.guard()
-            detail='归属、文件状态或其他资产引用无法核实'
-            if require_xmp and media and Path(str(media[1])+'.xmp') not in paths:
-                detail='缺少已登记的原件 XMP'
-            permit=self.ticket(rule,asset,rev,media[1] if media else refs[0][1],
-                               None if eligible() else detail)
+            if rule==LOCAL_DELETE and media and self.approved_local(asset,media,refs,deleted):
+                continue
+            detail=self.local_blockers(asset,refs,media,require_xmp)
+            permit=self.ticket(rule,asset,rev,media[1] if media else refs[0][1],detail or None)
             if not permit:
                 continue
-            self.move_group(permit,paths.items(),remove=rule=='同步删除本地文件')
+            self.move_group(permit,paths.items(),remove=rule==LOCAL_DELETE)
+        if rule==LOCAL_DELETE:
+            self.expire_local_approvals()
         if self.rules.get('prune_orphans_adopt_existing'):
             # Adoption of an unindexed file is never automatic. Restrict to flat orphan
             # candidates and re-enumerate all visible and hidden expected names before moving.
@@ -284,7 +363,7 @@ class Cleanup:
                 if permit:
                     self.move_group(permit,[(p,proof)],remove=False)
 
-    def move_batch(self, paths, *, remove):
+    def move_batch(self, paths, *, remove, approved=False):
         if not paths:
             return
         inv = self.inv
@@ -305,7 +384,6 @@ class Cleanup:
             {'original': str(path), 'quarantined': str(root / quarantine / batch / slot / path.name)}
             for path, _, root, slot in components
         ]
-        logger = logging.getLogger(__name__)
         flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
 
         def proof_at(fd, name):
@@ -379,18 +457,20 @@ class Cleanup:
                     if proof_at(dst, name) != proof:
                         raise ValueError('隔离文件发生变化')
                 if remove:
-                    for dst, name, proof in staged:
+                    for (dst, name, proof), (original, *_) in zip(staged, components, strict=True):
                         inv.guard()
                         if proof_at(dst, name) != proof:
                             raise ValueError('隔离文件发生变化')
                         os.unlink(name, dir_fd=dst)
                         deleted += 1
                         self.done += 1
+                        logger.info("Deleted %s (%s)", _log_path(original),
+                                    '单文件放行' if approved else '本地同步清理')
                         os.fsync(dst)
                 else:
                     self.quarantined += moved
                     for entry in recovery:
-                        logger.info("Quarantined %s to %s", entry['original'], entry['quarantined'])
+                        logger.info("Quarantined %s to %s", _log_path(entry['original']), _log_path(entry['quarantined']))
             except Exception:
                 self.quarantined += moved - deleted
                 if moved:

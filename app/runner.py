@@ -23,6 +23,7 @@ from .run_logs import LEVELS, LogEvent, RunLogStore, parse_log_event
 from .scheduler import check_destination, init_schedule, record_auth
 
 _SESSION_DIR = re.compile(r'^[0-9a-f]{24}$')
+_BACKUP_OK = ('completed', 'cleanup_pending')
 
 
 def _observe_stats(job, message: str, level: str | None, *, event: LogEvent | None = None) -> None:
@@ -119,7 +120,7 @@ def build_run_summary(
             )
         )
     )
-    enumerated = status in ('completed', 'empty', 'pending_verification') or (
+    enumerated = status in (*_BACKUP_OK, 'empty', 'pending_verification') or (
         status == 'incomplete' and (engine_summary or {}).get('listing_complete') is True
     )
     if not enumerated:
@@ -694,7 +695,7 @@ class Runner:
                 # Auth commits its session separately while holding this same lock.
                 if job.cancelled and fault=='stream_exhausted':
                     status,fault='cancelled',None
-                if job.cancelled and job.action!='auth' and status in ('completed','empty','pending_verification'):
+                if job.cancelled and job.action!='auth' and status in (*_BACKUP_OK,'empty','pending_verification'):
                     status='cancelled'
                 job.secret = None
                 job.emit = None
@@ -706,8 +707,9 @@ class Runner:
                     detail += f' fault={fault}'
                 if job.files is not None:
                     detail += f' files={job.files}'
-                self.record_log(job, detail, level='info' if status in ('completed', 'empty', 'pending_verification') else 'error',
-                                category='error' if status not in ('completed', 'empty', 'cancelled', 'pending_verification') else 'system')
+                nonfailure = status in (*_BACKUP_OK, 'empty', 'cancelled', 'pending_verification')
+                self.record_log(job, detail, level='info' if nonfailure else 'error',
+                                category='system' if nonfailure else 'error')
                 try:
                     days = load_retention(self.state)['log_retention_days']
                     self.run_logs.prune_old(max_age_days=days)
@@ -749,7 +751,7 @@ class Runner:
             if job.action == 'backup':
                 # Completeness concerns this configured scope, not proof of absence from iCloud.
                 backup_conflicts.finish_scan(self.db,job.id,status,bool(
-                    status=='completed' and job.engine_summary
+                    status in _BACKUP_OK and job.engine_summary
                     and job.engine_summary.get('inventory_complete') is True
                     and job.engine_summary.get('listing_complete') is True
                     and not job.engine_summary.get('assets_filtered')))
@@ -766,20 +768,18 @@ class Runner:
                 'UPDATE runs SET stage=?,files=?,summary=? WHERE id=?',
                 (status, job.files, json.dumps(summary, ensure_ascii=False) if summary else None, job.id),
             )
-            verified=(job.action=='backup' and status=='completed') or (
+            verified=(job.action=='backup' and status in _BACKUP_OK) or (
                 job.action=='sample' and status in ('completed','empty'))
             scope = getattr(job,'coverage',None)
-            if job.action == 'backup' and status == 'completed' and scope is not None:
+            if job.action == 'backup' and verified and scope is not None:
                 self.db.execute('INSERT OR REPLACE INTO backup_verified(account,task_id,root,folders,at,coverage) VALUES(?,?,?,?,?,?)',
                                 (task.identity,job.task_id or 'primary',task.archive_root or 'default',
                                  json.dumps(task_folders(task)),self._now(),scope))
-            if not fault and job.action in ('backup','sample') and status not in ('completed','empty','cancelled','needs_auth','pending_verification'):
+            if not fault and job.action in ('backup','sample') and status not in (*_BACKUP_OK,'empty','cancelled','needs_auth','pending_verification'):
                 fault = 'unverified'
             if fault == 'incomplete' and job.engine_summary:
                 if job.engine_summary.get('listing_complete') is False:
                     fault = 'listing_incomplete'
-                elif (job.engine_summary.get('cleanup_held') or job.engine_summary.get('cleanup_notice')) and not job.engine_summary.get('assets_failed'):
-                    fault = 'cleanup_conflict'
                 elif (job.engine_summary.get('assets_failed') or 0) >= 10:
                     fault = 'many_incomplete'
             if fault or verified:
@@ -865,16 +865,18 @@ class Runner:
             if isinstance(job.engine_summary, dict):
                 failed_assets = int(job.engine_summary.get('assets_failed', 0))
                 listing_ok = job.engine_summary.get('listing_complete', True)
-                held = int(job.engine_summary.get('cleanup_held', 0))
+                cleanup = []
+                if job.engine_summary.get('cleanup_notice'):
+                    cleanup.append(f"清理未完成：{job.engine_summary['cleanup_notice']}")
+                if held := int(job.engine_summary.get('cleanup_held', 0)):
+                    cleanup.append(f'{held} 项清理待核对，本轮保留')
+                if cleanup:
+                    self.record_log(job, '；'.join(cleanup), level='warn', category='delete')
                 issues = []
                 if failed_assets > 0:
                     issues.append(f'{failed_assets} 项云端资产未备份完整')
                 if listing_ok is False:
                     issues.append('云端清单未完整遍历')
-                if job.engine_summary.get('cleanup_notice'):
-                    issues.append(f"清理未完成：{job.engine_summary['cleanup_notice']}")
-                if held:
-                    issues.append(f'{held} 项清理待核对，本轮保留')
                 if issues:
                     self.record_log(job, '；'.join(issues), level='error', category='error')
                     raise Stop('incomplete')
@@ -882,6 +884,8 @@ class Runner:
                 if not sample and pending:
                     self.record_log(job, f'云端清单已遍历；{pending} 项已有资产待核验，未登记为已备份', level='info')
                     raise Stop('pending_verification')
+                if job.action == 'backup' and cleanup:
+                    raise Stop('cleanup_pending')
             if sample:
                 job.files=count
                 if not count:

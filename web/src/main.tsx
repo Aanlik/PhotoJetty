@@ -74,6 +74,7 @@ const stages: Record<string, string> = {
   empty: "样本无新增，原因未知",
   incomplete: "备份有未完成项",
   pending_verification: "已有资产待核验",
+  cleanup_pending: "备份完成 · 清理待核对",
   running: "进行中",
   password: "等待密码",
   code: "等待验证码",
@@ -109,7 +110,7 @@ type Run = {
     percent: number;
   } | null;
 };
-type ConflictRow = {can_dismiss?:boolean;id:number; run:string; keep:boolean; decision:"open"|"keep"|"save"|"verify"|"mismatch"|"running"|"retry"|"changed"|"saved"|"interrupted"|"verified"; can_save?:boolean; can_verify?:boolean; can_retry?:boolean; stale_cleanup?:boolean; rule?:string; detail?:string; asset?:string; version?:string; component?:string; copy_path?:string; recovery_paths?:string[]; path:string; reason:string; expected:number|null; actual:number|null};
+type ConflictRow = {can_dismiss?:boolean;id:number; run:string; keep:boolean; decision:"open"|"keep"|"save"|"verify"|"mismatch"|"running"|"retry"|"allow_delete"|"changed"|"saved"|"interrupted"|"verified"; can_save?:boolean; can_verify?:boolean; can_retry?:boolean; can_allow_delete?:boolean; stale_cleanup?:boolean; rule?:string; detail?:string; asset?:string; version?:string; component?:string; copy_path?:string; recovery_paths?:string[]; path:string; reason:string; expected:number|null; actual:number|null};
 type State = {
   lastVerified?: number | null;
   conflictCount?: number;
@@ -925,6 +926,10 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
     return ()=>{current=false;};
   },[taskId,version,open,before,refresh,count,latest,imports,history,queued]);
   async function decide(row:ConflictRow,choice:string){
+    if(choice==="allow-delete" && !await confirm(
+      `只放行这一个 NAS 文件：\n${row.path}\n\n下次正式备份复核通过后永久删除。不删除 iCloud 文件，也不放行同组实况或 XMP。执行前可撤回。`,
+      { action: "放行删除", danger: true }
+    )) return;
     if(choice==="verify" && !await confirm("下次备份会读取云端原件并逐字节比对。一致才登记；不会覆盖本地文件。登记后，文件受该任务的清理规则约束。", { action: "下次核验" })) return;
     if(choice==="retry" && !await confirm(`下次备份将重新核对「${row.rule}」：${row.path}。核对通过后会执行该规则，继续吗？`, { action: "重新核对", danger: true })) return;
     if(choice==="acknowledge-recovery" && !await confirm("确认已检查清单、处理需要恢复的文件？此操作仅关闭提示，不会移动或删除文件。", { action: "确认已处理" })) return;
@@ -951,7 +956,7 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
       reload(x=>x+1); onChange?.();
     } catch {setMessage("操作未完成。请刷新后核对记录。");setBusy(false);}
   }
-  const labels:Record<ConflictRow["decision"],string>={open:"待处理",keep:"已保留",save:"待另存",verify:"待核验原件",mismatch:"内容不同",retry:"待复核",running:"执行中",changed:"条件已变化",saved:"已另存",verified:"已核实",interrupted:"待核查"};
+  const labels:Record<ConflictRow["decision"],string>={open:"待处理",keep:"已保留",save:"待另存",verify:"待核验原件",mismatch:"内容不同",retry:"待复核",allow_delete:"待执行删除",running:"执行中",changed:"条件已变化",saved:"已另存",verified:"已核实",interrupted:"待核查"};
   const reasons=(c:ConflictRow)=>c.reason==="cleanup_recovery"
     ? c.decision==="running" ? "已记录隔离批次，正在清理。" : "清理批次已中断。按清单核对原位置与隔离位置，只恢复仍在隔离中且原位置无同名文件的组件。"
     : c.decision==="changed" ? "旧观察已失效，不代表当前有冲突。" :
@@ -990,6 +995,7 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
       <div className="cf-content">
         <div className="cf-title"><strong>{c.reason==="cleanup_recovery"?"清理批次恢复":c.path.split("/").filter(Boolean).pop()||c.path}</strong><span className={"cf-state state-"+c.decision}>{labels[c.decision]}</span></div>
         <p className="cf-reason">{reasons(c)}</p>
+        {c.decision==="allow_delete" && <p className="cf-reason">下次正式备份复核通过后，只删除此文件。</p>}
         {c.stale_cleanup && <p className="cf-reason">这条记录来自旧任务设置，不能批准。请用当前设置运行备份，再处理新的复核记录。</p>}
         {c.recovery_paths?.length ? <div className="cf-info cf-recovery"><strong>恢复清单</strong>
           <ul>{c.recovery_paths.map(path=><li key={path}><code>{path}</code></li>)}</ul>
@@ -1004,6 +1010,9 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
           {c.can_verify && <button disabled={busy} onClick={()=>decide(c,"verify")}>下次核验并接纳</button>}
           {["open","mismatch"].includes(c.decision) && c.can_save && <button disabled={busy} onClick={()=>decide(c,"save")}>保留旧文件，下次另存一份</button>}
           {c.decision==="open" && c.can_retry && <button disabled={busy} onClick={()=>decide(c,"retry")}>下次复核并按规则处理</button>}
+          {c.decision==="open" && c.reason==="cleanup" && c.can_allow_delete &&
+            <button className="cf-allow-delete" disabled={busy} onClick={()=>decide(c,"allow-delete")}>放行删除</button>}
+          {c.decision==="allow_delete" && <button disabled={busy} onClick={()=>decide(c,"open")}>撤回放行</button>}
           {["save","keep","retry","verify"].includes(c.decision) && <button disabled={busy} onClick={()=>decide(c,"open")}>撤回选择</button>}
         </div>
       </div>
@@ -2194,7 +2203,7 @@ function App() {
                                   </span>
                                 ) : resumable ? (
                                   <span className="pill warn">可继续备份</span>
-                                ) : last?.stage === "pending_verification" || last?.stage === "incomplete" ? (
+                                ) : last?.stage === "pending_verification" || last?.stage === "cleanup_pending" || last?.stage === "incomplete" ? (
                                   <span className={`pill ${last.stage === "incomplete" ? "bad" : "warn"}`}>{stages[last.stage]}</span>
                                 ) : last?.summary ? (
                                   <span className={`pill ${last.summary.scope === "full" || last.summary.scope === "baseline" ? "ok" : last.summary.scope === "partial" ? "warn" : "bad"}`}>

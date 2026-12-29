@@ -2,6 +2,7 @@
 import fcntl
 import hmac
 import io
+import json
 import os
 import sqlite3
 import tempfile
@@ -440,9 +441,8 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
             self.assertEqual(dst_dup.read_bytes(), b'existing-original')
             self.assertFalse(tmp_dup.exists())
 
-    def test_runner_marks_incomplete_when_engine_summary_reports_failed_assets(self):
+    def test_runner_separates_cleanup_from_incomplete_backup_and_pending_imports(self):
         from contextlib import nullcontext
-        from app.runner import Stop
 
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
@@ -461,7 +461,7 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
                 root = state
 
                 def check(self):
-                    pass
+                    return (0, 1, 2)
 
                 def target(self, *a, **k):
                     return nullcontext(FakeGuard())
@@ -473,11 +473,14 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
                     'assets_scanned': 2,
                     'assets_downloaded': 1,
                     'assets_existing': 0,
-                    'assets_failed': 1,
+                    'assets_failed': failed,
                     'assets_filtered': 0,
                     'files_downloaded': 2,
                     'early_stopped': False,
-                    'listing_complete': True,
+                    'listing_complete': listed,
+                    'inventory_complete': listed,
+                    'cleanup_held': 1,
+                    'assets_pending_import': pending,
                 }
 
             runner = Runner(state, FakeVol(), fake_engine)
@@ -488,20 +491,34 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
                     'INSERT INTO sessions VALUES(?,?,?,0)',
                     (task.identity, 'gen1', int(time.time())),
                 )
-                job = Job('backup', 'test@example.com', 'primary', 'com')
-                session_tmp = state / 'sess-tmp'
-                with self.assertRaises(Stop) as ctx:
-                    runner.download(task, job, session_tmp)
-                self.assertEqual(ctx.exception.status, 'incomplete')
-
-                summary = build_run_summary(
-                    task, 'backup', 'incomplete', job.stats, 100, 120,
-                    engine_summary=job.engine_summary,
-                )
-                self.assertEqual(summary['downloaded'], 1)
-                self.assertEqual(summary['files_downloaded'], 2)
-                self.assertEqual(summary['failed_assets'], 1)
-                self.assertEqual(summary['cloud_total'], 2)
+                for failed, listed, pending, expected, observation in (
+                    (1, True, 0, 'incomplete', 'incomplete'),
+                    (0, False, 0, 'incomplete', 'listing_incomplete'),
+                    (0, True, 1, 'pending_verification', None),
+                    (0, True, 0, 'cleanup_pending', 'verified'),
+                ):
+                    with self.subTest(expected=expected, observation=observation):
+                        job = Job('backup', 'test@example.com', 'primary', 'com')
+                        runner.log.start(job, task.identity)
+                        runner.run(task, job)
+                        row = runner.db.execute('SELECT stage,summary FROM runs WHERE id=?',(job.id,)).fetchone()
+                        self.assertEqual(row['stage'],expected)
+                        summary = json.loads(row['summary'])
+                        self.assertEqual(summary['downloaded'], 1)
+                        self.assertEqual(summary['files_downloaded'], 2)
+                        self.assertEqual(summary['failed_assets'], failed)
+                        self.assertEqual(summary['cloud_total'], 2)
+                        self.assertEqual(summary['cleanup_held'], 1)
+                        self.assertEqual(summary['errors'] > 0, expected=='incomplete')
+                        self.assertEqual(summary['scope'], 'full' if listed else 'incomplete')
+                        clean = runner.get_run_logs(job.id, category='delete')['rows']
+                        self.assertEqual([(r['level'],r['message']) for r in clean],
+                                         [('warn','1 项清理待核对，本轮保留')])
+                        self.assertEqual([r[0] for r in runner.db.execute(
+                            'SELECT reason FROM volume_observation WHERE run_id=?',(job.id,))],
+                            [observation] if observation else [])
+                        self.assertEqual(runner.db.execute('SELECT count(*) FROM backup_verified').fetchone()[0],
+                                         int(expected=='cleanup_pending'))
             finally:
                 runner.close()
 
@@ -876,6 +893,7 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
                 ('DEBUG    Downloading 400 Failed.jpg...', 'info', 'download'),
                 (f'ERROR    Downloaded {path}', 'error', 'error'),
                 (f'WARNING  Retrying {path}', 'warn', 'error'),
+                (f'WARNING  Cleanup held: 已登记的 XMP 缺失 — {path}', 'warn', 'delete'),
                 ('INFO     Downloaded ./Baseline rebuild progress: 50/100 (bound 49).jpg', 'info', 'download'),
                 ('INFO     Downloading 5 original photos and videos to /vol1/Failed ...', 'info', 'system'),
             ]
@@ -893,6 +911,22 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
             Runner.record_log(runner, job, 'WARNING Retrying request', level='error', category='system')
             self.assertEqual(job.stats['errors'], 2)
             self.assertEqual(store.read(job.id)['rows'][-1]['category'], 'system')
+
+    def test_cleanup_details_are_retained_after_download_logs_reach_their_limit(self):
+        from app.run_logs import MAX_LOGS_PER_RUN
+
+        with sqlite3.connect(':memory:') as db:
+            db.row_factory = sqlite3.Row
+            store = RunLogStore(db)
+            for n in range(MAX_LOGS_PER_RUN):
+                store.append('run', f'INFO Downloaded /Photos/{n}.JPG')
+            self.assertTrue(store.read('run')['truncated'])
+            deleted = 'INFO Deleted /Photos/IMG_0513.PNG (单文件放行)'
+            held = 'WARNING Cleanup held: 已登记的 XMP 缺失 — /Photos/another.JPG'
+            self.assertTrue(store.append('run',deleted))
+            self.assertTrue(store.append('run',held))
+            rows = store.read('run',category='delete')['rows']
+            self.assertEqual([(r['level'],r['message']) for r in rows],[('info',deleted),('warn',held)])
 
     def test_engine_log_with_multiline_filename_stays_one_download(self):
         import subprocess
