@@ -188,7 +188,7 @@ class CleanupApprovalTests(unittest.TestCase):
         c.init(db)
         scope = ('primary', task.identity, c.destination(task))
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             first = root / 'first.JPG'
             second = root / 'second.MOV'
             first.write_bytes(b'one')

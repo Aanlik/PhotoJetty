@@ -178,7 +178,6 @@ def _fetch_via_web_redirect(current_version: str) -> dict | None:
     cur_t = parse_semver(current_version)
     new_t = parse_semver(latest_version)
     has_update = bool(cur_t and new_t and new_t > cur_t)
-    asset_name = f'photojetty-native-{latest_version}.fpk'
     return {
         'current_version': current_version,
         'latest_version': latest_version,
@@ -188,8 +187,8 @@ def _fetch_via_web_redirect(current_version: str) -> dict | None:
         'notes': '',
         'release_url': f'{REPO_URL}/releases/tag/{tag}',
         'repo_url': REPO_URL,
-        'download_url': f'{REPO_URL}/releases/download/{tag}/{asset_name}',
-        'asset_name': asset_name,
+        'download_url': None,
+        'asset_name': None,
         'asset_size': 0,
         'checked_at': int(time.time()),
         'error': None,

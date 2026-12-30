@@ -9,6 +9,24 @@ _LOCAL = tuple(map(ip_network, ('127.0.0.0/8','10.0.0.0/8','172.16.0.0/12',
                                 '192.168.0.0/16','::1/128','fc00::/7')))
 
 
+def origin_host(origin, scheme):
+    """Return the hostname (bracketed for IPv6) and authority of a canonical Origin."""
+    parsed = urlsplit(origin)
+    host = parsed.hostname or ''
+    if ':' in host:
+        host = '[' + str(ip_address(host)) + ']'
+    elif len(host)>253 or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                                 for label in host.split('.')):
+        raise ValueError('外部主机名无效')
+    port = parsed.port
+    if port == 0:
+        raise ValueError('外部端口无效')
+    authority = host if port in (None, {'http':80, 'https':443}[scheme]) else f'{host}:{port}'
+    if origin != f'{scheme}://{authority}':
+        raise ValueError(f'请指定规范的 {scheme.upper()} 来源，不含路径、凭据或默认端口')
+    return host, authority
+
+
 @dataclass(frozen=True)
 class Ingress:
     peer: str
@@ -36,18 +54,7 @@ class Ingress:
         address = ip_address(peer)
         if not any(address in net for net in _LOCAL):
             raise ValueError('反代必须是单个本地地址')
-        parsed = urlsplit(origin)
-        host = parsed.hostname or ''
-        if ':' in host:
-            host = '[' + str(ip_address(host)) + ']'
-        elif len(host)>253 or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
-                                     for label in host.split('.')):
-            raise ValueError('外部主机名无效')
-        if parsed.port == 0:
-            raise ValueError('外部端口无效')
-        authority = host if parsed.port in (None,443) else f'{host}:{parsed.port}'
-        if origin != 'https://' + authority:
-            raise ValueError('请指定规范的 HTTPS 来源，不含路径、凭据或默认端口')
+        _, authority = origin_host(origin, 'https')
         return cls(str(address),origin,authority)
 
     def accepts(self, req):

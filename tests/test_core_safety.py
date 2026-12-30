@@ -395,7 +395,20 @@ class TestSummaryScheduleAndUpdateCheck(unittest.TestCase):
         self.assertIsNone(res['error'])
         self.assertTrue(res['has_update'])
         self.assertEqual(res['latest_version'], '9.9.9')
-        self.assertTrue(res['download_url'].endswith('photojetty-native-9.9.9.fpk'))
+        self.assertEqual(res['release_url'], 'https://github.com/Aanlik/PhotoJetty/releases/tag/v9.9.9')
+        self.assertIsNone(res['download_url'])
+        self.assertIsNone(res['asset_name'])
+
+    def test_update_check_uses_published_asset_url(self):
+        name = 'photojetty-native-9.9.9.fpk'
+        download = f'https://github.com/Aanlik/PhotoJetty/releases/download/v9.9.9/{name}'
+        release = {'tag_name': 'v9.9.9', 'assets': [
+            {'name': name, 'browser_download_url': download, 'size': 123},
+        ]}
+        with patch.object(uc, '_open_url', return_value=io.BytesIO(json.dumps(release).encode())):
+            res = uc.check_latest_release('1.2.4', force=True)
+        self.assertTrue(res['has_update'])
+        self.assertEqual((res['asset_name'], res['download_url'], res['asset_size']), (name, download, 123))
 
     def test_update_check_reports_rate_limit_when_both_fail(self):
         def fake_fail(req, *, follow_redirects=True, timeout=12):

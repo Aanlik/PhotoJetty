@@ -8,7 +8,7 @@ import re
 import socket
 import stat
 
-from .proxy import Ingress
+from .proxy import Ingress, origin_host
 
 try:
     from .deployment import GATEWAY_PREFIX as PREFIX
@@ -52,10 +52,23 @@ class Gateway:
         origins = req.headers.getlist('origin')
         if self.origin:
             return origins == [self.origin]
-        if len(origins) != 1 or req.headers.getlist('sec-fetch-site') != ['same-origin']:
+        site = req.headers.getlist('sec-fetch-site')
+        if len(origins) != 1 or site not in ([], ['same-origin']):
             return False
+        origin = origins[0]
         try:
-            return Ingress.configure('127.0.0.1', origins[0]).origin == origins[0]
+            if origin.startswith('http://'):
+                # Browsers can omit Fetch Metadata on HTTP. If the proxy
+                # forwards Host without a port, the required custom header
+                # and lack of CORS still prevent cross-origin browser writes.
+                host, authority = origin_host(origin, 'http')
+                hosts = req.headers.getlist('host')
+                accepted = {host, authority}
+                if authority == host:
+                    accepted.add(f'{host}:80')
+                return len(hosts) == 1 and hosts[0].lower() in accepted
+            origin_host(origin, 'https')
+            return site == ['same-origin']
         except ValueError:
             return False
 

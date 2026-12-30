@@ -17,6 +17,25 @@ export type UpdateInfo = {
   error: string | null;
 };
 
+export function StoreUpdateCard({ currentVersion }: { currentVersion: string }) {
+  return (
+    <section className="card">
+      <div className="card-head">
+        <div>
+          <h2 className="row" style={{ gap: 8 }}>
+            <ArrowUpCircle size={18} />
+            版本与更新
+            <span className="pill muted">当前 v{currentVersion}</span>
+          </h2>
+          <p className="hint" style={{ margin: "4px 0 0" }}>
+            请在飞牛「应用中心 → 已安装」中为 PhotoJetty 检查并安装更新。
+          </p>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function fmtSize(bytes: number) {
   if (!bytes || bytes <= 0) return "";
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
@@ -152,7 +171,7 @@ export function UpdateCard({
       {nativeHost && (
         <div className="perm-banner info" style={{ marginTop: 14 }}>
           <small>
-            升级方式：下载新版 <code>.fpk</code> 安装包后，前往飞牛「应用中心 → 手动安装」直接覆盖升级即可。配置、Apple 登录会话、日志记录、SMTP 密钥与已授权目录均会自动保留。
+            侧载版升级：从 Release 页面下载对应的 <code>.fpk</code>，再到飞牛「应用中心 → 手动安装」覆盖升级。
           </small>
         </div>
       )}

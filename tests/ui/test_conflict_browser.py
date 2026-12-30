@@ -66,13 +66,6 @@ async def run(url):
             result=dict(rows=[dict(id=1 if second else 2,run='r',decision=decisions[-1] if decisions and not second else 'open',
                                    asset='record-B',version='rev-7',component='AssetVersionSize:original',reason='size',expected=5,actual=1,can_save=not second,
                                    path='/archive/test-5.JPG' if not second else '/archive/other.JPG')],more=not second)
-            if not second and recovery_pending:
-                result['rows'].insert(0, dict(id=10,run='crashed',decision='interrupted',
-                    reason='cleanup_recovery',path='/archive/Photos/live.JPG',recovery_paths=recovery_paths))
-            if not second and interrupted_cleanup_pending:
-                result['rows'].insert(0, dict(id=11,run='interrupted-run',decision='interrupted',
-                    reason='cleanup',rule='同步删除本地文件',interrupted_state='partial',
-                    path='/archive/Photos/partial.JPG',recovery_paths=recovery_paths))
             if not second and data['task_id']=='primary' and not queued:
                 result['verify_all']=dict(count=1200,through=99)
             if second:
@@ -86,6 +79,26 @@ async def run(url):
                 result['rows'] += [dict(id=4,run='r',decision='allow_delete' if local_actions[-1:]==['allow-delete'] else 'open',
                     asset='record-D',reason='cleanup', rule='同步删除本地文件',detail='已登记的 XMP 缺失',
                     path=local_path,can_allow_delete=True,can_retry=True)]
+        elif op=='cleanup-recovery-list':
+            assert data==dict(before=None)
+            result=dict(rows=[],more=False)
+            common=dict(decision='interrupted',folder='Photos',archive_root='default',recovery_paths=recovery_paths)
+            if recovery_pending:
+                result['rows'].append(dict(common,id=10,run='crashed',task_alias='主任务',
+                    reason='cleanup_recovery',path='/archive/Photos/live.JPG'))
+            if interrupted_cleanup_pending:
+                result['rows'].append(dict(common,id=11,run='interrupted-run',task_alias='任务 aaaaaaaa',
+                    reason='cleanup',rule='同步删除本地文件',interrupted_state='partial',
+                    path='/archive/Photos/partial.JPG'))
+        elif op=='cleanup-recovery-ack':
+            if data['id']==10:
+                assert data==dict(id=10,run='crashed')
+                recovery_pending=False
+            else:
+                assert data==dict(id=11,run='interrupted-run')
+                interrupted_cleanup_pending=False
+            state['cleanupRecoveryCount']=int(recovery_pending)+int(interrupted_cleanup_pending)
+            result={}
         elif op=='conflict-verify-all':
             assert data==dict(task_id='primary',version='one',count=1200,through=99)
             queued.append(data['count'])
@@ -104,15 +117,7 @@ async def run(url):
         elif op=='conflict-clear':
             cleared.append(data['task_id']);state['conflictHistory']=0;result={'cleared':1}
         elif op=='conflict-decision':
-            if data['id']==10:
-                assert data['choice']=='acknowledge-recovery' and data['run']=='crashed'
-                recovery_pending=False
-                state['conflictCount']=2
-            elif data['id']==11:
-                assert data['choice']=='acknowledge-recovery' and data['run']=='interrupted-run'
-                interrupted_cleanup_pending=False
-                state['conflictCount']=2
-            elif data['id']==8:
+            if data['id']==8:
                 assert data['run']=='current'
                 clean_decisions[8]=data['choice']
             elif data['id']==4:
@@ -265,29 +270,37 @@ async def run(url):
         await expect(page.get_by_text('清理待核对',exact=True)).to_have_count(0)
         await page.locator('.logs-master-detail').screenshot(path='/tmp/photojetty-cleanup-notice.png')
         recovery_pending=True
-        state['conflictCount']=3
+        interrupted_cleanup_pending=True
+        state['cleanupRecoveryCount']=2
+        state['task']['folder']='NewPhotos'
+        await page.reload()
         await page.get_by_role('button',name='冲突处理',exact=True).click()
         await page.get_by_label('按任务筛选').select_option('primary')
-        recovery = page.locator('.cf-row').filter(has_text='清理批次恢复')
+        panel = page.get_by_role('region',name='清理恢复')
+        recovery = panel.locator('.cf-row').filter(has_text='清理批次恢复')
         await expect(recovery.get_by_text('待核查',exact=True)).to_be_visible()
+        await expect(recovery.get_by_text('原任务：主任务 · 原备份目录：Photos',exact=True)).to_be_visible()
         for path in recovery_paths:
             await expect(recovery.get_by_text(path,exact=True)).to_be_visible()
         await expect(recovery.get_by_role('checkbox')).to_have_count(0)
-        await recovery.screenshot(path='/tmp/photojetty-cleanup-recovery.png')
+        await panel.screenshot(path='/tmp/photojetty-cleanup-recovery.png')
+        await recovery.get_by_role('button',name='确认已处理').click()
+        await expect(page.get_by_role('dialog').get_by_text('不会移动或删除文件',exact=False)).to_be_visible()
+        await page.get_by_role('dialog').get_by_role('button',name='取消').click()
+        await expect(recovery).to_be_visible()
+        assert recovery_pending
         await recovery.get_by_role('button',name='确认已处理').click()
         await page.get_by_role('dialog').get_by_role('button',name='确认已处理').click()
         await expect(recovery).to_have_count(0)
-        interrupted_cleanup_pending=True
-        state['conflictCount']=3
-        await page.get_by_role('button',name='冲突处理',exact=True).click()
-        await page.get_by_label('按任务筛选').select_option('primary')
-        partial = page.locator('.cf-row').filter(has_text='partial.JPG')
+        partial = panel.locator('.cf-row').filter(has_text='partial.JPG')
+        await expect(partial.get_by_text('原任务：任务 aaaaaaaa · 原备份目录：Photos',exact=True)).to_be_visible()
         await expect(partial.get_by_text('待核查',exact=True)).to_be_visible()
         await expect(partial.get_by_text('部分文件可能已移入隔离目录',exact=False)).to_be_visible()
         await expect(partial.get_by_role('checkbox')).to_have_count(0)
         await partial.get_by_role('button',name='确认已处理').click()
         await page.get_by_role('dialog').get_by_role('button',name='确认已处理').click()
         await expect(partial).to_have_count(0)
+        await expect(panel).to_have_count(0)
         await browser.close()
 
 

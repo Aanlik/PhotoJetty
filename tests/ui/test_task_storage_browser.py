@@ -19,6 +19,8 @@ async def verify(url):
                  archiveLabel='/default',archiveRoots={r['id']:dict(label=r['label'],host_path=r['host_path'],**permission) for r in roots},
                  schedulerEnabled=True,schedule=plan,others={},recent=[dict(id='1'*24,action='sample',stage='cancelled',started=1)],history=[],active=None)
     writes=[]
+    update_requests=[]
+    release={}
     pending=None
     async def api(route):
         nonlocal pending
@@ -33,6 +35,9 @@ async def verify(url):
             result=dict(currentRoot=root,roots=roots,rootLabel=root,permission=permission,
                         dirs=[dict(name='Directory-'+root,file_count=2,occupied=False)])
         elif op=='state': result=state
+        elif op=='update-check':
+            update_requests.append(data)
+            result=release
         elif op=='preview': result=dict(path='/photos/a.jpg', occupied=False, schedule=plan)
         elif op in ('manual','start','task-add','save'):
             writes.append((op,data))
@@ -135,6 +140,34 @@ async def verify(url):
         assert writes[-1] == ('task-delete',dict(task_id='primary',version='one',scope='account'))
         await expect(button('新增任务')).to_be_visible()
         assert not native_dialogs
+
+        release_url='https://github.com/Aanlik/PhotoJetty/releases/tag/v9.0.0'
+        download_url='https://github.com/Aanlik/PhotoJetty/releases/download/v9.0.0/photojetty-native-9.0.0.fpk'
+        release.update(current_version='1.5.26', latest_version='9.0.0', has_update=True, release_url=release_url,
+                       download_url=download_url, asset_name='photojetty-native-9.0.0.fpk')
+        state.update(nativeHost=True,fnosStore=True,appVersion='1.5.26')
+        update_requests.clear()
+        await page.goto(url)
+        await button('系统设置').click()
+        update_tab=page.get_by_role('tab',name='版本与更新',exact=True)
+        await update_tab.click()
+        await expect(page.get_by_text('请在飞牛「应用中心 → 已安装」中为 PhotoJetty 检查并安装更新。')).to_be_visible()
+        await expect(page.get_by_role('dialog',name='发现新版本 v9.0.0')).to_have_count(0)
+        await expect(page.get_by_role('link',name='查看 Release 页面')).to_have_count(0)
+        assert not update_requests
+
+        state['fnosStore']=False
+        await page.goto(url)
+        modal=page.get_by_role('dialog',name='发现新版本 v9.0.0')
+        await expect(modal.get_by_role('link',name='下载更新包')).to_have_attribute('href',download_url)
+        await modal.get_by_role('button',name='查看详情').click()
+        download=page.get_by_role('link',name='直接下载安装包',exact=False)
+        await expect(download).to_have_attribute('href',download_url)
+        release.update(download_url=None,asset_name=None)
+        await button('重新检查更新').click()
+        await expect(download).to_have_count(0)
+        await expect(page.get_by_role('link',name='查看 Release 页面')).to_have_attribute('href',release_url)
+        assert update_requests[-1] == {'force':True}
         await browser.close()
 
 
@@ -144,4 +177,4 @@ if __name__=='__main__':
         Thread(target=srv.serve_forever,daemon=True).start()
         try: asyncio.run(verify(f'http://127.0.0.1:{srv.server_port}'))
         finally: srv.shutdown()
-    print('PASS: sample retries, draft-only directory creation, stale root rejection, scheduler status, and task/account deletion')
+    print('PASS: sample retries, draft-only directory creation, stale root rejection, scheduler status, task/account deletion, and update channels')

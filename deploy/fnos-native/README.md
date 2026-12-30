@@ -6,17 +6,23 @@
 - **依赖官方运行时**：`manifest` 声明 `install_dep_apps = python312`，由飞牛应用中心引导安装 `Python 3.12`，不回退到系统 Python。
 - **极致轻量化**：`.fpk` 安装包仅包含 PhotoJetty 后端、前端构建产物及内置 `icloudpd` 引擎源码（约 `0.5 MB`），首次安装/升级时在 `${TRIM_PKGVAR}/python-envs/` 内自动安装 Python 依赖（支持清华镜像源兜底）。
 - **零多余默认目录**：不再自动创建 `PhotoJetty-V1` 默认共享文件夹；新装后网页会给出清晰的「应用权限」目录授权引导。
-- **内置更新检查**：在「系统设置 → 版本与更新」中直接检查 GitHub Releases 最新版本、预览更新说明并提供 `.fpk` 直接下载链接与项目地址。
+- **按分发渠道更新**：应用中心版请通过飞牛应用中心更新；侧载版可在「系统设置 → 版本与更新」查看 GitHub Release，且仅在 Release 已列出 `.fpk` 附件时展示直链。
 - **零容器重建**：在飞牛「应用权限」中授权任何 NAS 文件夹后，`cmd/config_callback` 会直接更新 `authorized-mounts.json`（`native: true`），原生进程立即可访问宿主机真实路径，彻底告别容器重建。
+
+## 从飞牛桌面打开
+
+应用注册在统一网关的 `/app/photojetty`，使用飞牛系统的访问地址，支持默认 HTTP 和 HTTPS，无需开放独立端口。网关验证系统会话后，经私有 Unix Socket 转发请求；PhotoJetty 只允许飞牛管理员访问。
+
+HTTP 写请求即使不带 `Sec-Fetch-Site`，也必须带有效的 `Origin`、应用专用请求头和 JSON 请求体。应用核对网关转发的 `Host`；若包含端口，也核对端口（默认 HTTP 的 `:80` 等同于省略端口）。HTTPS 的同源检查保持不变。
 
 ## 本地构建命令
 
 ```bash
 # 需预先安装 Pillow（pip install pillow）及放置 fnpack 可执行文件（或通过 --fnpack / FNPACK_BIN 指定）
-.venv/bin/python -B deploy/fnos-native/build.py --version 1.5.0
+.venv/bin/python -B deploy/fnos-native/build.py
 ```
 
-产出文件位于 `.build/photojetty-native-1.5.0.fpk`。
+默认使用 `app/deployment.py` 中的源码版本，产出 `.build/photojetty-native-<版本>.fpk`。正式发布时用 `--version` 明确指定与发布标签一致的版本号。
 
 > 注意：纯原生版与旧 Docker 过渡版 `photojettyshare` 使用独立 `appname = photojetty`，不会覆盖已有运行实例。
 
@@ -24,12 +30,12 @@
 默认构建供手动侧载，不带商店签名。提交应用中心时，在已配置开发者证书的机器上运行：
 
 ```bash
-.venv/bin/python -B deploy/fnos-native/build.py --version 1.5.0 --signed
+.venv/bin/python -B deploy/fnos-native/build.py --version 1.6.0 --channel store --signed
 ```
 
-测试并提交 `.build/photojetty-native-1.5.0-signed.fpk`。签名失败时构建终止，不会改用调试包。
+测试并提交对应版本的 `.build/photojetty-native-<版本>-signed.fpk`。签名失败时构建终止，不会改用调试包。
 
-GitHub 标签发布使用仓库 Actions Secrets `FNOS_DEVELOPER_KEY`、`FNOS_DEVELOPER_CERT`（PEM 内容）；缺少配置时不发布 FPK。非标签手动构建只产生调试制品。
+GitHub 标签发布使用 `--channel sideload --signed`，签名不改变侧载渠道。发布需要仓库 Actions Secrets `FNOS_DEVELOPER_KEY`、`FNOS_DEVELOPER_CERT`（PEM 内容）；缺少配置时不发布 FPK。非标签手动构建只产生调试制品。若只想离线验证应用中心版的更新界面，可用 `--channel store` 生成未签名的 `-store-test.fpk`。
 
 ## 升级复用 Python 环境
 

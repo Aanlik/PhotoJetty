@@ -16,7 +16,7 @@ import {
 } from "./AdvancedSettings";
 import { RunLogsPanel, type RunSummary } from "./RunLogsPanel";
 import { RetentionCard } from "./RetentionCard";
-import { UpdateCard, type UpdateInfo } from "./UpdateCard";
+import { StoreUpdateCard, UpdateCard, type UpdateInfo } from "./UpdateCard";
 import { TrialCleanupPanel } from "./TrialCleanupPanel";
 import { OtpInput } from "./OtpInput";
 import { DirectoryPicker, fmtGB, type ArchivePermission } from "./DirectoryPicker";
@@ -103,10 +103,12 @@ type Run = {
   files: number | null;
   summary?: RunSummary | null;
 };
-type ConflictRow = {can_dismiss?:boolean;id:number; run:string; keep:boolean; decision:"open"|"keep"|"save"|"verify"|"mismatch"|"running"|"retry"|"allow_delete"|"changed"|"saved"|"interrupted"|"verified"; can_save?:boolean; can_verify?:boolean; can_retry?:boolean; can_allow_delete?:boolean; stale_cleanup?:boolean; rule?:string; detail?:string; asset?:string; version?:string; component?:string; copy_path?:string; recovery_paths?:string[]; interrupted_state?:string; path:string; reason:string; expected:number|null; actual:number|null};
+type ConflictRow = {can_dismiss?:boolean;id:number; run:string; keep:boolean; decision:"open"|"keep"|"save"|"verify"|"mismatch"|"running"|"retry"|"allow_delete"|"changed"|"saved"|"interrupted"|"verified"; can_save?:boolean; can_verify?:boolean; can_retry?:boolean; can_allow_delete?:boolean; stale_cleanup?:boolean; rule?:string; detail?:string; asset?:string; version?:string; component?:string; copy_path?:string; recovery_paths?:string[]; interrupted_state?:string; path:string; reason:string; expected:number|null; actual:number|null; task_alias?:string; archive_root?:string|null; folder?:string; library?:string|null};
 type State = {
   lastVerified?: number | null;
   conflictCount?: number;
+  taskConflictCount?: number;
+  cleanupRecoveryCount?: number;
   pendingImports?: number;
   conflictHistory?: number;
   queuedVerification?: number;
@@ -122,6 +124,7 @@ type State = {
       | "conflictHistory"
       | "queuedVerification"
       | "conflictCount"
+      | "taskConflictCount"
       | "recent"
       | "version"
       | "linked"
@@ -159,6 +162,7 @@ type State = {
   retention?: { log_retention_days: number; notice_retention_days: number };
   appVersion?: string;
   nativeHost?: boolean;
+  fnosStore?: boolean;
   noDefaultShare?: boolean;
   jpegPatchAvailable?: boolean;
   schedulerEnabled?: boolean;
@@ -900,9 +904,9 @@ function currentNoticeTarget(state: State, target: { id: string; version: string
 
 type AccountNotice = { version: string; event: number; expired?: boolean };
 
-function ConflictList({taskId,version,count,latest,center=false,title="",email="",pendingImports=0,historyCount=0,queuedCount=0,imports=false,history=false,queued=false,onChange}:{taskId:string;version:string;count:number;latest:string;center?:boolean;title?:string;email?:string;pendingImports?:number;historyCount?:number;queuedCount?:number;imports?:boolean;history?:boolean;queued?:boolean;onChange?:()=>void}) {
+function ConflictList({taskId="",version="",count,latest="",center=false,title="",email="",pendingImports=0,historyCount=0,queuedCount=0,imports=false,history=false,queued=false,recovery=false,onChange}:{taskId?:string;version?:string;count:number;latest?:string;center?:boolean;title?:string;email?:string;pendingImports?:number;historyCount?:number;queuedCount?:number;imports?:boolean;history?:boolean;queued?:boolean;recovery?:boolean;onChange?:()=>void}) {
   const confirm = useConfirm();
-  const [open,setOpen]=useState(center),[pages,setPages]=useState<(number|null)[]>([null]);
+  const [open,setOpen]=useState(center||recovery),[pages,setPages]=useState<(number|null)[]>([null]);
   const [rows,setRows]=useState<ConflictRow[]>([]),[more,setMore]=useState(false);
   const [busy,setBusy]=useState(false),[message,setMessage]=useState(""),[refresh,reload]=useState(0);
   const [picked,pick]=useState<number[]>([]);
@@ -912,12 +916,14 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
     if (!open) return;
     let current=true;
     setBusy(true); pick([]); setMessage(""); setRows([]); setMore(false); setVerifyAll(null);
-    api("conflict-list",{task_id:taskId,version,before,...(imports?{imports:true}:history?{history:true}:queued?{queued:true}:{})}).then(result=>{
+    const request=recovery ? api("cleanup-recovery-list",{before}) :
+      api("conflict-list",{task_id:taskId,version,before,...(imports?{imports:true}:history?{history:true}:queued?{queued:true}:center?{exclude_recovery:true}:{})});
+    request.then(result=>{
       if(current){setRows(result.rows);setMore(result.more);setVerifyAll(result.verify_all??null);}
     }).catch(()=>{if(current)setMessage("无法读取异常记录，请重新展开后再试。");})
       .finally(()=>{if(current)setBusy(false);});
     return ()=>{current=false;};
-  },[taskId,version,open,before,refresh,count,latest,imports,history,queued]);
+  },[taskId,version,open,before,refresh,count,latest,imports,history,queued,recovery,center]);
   async function decide(row:ConflictRow,choice:string){
     if(choice==="allow-delete" && !await confirm(
       `只放行这一个 NAS 文件：\n${row.path}\n\n下次正式备份复核通过后永久删除。不删除 iCloud 文件，也不放行同组实况或 XMP。执行前可撤回。`,
@@ -933,7 +939,10 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
     )) return;
     setBusy(true);
     try {
-      await api("conflict-decision",{task_id:taskId,version,id:row.id,run:row.run,choice});
+      if(recovery){
+        await api("cleanup-recovery-ack",{id:row.id,run:row.run});
+        if(rows.length===1 && !more && pages.length>1) setPages(p=>p.slice(0,-1));
+      } else await api("conflict-decision",{task_id:taskId,version,id:row.id,run:row.run,choice});
       reload(x=>x+1); onChange?.();
     } catch {setMessage("记录可能已变化，请重新展开并核对。");setBusy(false);}
   }
@@ -995,6 +1004,7 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
       {(center || imports) && c.reason!=="cleanup_recovery" && c.decision!=="interrupted" && <input type="checkbox" className="cf-box" aria-label={`选择记录 ${c.id}`} checked={picked.includes(c.id)} disabled={busy} onChange={e=>pick(e.target.checked?[...picked,c.id]:picked.filter(i=>i!==c.id))}/>}
       <div className="cf-content">
         <div className="cf-title"><strong>{c.reason==="cleanup_recovery"?"清理批次恢复":c.path.split("/").filter(Boolean).pop()||c.path}</strong><span className={"cf-state state-"+c.decision}>{labels[c.decision]}</span></div>
+        {recovery && <p className="cf-reason">原任务：{c.task_alias} · 原备份目录：{c.folder}{c.library && ` · 图库：${c.library}`}</p>}
         <p className="cf-reason">{reasons(c)}</p>
         {c.decision==="allow_delete" && <p className="cf-reason">下次正式备份复核通过后，只删除此文件。</p>}
         {c.stale_cleanup && <p className="cf-reason">这条记录来自旧任务设置，不能批准。请用当前设置运行备份，再处理新的复核记录。</p>}
@@ -1002,6 +1012,7 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
           <ul>{c.recovery_paths.map(path=><li key={path}><code>{path}</code></li>)}</ul>
         </div> : null}
         <details className="cf-info"><summary>查看文件详情</summary><dl><dt>本地路径</dt><dd>{c.path}</dd>
+          {recovery && c.archive_root && <><dt>原存储目录 ID</dt><dd>{c.archive_root}</dd></>}
           {c.asset && <><dt>云端记录</dt><dd>{c.asset}{c.version && ` · ${c.version}`}</dd></>}
           {c.component && <><dt>组件</dt><dd>{c.component}</dd></>}{c.copy_path && <><dt>另存位置</dt><dd>{c.copy_path}</dd></>}</dl></details>
         <div className="cf-actions">
@@ -1023,6 +1034,10 @@ function ConflictList({taskId,version,count,latest,center=false,title="",email="
       {pages.length>1 && <button disabled={busy} onClick={()=>setPages(p=>p.slice(0,-1))}>上一页</button>}
       {more && <button disabled={busy||!rows.length} onClick={()=>setPages(p=>[...p,rows[rows.length-1].id])}>下一页</button>}</div></div>}
   </>;
+  if(recovery) return <section className="cf-panel" aria-label="清理恢复">
+    <div className="cf-task"><span className="cf-task-icon"><FolderOpen size={21}/></span>
+      <div className="cf-task-name"><h2>清理恢复<span>{count} 项待核查</span></h2><small>更换目录或删除任务后，仍可在这里查看恢复清单。</small></div>
+    </div>{body}</section>;
   if(center) return <div className="cf-panel"><div className="cf-task"><span className="cf-task-icon"><FolderOpen size={21}/></span>
     <div className="cf-task-name"><h2>{title}<span>{count} 条活跃异常</span></h2><small>{email}</small></div>
     <button className="cf-clear" disabled={busy||!historyCount} onClick={()=>apply("clear")}><Trash2 size={15}/>清空已结束日志</button></div>{body}</div>;
@@ -1210,7 +1225,7 @@ function App() {
   }, [fragment, raw?.login, busy, readback, linkError]);
   useEffect(() => reportStorage(""), [page, raw?.login]);
   useEffect(() => {
-    if (!raw?.login || autoUpdateCheckedRef.current) return;
+    if (!raw?.login || raw.fnosStore || autoUpdateCheckedRef.current) return;
     autoUpdateCheckedRef.current = true;
     let alive = true;
     api("update-check", {})
@@ -1233,7 +1248,7 @@ function App() {
     return () => {
       alive = false;
     };
-  }, [raw?.login]);
+  }, [raw?.login, raw?.fnosStore]);
   const other = raw?.others?.[selected];
   const s =
     raw?.login && selected !== "primary"
@@ -2884,14 +2899,16 @@ function App() {
           {page === 4 && (() => {
             const tasks=Object.entries({primary:raw!,...raw?.others}).filter(([,item])=>item.task);
             const shown=tasks.filter(([key])=>!conflictFilter||key===conflictFilter);
-            const visible=shown.filter(([,item])=>!!conflictFilter||!!item.conflictCount||!!item.pendingImports||!!item.conflictHistory||!!item.queuedVerification);
+            const taskConflicts=(item: (typeof shown)[number][1])=>item.taskConflictCount??item.conflictCount??0;
+            const visible=shown.filter(([,item])=>!!conflictFilter||!!taskConflicts(item)||!!item.pendingImports||!!item.conflictHistory||!!item.queuedVerification);
             return <div className="conflict-center">
               <div className="cf-bar"><div><h2>异常记录</h2><p>未处理的文件会保留，其他文件继续备份。</p></div>
                 <label className="cf-filter"><SlidersHorizontal size={16}/><select aria-label="按任务筛选" value={conflictFilter} onChange={e=>setConflictFilter(e.target.value)}>
                   <option value="">全部任务</option>{tasks.map(([key,item])=><option key={key} value={key}>{item.taskName||item.taskAlias} · {item.task!.email}</option>)}</select></label></div>
-              {!visible.length && <div className="cf-panel cf-empty"><CheckCircle2 size={21}/>当前没有备份异常记录。</div>}
+              {!!raw?.cleanupRecoveryCount && <ConflictList recovery count={raw.cleanupRecoveryCount} onChange={()=>refreshState(n=>n+1)}/>}
+              {!visible.length && !raw?.cleanupRecoveryCount && <div className="cf-panel cf-empty"><CheckCircle2 size={21}/>当前没有备份异常记录。</div>}
               {visible.map(([key,item])=><ConflictList onChange={()=>refreshState(n=>n+1)} key={key} center taskId={key} title={item.taskName||item.taskAlias||item.task!.folder}
-                email={item.task!.email} pendingImports={item.pendingImports} historyCount={item.conflictHistory} queuedCount={item.queuedVerification} count={item.conflictCount??0} version={item.version} latest={item.recent?.[0]?.id+":"+item.recent?.[0]?.stage}/>)}</div>;
+                email={item.task!.email} pendingImports={item.pendingImports} historyCount={item.conflictHistory} queuedCount={item.queuedVerification} count={taskConflicts(item)} version={item.version} latest={item.recent?.[0]?.id+":"+item.recent?.[0]?.stage}/>)}</div>;
           })()}
           {page === 3 && alertView && storagePanel}
           {page === 2 && (() => {
@@ -3096,13 +3113,16 @@ function App() {
                   transportEnabled={Boolean(s.smtpTransportEnabled)}
                 />
               )}
-              {settingsTab === "update" && (
-                <UpdateCard
-                  currentVersion={s.appVersion || "1.1.0"}
-                  api={api}
-                  nativeHost={Boolean(s.nativeHost)}
-                />
-              )}
+              {settingsTab === "update" &&
+                (s.fnosStore ? (
+                  <StoreUpdateCard currentVersion={s.appVersion || "1.1.0"} />
+                ) : (
+                  <UpdateCard
+                    currentVersion={s.appVersion || "1.1.0"}
+                    api={api}
+                    nativeHost={Boolean(s.nativeHost)}
+                  />
+                ))}
               {settingsTab === "notices" && (
                 <Notices
                   openAlert={openAlert}

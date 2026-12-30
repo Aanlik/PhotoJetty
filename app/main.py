@@ -35,7 +35,7 @@ from .authorized_mounts import AuthorizedVolume, NoDefaultVolume, migrate_legacy
 from .update_check import check_latest_release
 from .proxy import Ingress
 from .runner import LaunchFailed, Runner
-from .task_catalog import Catalog
+from .task_catalog import Catalog, task_alias
 from .schedule_admin import ScheduleSyncFailed
 from .notices import Notices
 from .runtime_notices import RuntimeNotices
@@ -313,6 +313,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                 if snap.task:
                     desc['pendingImports'] = backup_conflicts.pending_imports(runner.db,plan.task_id,snap.task)
                     desc['conflictCount'] = backup_conflicts.count(runner.db,plan.task_id,snap.task)
+                    desc['taskConflictCount'] = backup_conflicts.count_view(runner.db,plan.task_id,snap.task,backup_conflicts.TASK_VISIBLE)
                     desc['conflictHistory'] = backup_conflicts.count_view(runner.db,plan.task_id,snap.task,backup_conflicts.HISTORY)
                     desc['queuedVerification'] = backup_conflicts.count_view(runner.db,plan.task_id,snap.task,backup_conflicts.QUEUED)
                     desc['discovery'] = discovery_cache.get(snap.task.identity)
@@ -339,6 +340,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
             return dict(login=True,
                         appVersion=getattr(deployment, 'APP_VERSION', '1.1.0'),
                         nativeHost=bool(getattr(deployment, 'NATIVE_HOST', False)),
+                        fnosStore=deployment.FNOS_STORE,
                         noDefaultShare=bool(getattr(deployment, 'NO_DEFAULT_SHARE', False)),
                         boundedRetryAvailable=task_config.BOUNDED_RETRY_AVAILABLE,
                         jpegPatchAvailable=task_config.JPEG_PATCH_AVAILABLE,
@@ -349,6 +351,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         smtpTransportEnabled=smtp_prepare is not None,
                         manual=manual, storage=storage, writeBlocked=runner.write_blocked,
                         mountsSyncError=(runner.state / 'mounts-sync-error.txt').is_file(),
+                        cleanupRecoveryCount=backup_conflicts.recovery_count(runner.db),
                         **primary_desc,
                         others=others_desc,
                         active=runner.status() if runner.current else None, history=history)
@@ -362,9 +365,28 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
             raise HTTPException(401)
         try:
             data = await req.json()
+            if op=='cleanup-recovery-list':
+                if (not isinstance(data,dict) or set(data)!={'before'} or
+                        (data['before'] is not None and
+                         (type(data['before']) is not int or not 0<data['before']<2**63))):
+                    raise ValueError
+                with runner.lock:
+                    page=backup_conflicts.recovery_records(runner.db,data['before'])
+                for row in page:
+                    row['task_alias']=task_alias(row['task_id'])
+                return dict(rows=page[:20],more=len(page)>20)
+            if op=='cleanup-recovery-ack':
+                if (not isinstance(data,dict) or set(data)!={'id','run'}
+                        or type(data['id']) is not int or not 0<data['id']<2**63
+                        or not isinstance(data['run'],str)):
+                    raise ValueError
+                with runner.lock:
+                    if not backup_conflicts.acknowledge_recovery(runner.db,data['id'],data['run']):
+                        raise Conflict
+                return {}
             if op=='conflict-list':
-                if (not isinstance(data,dict) or set(data)-{'imports','history','queued'}!={'task_id','version','before'}
-                        or any(type(data.get(k,False)) is not bool for k in ('imports','history','queued'))
+                if (not isinstance(data,dict) or set(data)-{'imports','history','queued','exclude_recovery'}!={'task_id','version','before'}
+                        or any(type(data.get(k,False)) is not bool for k in ('imports','history','queued','exclude_recovery'))
                         or sum(data.get(k,False) for k in ('imports','history','queued')) > 1
                         or not all(isinstance(data[k],str) for k in ('task_id','version'))
                         or (data['before'] is not None and
@@ -374,7 +396,9 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     snap=catalog.lookup(data['task_id']).config.read()
                     if not snap.task or snap.version!=data['version']:
                         raise Conflict
-                    page=backup_conflicts.records(runner.db,data['task_id'],snap.task,data['before'],imports=data.get('imports',False), history=data.get('history',False), queued=data.get('queued',False))
+                    page=backup_conflicts.records(runner.db,data['task_id'],snap.task,data['before'],
+                        imports=data.get('imports',False),history=data.get('history',False),
+                        queued=data.get('queued',False),exclude_recovery=data.get('exclude_recovery',False))
                     result=dict(rows=page[:20],more=len(page)>20)
                     if data['before'] is None and not any(data.get(k) for k in ('imports','history','queued')):
                         scope=(data['task_id'],snap.task.identity,backup_conflicts.destination(snap.task))
@@ -476,6 +500,8 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                 app.state.observer.check()
                 return {'ok': True, 'roots': list_roots(volume, runner.state, archive_label)}
             if op == 'update-check':
+                if deployment.FNOS_STORE:
+                    raise HTTPException(404, '请通过飞牛应用中心检查更新')
                 if not isinstance(data, dict) or data.keys() - {'force'}:
                     raise ValueError
                 force = data.get('force', False)

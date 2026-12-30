@@ -49,8 +49,11 @@ def main() -> None:
         default=os.environ.get('FNPACK_BIN') or str(BUILD / 'fnpack'),
         help='Path to fnpack binary',
     )
-    parser.add_argument('--signed', action='store_true', help='Build for the fnOS store using the fnpack developer certificate')
+    parser.add_argument('--signed', action='store_true', help='Sign using the fnpack developer certificate')
+    parser.add_argument('--channel', choices=('store', 'sideload'),
+                        help='Update channel. Defaults to store for signed builds, sideload otherwise.')
     args = parser.parse_args()
+    store = (args.channel or ('store' if args.signed else 'sideload')) == 'store'
     if not re.fullmatch(r'\d+\.\d+\.\d+', args.version):
         parser.error('--version must be X.Y.Z')
     if not re.fullmatch(r'[a-z][a-z0-9]{2,31}', args.app_id):
@@ -106,6 +109,7 @@ desktop_applaunchname = {args.app_id}.Application
         (app_dir / 'app' / 'deployment.py').write_text(
             'SHARED_ARCHIVE = False\n'
             'NATIVE_HOST = True\nNO_DEFAULT_SHARE = True\n'
+            f'FNOS_STORE = {store!r}\n'
             f'APP_VERSION = {args.version!r}\nGATEWAY_PREFIX = {("/app/" + args.app_id)!r}\n',
             encoding='utf-8',
         )
@@ -178,7 +182,8 @@ desktop_applaunchname = {args.app_id}.Application
                 names = {str(Path(n)) for n in archive.getnames()}
             if not {'META-INF/signature.json', 'META-INF/checksums.json', 'META-INF/developer.crt'} <= names:
                 raise SystemExit('fnpack 未生成签名包；请检查开发者证书与 fnpack 版本')
-        suffix = '-signed' if args.signed else ''
+        # Keep the existing signed store and unsigned sideload filenames.
+        suffix = ('-signed' if store else '-sideload-signed') if args.signed else ('-store-test' if store else '')
         dest = BUILD / f'{args.app_id}-native-{args.version}{suffix}.fpk'
         shutil.copy2(built_fpk, dest)
         size_mb = dest.stat().st_size / (1024 * 1024)

@@ -27,6 +27,11 @@ def observe(db, task_id, task, run_id, observations):
 HISTORY = "archived=0 AND decision IN ('changed','verified','saved')"
 QUEUED = "archived=0 AND decision='verify'"
 VISIBLE = "archived=0 AND grouped!=1 AND decision NOT IN ('changed','verified','saved','verify')"
+RECOVERY = """archived=0 AND decision='interrupted'
+    AND COALESCE(json_extract(observation,'$.reason'),'') IN ('cleanup_recovery','cleanup')"""
+TASK_VISIBLE = f"{VISIBLE} AND NOT ({RECOVERY})"
+RECORD_FIELDS = ('asset','version','path','expected','actual','reason','component','can_save','xmp',
+                 'copy_path','detail','rule','recovery_paths','interrupted_state')
 
 
 def count_view(db, task_id, task, visibility):
@@ -169,10 +174,10 @@ def queue_verification(db, scope, ids, active_run):
         WHERE id=?""",((active_run,scope[0],key) for key in ids))
 
 
-def records(db, task_id, task, before=None, limit=21, *, imports=False, history=False, queued=False):
+def records(db, task_id, task, before=None, limit=21, *, imports=False, history=False, queued=False,
+            exclude_recovery=False):
     scope=(task_id,task.identity,destination(task))
-    visibility="grouped=1 AND archived=0 AND decision='open'" if imports else HISTORY if history else QUEUED if queued else VISIBLE
-    fields=('asset','version','path','expected','actual','reason','component','can_save','xmp','copy_path','detail','rule','recovery_paths','interrupted_state')
+    visibility="grouped=1 AND archived=0 AND decision='open'" if imports else HISTORY if history else QUEUED if queued else TASK_VISIBLE if exclude_recovery else VISIBLE
     rows=db.execute(f"""SELECT id,last_run,keep,observation,decision,grouped FROM backup_conflict
                WHERE {visibility} AND task=? AND account=? AND destination=? AND id<? ORDER BY id DESC LIMIT ?""",
                (*scope,before if before is not None else 2**63-1,limit))
@@ -191,7 +196,25 @@ def records(db, task_id, task, before=None, limit=21, *, imports=False, history=
                            can_retry=decision=='open' and retry_eligible(obs,settings),
                            can_allow_delete=gate is not None and any(local_original_stamps(db,scope,gate)),
                            stale_cleanup=decision=='open' and obs.get('stale_cleanup',False),
-                           **{k:obs[k] for k in fields if k in obs}))
+                           **{k:obs[k] for k in RECORD_FIELDS if k in obs}))
+    return result
+
+
+def recovery_count(db):
+    return db.execute(f"SELECT count(*) FROM backup_conflict WHERE {RECOVERY}").fetchone()[0]
+
+
+def recovery_records(db, before=None, limit=21):
+    rows = db.execute(f"""SELECT id,last_run,task,destination,observation FROM backup_conflict
+        WHERE {RECOVERY} AND id<? ORDER BY id DESC LIMIT ?""",
+        (before if before is not None else 2**63-1, limit))
+    result = []
+    for key, run, task_id, raw_destination, raw_observation in rows:
+        root, folder, library = json.loads(raw_destination)
+        obs = json.loads(raw_observation)
+        result.append(dict(id=key,run=run,decision='interrupted',task_id=task_id,
+                           archive_root=root,folder=folder,library=library,
+                           **{k:obs[k] for k in RECORD_FIELDS if k in obs}))
     return result
 
 
@@ -261,6 +284,7 @@ def setup_inventory(db):
     db.execute("CREATE INDEX IF NOT EXISTS ref_asset_scope ON inventory_reference(task,account,destination,json_extract(resource,'$.asset'))")
     db.execute("CREATE INDEX IF NOT EXISTS ref_inode ON inventory_reference(json_extract(stamp,'$[0]'),json_extract(stamp,'$[1]'))")
     db.execute("CREATE INDEX IF NOT EXISTS conflict_gate ON backup_conflict(task,account,destination,json_extract(observation,'$.gate'))")
+    db.execute(f"CREATE INDEX IF NOT EXISTS conflict_recovery ON backup_conflict(id) WHERE {RECOVERY}")
     scan_columns={r[1] for r in db.execute("PRAGMA table_info(inventory_scan)")}
     if 'zone' not in scan_columns:
         db.execute("ALTER TABLE inventory_scan ADD COLUMN zone TEXT")
@@ -317,31 +341,33 @@ def finish_scan(db, run, status, full_scan):
                WHERE claim=? AND decision='running'""", (run,))
 
 
+def acknowledge_recovery(db, key, run, *, scope=None):
+    def apply():
+        row = db.execute(f"""UPDATE backup_conflict
+            SET archived=1,decision='changed',claim=NULL,approval_stamp=NULL
+            WHERE {RECOVERY} AND id=? AND last_run=?"""
+            + (" AND (task,account,destination)=(?,?,?)" if scope is not None else "")
+            + """ RETURNING task,account,destination,json_extract(observation,'$.reason'),
+                json_extract(observation,'$.gate')""",
+            (key,run,*(scope or ()))).fetchone()
+        if row is None:
+            return False
+        task, account, target, reason, gate = row
+        if reason=='cleanup' and gate is not None:
+            db.execute("""INSERT OR IGNORE INTO cleanup_completed_gate(task,account,destination,gate)
+                VALUES(?,?,?,?)""", (task,account,target,gate))
+        return True
+
+    if db.in_transaction:
+        return apply()
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        return apply()
+
+
 def select_action(db, task_id, task, key, run, choice, *, active_run=None):
     if choice=='acknowledge-recovery':
-        scope = (task_id,task.identity,destination(task))
-        def _apply_ack():
-            row = db.execute("""SELECT json_extract(observation,'$.reason'), json_extract(observation,'$.gate')
-                FROM backup_conflict
-                WHERE id=? AND last_run=? AND (task,account,destination)=(?,?,?) AND archived=0
-                AND decision='interrupted' AND json_extract(observation,'$.reason') IN ('cleanup_recovery','cleanup')""",
-                (key,run,*scope)).fetchone()
-            if row is None:
-                return False
-            reason, gate = row
-            updated = db.execute("""UPDATE backup_conflict SET archived=1,decision='changed',claim=NULL,approval_stamp=NULL
-                WHERE id=? AND last_run=? AND (task,account,destination)=(?,?,?) AND archived=0
-                AND decision='interrupted'""",
-                (key,run,*scope)).rowcount==1
-            if updated and reason=='cleanup' and gate is not None:
-                db.execute("""INSERT OR IGNORE INTO cleanup_completed_gate(task,account,destination,gate)
-                    VALUES(?,?,?,?)""", (*scope,gate))
-            return updated
-        if db.in_transaction:
-            return _apply_ack()
-        db.execute('BEGIN IMMEDIATE')
-        with db:
-            return _apply_ack()
+        return acknowledge_recovery(db, key, run, scope=(task_id,task.identity,destination(task)))
     if choice=='dismiss':
         return db.execute("""UPDATE backup_conflict SET archived=1,grouped=1,decision='open',keep=0
             WHERE id=? AND last_run=? AND (task,account,destination)=(?,?,?) AND archived=0 AND

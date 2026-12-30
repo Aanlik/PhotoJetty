@@ -24,7 +24,8 @@ healthy() {
 }
 runtime=$(runtime_id "$PY_BIN") || fail '请在应用中心安装或修复官方 Python 3.12 运行时。'
 chmod 700 "$app"
-"$PY_BIN" -B "$app/gateway_key.py" --fnos-install
+"$PY_BIN" -B "$app/gateway_key.py" --fnos-install ||
+    fail '邮件密钥初始化未完成，请检查应用数据目录和密钥目录的权限后重试。'
 mkdir -p "$slots"
 matches() {
     [[ -f "$venv/.pj-runtime" ]] &&
@@ -55,15 +56,17 @@ if [[ -z "$selected" ]]; then
     created=$(mktemp -d "$slots/env.XXXXXXXX")
     venv="$created"
     stage 'create Python environment'
-    "$PY_BIN" -m venv "$venv"
+    "$PY_BIN" -m venv "$venv" ||
+        fail '无法创建应用 Python 环境，请检查应用数据目录的权限和可用空间，并确认官方 Python 3.12 运行时正常。'
     stage 'install dependencies'
     opts=(--disable-pip-version-check --no-cache-dir --timeout 15 --retries 2
           -r "$app/requirements.txt" -r "$app/engine-requirements.txt")
     if ! "$venv/bin/pip" install "${opts[@]}"; then
         stage 'retry dependencies using mirror'
-        "$venv/bin/pip" install -i https://pypi.tuna.tsinghua.edu.cn/simple "${opts[@]}"
+        "$venv/bin/pip" install -i https://pypi.tuna.tsinghua.edu.cn/simple "${opts[@]}" ||
+            fail '默认源和备用镜像均未能安装 Python 依赖。请检查 NAS 网络、DNS 和应用数据卷可用空间后重试。'
     fi
-    healthy
+    healthy || fail '应用 Python 依赖校验失败，请确认官方 Python 3.12 运行时正常后重试安装或升级。'
     printf '%s\n' "$runtime" > "$venv/.pj-runtime"
     cp "$app/requirements.txt" "$venv/.pj-app-requirements"
     cp "$app/engine-requirements.txt" "$venv/.pj-engine-requirements"
