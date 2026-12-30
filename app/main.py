@@ -307,7 +307,11 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     storage = True
                 except OSError:
                     storage = False
-            history=runner.history()
+            recent=runner.history(limit=51)
+            history=recent[:50]
+            latest_backup=next((r for r in history if r['action']=='backup'), None)
+            if not latest_backup and len(recent)>50:
+                latest_backup=next(iter(runner.history(action='backup',limit=1)),None)
             def attach_discovery(desc, plan):
                 snap = plan.config.read()
                 if snap.task:
@@ -364,7 +368,8 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         cleanupRecoveryRevision=backup_conflicts.recovery_revision(runner.db),
                         **primary_desc,
                         others=others_desc,
-                        active=runner.status() if runner.current else None, history=history)
+                        active=runner.status() if runner.current else None, history=history,
+                        historyMore=len(recent)>50, latestBackup=latest_backup)
 
     @app.post('/api/{op}')
     async def change(op: str, req: Request):
@@ -587,6 +592,16 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         log_res['cleanup_failed'].append('notices')
                         notices_pruned = 0
                     return {**saved, **log_res, 'notices_deleted': notices_pruned}
+            if op == 'run-history':
+                if not isinstance(data,dict) or set(data)!={'task_id','offset'}:
+                    raise ValueError
+                task_id, offset = data['task_id'], data['offset']
+                if task_id is not None and (not isinstance(task_id,str) or not re.fullmatch(r'primary|[a-f0-9]{32}',task_id)):
+                    raise ValueError
+                if type(offset) is not int or not 0 <= offset < 2**63:
+                    raise ValueError
+                rows = runner.history(task_id=task_id, offset=offset, limit=51)
+                return dict(rows=rows[:50],more=len(rows)>50)
             if op == 'run-logs':
                 if not isinstance(data, dict) or data.keys() - {'run_id','category','after','limit','before'}:
                     raise ValueError
@@ -622,6 +637,8 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                 ext = 'jsonl' if fmt == 'jsonl' else 'txt'
                 mime = 'application/x-ndjson' if fmt == 'jsonl' else 'text/plain; charset=utf-8'
                 chunks = runner.iter_run_logs_export(run_id, fmt=fmt)
+                if not chunks:
+                    raise HTTPException(404, '没有可导出的日志')
                 return StreamingResponse(iter(chunks), media_type=mime,
                                          headers={'Content-Disposition': f'attachment; filename="photojetty-{run_id}.{ext}"'})
             if op == 'archive-dirs':

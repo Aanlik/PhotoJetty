@@ -684,7 +684,7 @@ function TaskWorkspace({ api, task, initialSection, recoveryCount, recoveryRevis
   const [revision, setRevision] = useState(0);
   const [folds, setFolds] = useState(new Set<string>(initialSection && initialSection !== "manual" ? [initialSection] : []));
   const [visited, setVisited] = useState(folds);
-  const [hidden, setHidden] = useState(false);
+  const [hidden, setHidden] = useState(initialSection === "imports" && !task.imports && !!task.hidden);
   const [working, setWorking] = useState(false);
   const [notice, setNotice] = useState<Feedback>();
   const hiddenHeading = useRef<HTMLHeadingElement>(null);
@@ -877,12 +877,13 @@ export function ConflictWorkspace({ api, tasks, recoveryCount, recoveryRevision,
   const [recoveryOpen, setRecoveryOpen] = useState(initialSection === "cleanup");
   useEffect(() => { select(initialTaskId ?? ""); }, [initialTaskId]);
   const countField = initialSection === "queue" ? "queued" : initialSection === "imports" ? "imports" : "manual";
-  const countLabel = countField === "queued" ? "处理队列" : countField === "imports" ? "已有文件" : "人工待办";
+  const countLabel = countField === "queued" ? "处理队列" : "人工待办";
   const [followShortcut, setFollowShortcut] = useState(true);
   useEffect(() => { setFollowShortcut(true); }, [initialTaskId, initialSection]);
   const active = tasks.find((task) => task.id === selected)
     ?? (initialSection === "cleanup" ? tasks.find(task => cleanupPendingTotal(task.cleanupPending)) : undefined)
     ?? tasks.find((task) => task[countField])
+    ?? (initialSection === "imports" ? tasks.find(task => task.hidden) : undefined)
     ?? tasks.find((task) => task.manual || task.imports || task.queued)
     ?? tasks[0];
   useEffect(() => {
@@ -899,6 +900,7 @@ export function ConflictWorkspace({ api, tasks, recoveryCount, recoveryRevision,
             const pending = cleanupPendingTotal(task.cleanupPending);
             return <option value={task.id} key={task.id}>{task.title} · {initialSection === "cleanup"
               ? `待执行清理 ${n.format(pending)} 项`
+              : initialSection === "imports" ? `待核验 ${n.format(task.imports ?? 0)} 项 · 已隐藏 ${n.format(task.hidden ?? 0)} 项`
               : `${countLabel} ${n.format(task[countField] ?? 0)} 项${pending ? ` · 待执行清理 ${n.format(pending)} 项` : ""}`}</option>;
           })}
         </select></label>

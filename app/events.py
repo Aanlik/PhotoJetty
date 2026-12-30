@@ -179,7 +179,8 @@ class EventLog:
             if max_age_days is not None:
                 cutoff = int(time.time()) - int(max_age_days) * 86400
                 old_by_age = self.db.execute(
-                    "SELECT id FROM runs WHERE stage!='running' AND started < ?",
+                    """SELECT id FROM runs WHERE stage!='running' AND
+                       COALESCE((SELECT MAX(at) FROM run_events WHERE run_id=runs.id), started) < ?""",
                     (cutoff,),
                 ).fetchall()
                 to_delete.update(r[0] for r in old_by_age if r[0])

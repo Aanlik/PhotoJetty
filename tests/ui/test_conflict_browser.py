@@ -23,7 +23,7 @@ async def run(url):
     summary = dict(scope='partial',scope_label='局部范围',scope_reasons=['仅最近 1 项'],
                    cloud_total=2,downloaded=1,skipped=0,deleted=0,errors=1,duration_sec=2)
     state = dict(login=True,initialized=True,storage=True,manual=True,linked=True,
-                 version='one',appVersion='1.7.0',taskName='家庭相册',
+                 version='one',appVersion='1.7.1',taskName='家庭相册',
                  task=dict(email='example@example.invalid',region='com',folder='Photos',videos=True),
                  archiveLabel='/archive',archiveRoots={},schedulerEnabled=True,
                  schedule=dict(rule=dict(mode='interval',hours=6),manual_paused=True,auth='verified',
@@ -85,7 +85,11 @@ async def run(url):
             return row.get('grouped') and d=='open'
         return d in ('open','mismatch') and not row.get('grouped')
 
+    secondary_hidden = []
+
     def find(task,view,reason=''):
+        if task == secondary and view == 'hidden':
+            return secondary_hidden
         if task!=primary:
             return []
         result = [row for row in rows if belongs(row,view)]
@@ -526,6 +530,15 @@ async def run(url):
         assert await mobile.locator('.app-confirm').evaluate(
             '(d)=>d.scrollWidth<=d.clientWidth && d.getBoundingClientRect().right<=innerWidth')
         await approve(mobile,'取消')
+        secondary_hidden.append(dict(id=900,run='r',decision='open',archived=True,reason='unverified',
+                                     path=f'{folder}/仅隐藏.JPG',revision=0))
+        state['others'][secondary]['hiddenImports'] = 1
+        rows[:] = [r for r in rows if r['reason'] != 'unverified']
+        await page.reload()
+        await page.locator('.overview-shortcuts button').filter(has_text='查看已有文件与隐藏提示').click()
+        await expect(page.get_by_label('按任务筛选')).to_have_value(secondary)
+        await expect(page.get_by_label('按任务筛选')).to_contain_text('待核验 0 项 · 已隐藏 1 项')
+        await expect(page.locator('.cw-inline-section')).to_contain_text('仅隐藏.JPG')
         await browser.close()
 
 

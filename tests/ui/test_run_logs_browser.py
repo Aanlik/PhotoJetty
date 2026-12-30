@@ -53,6 +53,9 @@ async def verify(url):
             if clears and state_unavailable:
                 return await route.fulfill(status=503,json={})
             result = state
+        elif op == 'run-history':
+            assert data in [dict(task_id=second, offset=0), dict(task_id=None, offset=50)]
+            result = dict(rows=[runs[1]], more=False)
         elif op == 'run-logs':
             reads.append(data)
             retained = logs[data['run_id']]
@@ -164,6 +167,54 @@ async def verify(url):
         assert any(request.get('after') == 600 for request in reads), reads
         await page.get_by_role('button', name='备份有未完成项', exact=False).filter(has_text='手动备份').click()
         await expect(detail.get_by_role('button', name='清空所有运行记录')).to_be_disabled()
+        state['active'] = None
+        runs.append(dict(id=old, action='auth', stage='completed', task_id=second, started=now-600))
+        await page.set_viewport_size({'width':1280,'height':900})
+        await page.reload()
+        await page.get_by_role('button',name='运行日志',exact=True).click()
+        picker = page.get_by_label('按账号筛选运行记录')
+        for shortcut, value, count in [('查看全部','all',2), ('异常','failed',1)]:
+            await picker.select_option(second)
+            await page.get_by_role('button',name='概览',exact=True).click()
+            await page.locator('.overview-split .link-btn, .stat-tile').filter(has_text=shortcut).click()
+            await expect(picker).to_have_value(value)
+            await expect(page.locator('.logs-rail-item')).to_have_count(count)
+            await expect(detail.get_by_text('241 条留存')).to_be_visible()
+
+        for action in ('list_names','sample','auth'):
+            other = dict(id=live,action=action,stage='completed',started=now+60,task_id='primary')
+            state['history'] = [other, *runs]
+            await page.reload()
+            hero = page.locator('.overview-hero')
+            await expect(hero).to_contain_text('备份有未完成项')
+            await hero.get_by_role('button',name='查看备份日志').click()
+            await expect(detail.get_by_text('241 条留存')).to_be_visible()
+            state['active'] = dict(other,stage='running')
+            await page.reload()
+            card = page.locator('.task-hero-row').first
+            await expect(card).to_contain_text(dict(auth='账号验证',list_names='列出文件名',sample='试备份')[action])
+            await expect(card).not_to_contain_text('正在同步')
+            state['active'] = None
+
+        state['historyMore'] = True
+        state['history'] = [runs[0]] + [dict(runs[0],id=f'{i:024x}') for i in range(49)]
+        await page.reload()
+        await page.get_by_role('button',name='运行日志',exact=True).click()
+        await page.get_by_role('button',name='下一页',exact=True).click()
+        await expect(view.get_by_text('认证校验结束')).to_be_visible()
+        await picker.select_option(second)
+        await expect(view.get_by_text('认证校验结束')).to_be_visible()
+        async with page.expect_download():
+            await detail.get_by_role('button',name='导出文本').click()
+        assert formats[-1] == (old,'text')
+        await picker.select_option('all')
+        await page.locator('.logs-rail-open').first.click()
+        await expect(detail.get_by_text('241 条留存')).to_be_visible()
+        state.update(history=[],historyMore=False)
+        logs[recent] = []
+        await expect(page.locator('.logs-rail-item')).to_have_count(0,timeout=9000)
+        await expect(detail.get_by_text('241 条留存')).to_have_count(0)
+        await expect(detail.get_by_role('button',name='导出文本')).to_be_disabled()
         assert not browser_errors, browser_errors
         await browser.close()
 

@@ -1050,6 +1050,7 @@ button.app-confirm-danger:hover:not(:disabled) { background: #991b1b; }
   padding: 13px;
   box-shadow: var(--shadow);
 }
+.logs-pagination { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 8px; font-size: 13px; }
 .logs-rail-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 9px; }
 .logs-rail-head h2 { font-size: 15px; }
 .logs-rail select { width: 100%; min-width: 0; text-overflow: ellipsis; }

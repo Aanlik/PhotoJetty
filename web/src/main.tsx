@@ -202,6 +202,8 @@ type State = {
   linked: boolean;
   active: Run | null;
   history: Run[];
+  historyMore?: boolean;
+  latestBackup?: Run | null;
   recent?: Run[];
 };
 function canRetry(run: Run | undefined, action: string, dismissed: string[]) {
@@ -930,6 +932,27 @@ function currentNoticeTarget(state: State, target: { id: string; version: string
 
 type AccountNotice = { version: string; event: number; expired?: boolean };
 
+type HistoryPage = { rows: Run[]; more: boolean };
+function useLogHistory(state: State | undefined, filter: string, offset: number) {
+  const [result, setResult] = useState<{ key: string; page?: HistoryPage }>();
+  // The overview already carries the first 50 runs. Only query beyond that window.
+  const remote = state?.historyMore && filter !== "failed" && (filter !== "all" || offset > 0);
+  const key = remote ? `${filter}:${offset}` : "";
+  useEffect(() => {
+    if (!key) {
+      setResult(undefined);
+      return;
+    }
+    let current = true;
+    api("run-history", { task_id: filter === "all" ? null : filter, offset })
+      .then((page: HistoryPage) => { if (current) setResult({ key, page }); })
+      .catch(() => { if (current) setResult({ key }); });
+    return () => { current = false; };
+  }, [key, state, filter, offset]);
+  if (!remote) return null;
+  return result?.key === key ? result : { key, loading: true, page: undefined };
+}
+
 function App() {
   const confirm = useConfirm();
   const [imported, select] = useState<NewTaskDraft>();
@@ -949,7 +972,21 @@ function App() {
   const [accountEditor, setAccountEditor] = useState<boolean>(false);
   const [settingsTab, setSettingsTab] = useState<"storage" | "smtp" | "notices" | "update">("storage");
   const [logRefreshKey, setLogRefreshKey] = useState(0);
-  const [logAccountFilter, setLogAccountFilter] = useState<string>("all");
+  const [logAccountFilter, changeLogFilter] = useState("all");
+  const [logOffset, setLogOffset] = useState(0);
+  function setLogAccountFilter(value: string) {
+    changeLogFilter(value);
+    setLogOffset(0);
+  }
+  const effectiveFilter = logAccountFilter === "failed" ||
+    (logAccountFilter === "primary" ? raw?.task : raw?.others?.[logAccountFilter]?.task)
+    ? logAccountFilter : "all";
+  const historyResult = useLogHistory(page === 2 ? raw : undefined, effectiveFilter, logOffset);
+  useEffect(() => {
+    if (logOffset && (!raw?.historyMore || historyResult?.page?.rows.length === 0)) {
+      setLogOffset(0);
+    }
+  }, [raw?.historyMore, historyResult, logOffset]);
   const [clearingLogs, setClearingLogs] = useState(false);
   const [logClearMessage, setLogClearMessage] = useState("");
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
@@ -1621,6 +1658,7 @@ function App() {
     </section>
   );
   const runsBase = raw?.history ?? s.history;
+  const recentFailures = runsBase.filter(r => runTone(r.stage) === "bad");
   const runs = s.active && !runsBase.some((r) => r.id === s.active!.id)
     ? [s.active, ...runsBase]
     : runsBase;
@@ -1825,8 +1863,7 @@ function App() {
             const allEntries = Object.entries({ primary: raw!, ...(raw?.others ?? {}) });
             const configured = allEntries.filter(([, item]) => Boolean(item?.task));
             const linkedCount = configured.filter(([, item]) => item.linked).length;
-            const failedStages = ["failed", "launch_failed", "event_write_failed", "storage_lost", "timeout", "incomplete", "network", "service", "limited"];
-            const failedRuns = (raw?.history ?? []).filter((r) => failedStages.includes(r.stage)).length;
+            const failedRuns = recentFailures.length;
             const openAddAccount = () => {
               if (raw?.task) {
                 choose("primary");
@@ -1891,7 +1928,7 @@ function App() {
                 });
               }
             }
-            const recentFailed = (raw?.history ?? []).slice(0, 3).find((r) => failedStages.includes(r.stage));
+            const recentFailed = (raw?.history ?? []).slice(0, 3).find((r) => runTone(r.stage) === "bad");
             if (recentFailed) {
               todoItems.push({
                 key: `run-${recentFailed.id}`,
@@ -1912,10 +1949,10 @@ function App() {
               cleanup: counts.cleanup + cleanupPendingTotal(item.cleanupPending),
             }), { manual: 0, imports: 0, queued: 0, cleanup: 0 });
             const recoveryCount = raw?.cleanupRecoveryCount ?? 0;
-            const featuredRun = job || raw?.history?.find(r => r.action !== "auth");
+            const featuredRun = job || raw?.latestBackup || raw?.history?.find(r => r.action === "backup");
             const openRun = (id?: string) => {
               setLogAccountFilter("all");
-              if (id) setSelectedRunLog(id);
+              setSelectedRunLog(id ?? "");
               go(2);
             };
             const scrollTasks = () => document.getElementById("overview-tasks")?.scrollIntoView({ block: "start" });
@@ -1972,7 +2009,7 @@ function App() {
                     )}
                     {!job && featuredRun && (
                       <button type="button" className="btn-ghost btn-sm" onClick={() => openRun(featuredRun.id)}>
-                        <History size={14} aria-hidden="true" /> 查看最近运行
+                        <History size={14} aria-hidden="true" /> 查看备份日志
                       </button>
                     )}
                   </div>
@@ -2069,7 +2106,7 @@ function App() {
                           if (job.cancelling) {
                             metaText = "正在中止，等待进程退出…";
                           } else {
-                            metaText = `已启动 ${elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒`} · 正在同步并跳过已有文件`;
+                            metaText = `已运行 ${elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分 ${elapsed % 60} 秒`}`;
                           }
                         } else if (last?.summary) {
                           const parts =
@@ -2107,11 +2144,7 @@ function App() {
                                   <span className="pill info">
                                     {job.cancelling
                                       ? "正在中止…"
-                                      : job.action === "auth"
-                                        ? "验证中"
-                                        : job.action === "sample"
-                                          ? "试备份中"
-                                          : "正在备份…"}
+                                      : `正在${runTitle(job.action, job.scheduled)}`}
                                   </span>
                                 ) : resumable ? (
                                   <span className="pill warn">可继续备份</span>
@@ -2261,7 +2294,7 @@ function App() {
                       <button
                         type="button"
                         className="link-btn"
-                        onClick={() => { go(2); }}
+                        onClick={() => openRun()}
                       >
                         查看全部 →
                       </button>
@@ -2366,6 +2399,8 @@ function App() {
                         className="stat-tile"
                         onClick={() => {
                           if (failedRuns > 0) {
+                            setLogAccountFilter("failed");
+                            setSelectedRunLog("");
                             go(2);
                           } else {
                             setSettingsTab("notices");
@@ -2861,19 +2896,22 @@ function App() {
               <div className="runtime-workspace">
                 {logClearMessage && <p className="status-note" role="status">{logClearMessage}</p>}
                 {(() => {
-                  const effectiveFilter =
-                    logAccountFilter !== "all" && taskLookup[logAccountFilter]
-                      ? logAccountFilter
-                      : "all";
-                  const filteredHistory = effectiveFilter === "all"
-                    ? runs
-                    : runs.filter((r) => r.task_id === effectiveFilter);
+                  const filteredHistory = historyResult ? historyResult.page?.rows ?? []
+                    : effectiveFilter === "failed" ? recentFailures
+                    : effectiveFilter === "all" ? runs : runs.filter(r => r.task_id === effectiveFilter);
+                  const hasMore = historyResult ? historyResult.page?.more
+                    : effectiveFilter === "all" && raw?.historyMore;
+                  function movePage(offset: number) {
+                    setSelectedRunLog("");
+                    setLogOffset(offset);
+                  }
                   const referencedRunId = selectedRunLog || alertView?.runId;
                   const effectiveRunId =
                     (effectiveFilter === "all" && referencedRunId) ||
                     (filteredHistory.some((r) => r.id === activeRunId)
                       ? activeRunId : filteredHistory[0]?.id || "");
-                  const selectedRun = filteredHistory.find((r) => r.id === effectiveRunId);
+                  const selectedRun = filteredHistory.find((r) => r.id === effectiveRunId)
+                    ?? (raw?.latestBackup?.id === effectiveRunId ? raw.latestBackup : undefined);
                   return (
                   <div className="logs-master-detail">
                     <div className="logs-rail" aria-label="运行记录列表">
@@ -2890,15 +2928,23 @@ function App() {
                           setSelectedRunLog("");
                         }}
                       >
-                        <option value="all">全部账号（{runs.length}）</option>
+                        <option value="all">全部账号</option>
+                        <option value="failed">最近运行中的异常（{recentFailures.length}）</option>
                         {Object.entries(taskLookup).map(([tid, info]) => (
                           <option key={tid} value={tid}>
                             {info.label} · {info.email}
                           </option>
                         ))}
                       </select>
-                      <div className="logs-rail-scroll">
-                        {filteredHistory.length === 0 ? (
+                      {(logOffset > 0 || hasMore) && <div className="logs-pagination">
+                        <button type="button" className="link-btn" disabled={!logOffset} onClick={() => movePage(logOffset - 50)}>上一页</button>
+                        <span>第 {logOffset / 50 + 1} 页</span>
+                        <button type="button" className="link-btn" disabled={!hasMore} onClick={() => movePage(logOffset + 50)}>下一页</button>
+                      </div>}
+                      <div className="logs-rail-scroll" key={effectiveFilter + logOffset}>
+                        {historyResult && !historyResult.page ? (
+                          <p role="status" className="empty-note">{"loading" in historyResult ? "正在读取运行记录…" : "运行列表读取失败，正在重试…"}</p>
+                        ) : filteredHistory.length === 0 ? (
                           <p className="empty-note">暂无运行记录</p>
                         ) : (
                           filteredHistory.map((r) => {
@@ -2939,9 +2985,10 @@ function App() {
                       </div>
                     </div>
                     <RunLogsPanel
+                      key={selectedRun ? "listed" : "linked"}
                       runId={effectiveRunId}
                       active={Boolean(s.active && effectiveRunId === s.active.id)}
-                      title={effectiveRunId && !selectedRun ? "关联运行不在最近记录中" : undefined}
+                      title={effectiveRunId && !selectedRun ? "关联运行不在当前列表中" : undefined}
                       summary={selectedRun?.summary ?? null}
                       run={selectedRun && {
                         actionLabel: runLabel(selectedRun.action, selectedRun.scheduled),

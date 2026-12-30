@@ -17,6 +17,29 @@ class ReviewWorkspace(TestCase):
         self.addCleanup(t.doCleanups)
         t.setUp()
 
+    def test_history_filters_before_paging_and_keeps_last_real_backup(self):
+        t = self.fixture
+        other = t.other_scope['task_id']
+        for i in range(51):
+            key = f'{i:024x}'
+            action = 'auth' if i else 'backup'
+            t.db.execute("INSERT INTO runs(id,action,started,stage) VALUES(?,?,?,'completed')",
+                         (key,action,int(time.time())))
+            t.db.execute("""INSERT INTO run_events(run_id,account_id,action,at,code,task_id)
+                            VALUES(?,?,?,?,'running',?)""",
+                         (key,t.task.identity,action,int(time.time()),'primary' if i else other))
+        state = t.client.get('/api/state').json()
+        self.assertTrue(state['historyMore'])
+        self.assertEqual(len(state['history']),50)
+        self.assertEqual(state['latestBackup']['id'],'0'*24)
+        for task_id, offset in [(other,0),(None,50)]:
+            page = t.post('run-history',dict(task_id=task_id,offset=offset)).json()
+            self.assertEqual([r['id'] for r in page['rows']],['0'*24])
+            self.assertFalse(page['more'])
+        self.assertEqual(t.post('run-history',dict(task_id=None,offset=-1)).status_code,422)
+        t.post('run-logs-clear',dict(run_id='0'*24))
+        self.assertEqual(t.post('run-logs-export',dict(run_id='0'*24)).status_code,404)
+
     def test_verify_all_rejects_equal_count_and_high_water_with_different_members(self):
         t = self.fixture
         t.observe([t.media(i) for i in (1,2,3)])
@@ -122,6 +145,32 @@ class ReviewWorkspace(TestCase):
 
 
 class ReviewRunClear(TestCase):
+    def test_run_crossing_cutoff_retains_summary_until_end_expires(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            runner = Runner(root,_make_volume(root),lambda *args:None)
+            self.addCleanup(runner.close)
+            cutoff = int(time.time()) - 86400
+            key = 'a'*24
+            runner.db.execute("INSERT INTO runs(id,action,started,stage) VALUES(?,'auth',?,'completed')",
+                              (key,cutoff-600))
+            for code, at in [('running',cutoff-600),('completed',cutoff+600)]:
+                runner.db.execute("""INSERT INTO run_events(run_id,account_id,action,at,code)
+                                     VALUES(?,'fixture','auth',?,?)""",(key,at,code))
+                runner.logs_db.execute("""INSERT INTO run_logs(run_id,at,level,category,message)
+                                          VALUES(?,?,'info','system',?)""",(key,at,code))
+            result = runner.prune_logs(max_age_days=1)
+            self.assertEqual((result['logs_deleted'],result['events_deleted']),(1,0))
+            self.assertEqual(runner.history()[0]['id'],key)
+            page = runner.get_run_logs(key)
+            self.assertTrue(page['history_pruned'])
+            self.assertEqual([r['message'] for r in page['rows']],['completed'])
+            with patch('time.time',return_value=cutoff+86400+1200):
+                result = runner.prune_logs(max_age_days=1)
+            self.assertEqual((result['logs_deleted'],result['events_deleted']),(1,2))
+            self.assertEqual(runner.history(),[])
+
+
     def test_scheduled_run_log_deletion_waits_for_reconciliation(self):
         with TemporaryDirectory() as temp:
             root=Path(temp)
@@ -147,6 +196,7 @@ class ReviewRunClear(TestCase):
                 self.assertEqual(runner.get_run_logs('other')['rows'],[])
                 runner.logs_db.execute('UPDATE run_logs SET at=at-172800 WHERE run_id=?',(key,))
                 runner.db.execute('UPDATE runs SET started=started-172800 WHERE id=?',(key,))
+                runner.db.execute('UPDATE run_events SET at=at-172800 WHERE run_id=?',(key,))
                 self.assertEqual(runner.prune_logs(max_age_days=1)['logs_deleted'],0)
                 self.assertEqual(len(runner.get_run_logs(key)['rows']),len(logs))
                 self.assertEqual(len(runner.history()),1)

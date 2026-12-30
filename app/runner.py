@@ -456,14 +456,15 @@ class Runner:
                 ORDER BY e.seq DESC LIMIT 3
             """,(task_id,account_id))]
 
-    def history(self):
+    def history(self, *, task_id=None, offset=0, limit=50, action=None):
         with self.lock:
             return [_decode_run(r) for r in self.db.execute("""
                 SELECT r.*, e.task_id, e.account_id, e.schedule_claim IS NOT NULL AS scheduled
                 FROM runs r
                 LEFT JOIN run_events e ON e.run_id=r.id AND e.code='running'
-                ORDER BY r.rowid DESC LIMIT 50
-            """)]
+                WHERE (? IS NULL OR e.task_id=?) AND (? IS NULL OR r.action=?)
+                ORDER BY r.rowid DESC LIMIT ? OFFSET ?
+            """, (task_id, task_id, action, action, limit, offset))]
 
     def status(self):
         with self.lock:

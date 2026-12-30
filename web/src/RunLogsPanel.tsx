@@ -291,6 +291,8 @@ function RunLogDetails({
         const after = observed.at(-1)?.seq;
         const page = await readLogPage(runId, after ? { after } : {});
         if (disposed) return;
+        // A linked run outside the current page can disappear in another window.
+        if (after && !Object.values(page.counts).some(Boolean)) observed = [];
         let counts = page.counts;
         let truncated = page.truncated;
         if (!after) {
@@ -329,7 +331,9 @@ function RunLogDetails({
       } finally {
         if (!disposed) {
           setLoading(false);
-          if (active) timer = window.setTimeout(() => void update(), 2500);
+          if (active || (!run && observed.length)) {
+            timer = window.setTimeout(() => void update(), active ? 2500 : 4000);
+          }
         }
       }
     }
@@ -339,7 +343,7 @@ function RunLogDetails({
       disposed = true;
       window.clearTimeout(timer);
     };
-  }, [runId, active, refreshKey, refresh]);
+  }, [runId, active, refreshKey, refresh, !!run]);
 
   async function exportLogs(format: "text" | "jsonl") {
     const json = format === "jsonl";
@@ -353,14 +357,17 @@ function RunLogDetails({
       });
       rejectGatewayAccess(response, json ? "application/x-ndjson" : "text/plain");
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const url = URL.createObjectURL(await response.blob());
+      const blob = await response.blob();
+      if (!blob.size) throw new Error("Empty log");
+      const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
       anchor.download = `photojetty-${runId}.${json ? "jsonl" : "txt"}`;
       anchor.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {
-      setExportError("导出日志失败，请重试。");
+      setExportError("导出失败，正在重新读取日志。");
+      setRefresh(n => n + 1);
     }
   }
 
@@ -490,10 +497,10 @@ function RunLogDetails({
       </div>
       <footer className="rl-footer">
         <div className="rl-actions">
-          <button type="button" className="btn-ghost btn-sm" disabled={total === 0} onClick={() => void exportLogs("text")}>
+          <button type="button" className="btn-ghost btn-sm" disabled={loading || !!error || total === 0} onClick={() => void exportLogs("text")}>
             <ArrowDownToLine size={14} aria-hidden="true" /> 导出文本
           </button>
-          <button type="button" className="btn-ghost btn-sm" disabled={total === 0} onClick={() => void exportLogs("jsonl")}>
+          <button type="button" className="btn-ghost btn-sm" disabled={loading || !!error || total === 0} onClick={() => void exportLogs("jsonl")}>
             <ArrowDownToLine size={14} aria-hidden="true" /> 导出 JSONL
           </button>
         </div>

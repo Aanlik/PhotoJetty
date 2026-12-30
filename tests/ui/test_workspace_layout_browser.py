@@ -46,7 +46,7 @@ def task(title, email, folder, **extra):
 
 STATE = dict(login=True, initialized=True, manual=True, storage=True, schedulerEnabled=True,
              archiveLabel=ROOT, archiveRoots={'default': dict(label='家庭照片', host_path=ROOT, **PERMISSION)},
-             appVersion='1.7.0', active=None, smtpTransportEnabled=False,
+             appVersion='1.7.1', active=None, smtpTransportEnabled=False,
              history=RUNS, others={TASK: task('旅行照片', 'travel@example.invalid', 'Travel', recent=RUNS[1:])})
 STATE.update(task('家庭相册', 'family@example.invalid', 'Family', recent=RUNS[:1],
                   manualConflictCount=13, pendingImports=1971, fileQueueCount=12,
