@@ -23,7 +23,7 @@ async def run(url):
     summary = dict(scope='partial',scope_label='局部范围',scope_reasons=['仅最近 1 项'],
                    cloud_total=2,downloaded=1,skipped=0,deleted=0,errors=1,duration_sec=2)
     state = dict(login=True,initialized=True,storage=True,manual=True,linked=True,
-                 version='one',appVersion='1.6.0',taskName='家庭相册',
+                 version='one',appVersion='1.7.0',taskName='家庭相册',
                  task=dict(email='example@example.invalid',region='com',folder='Photos',videos=True),
                  archiveLabel='/archive',archiveRoots={},schedulerEnabled=True,
                  schedule=dict(rule=dict(mode='interval',hours=6),manual_paused=True,auth='verified',

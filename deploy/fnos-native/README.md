@@ -30,7 +30,7 @@ HTTP 写请求即使不带 `Sec-Fetch-Site`，也必须带有效的 `Origin`、�
 默认构建供手动侧载，不带商店签名。提交应用中心时，在已配置开发者证书的机器上运行：
 
 ```bash
-.venv/bin/python -B deploy/fnos-native/build.py --version 1.6.0 --channel store --signed
+.venv/bin/python -B deploy/fnos-native/build.py --version 1.7.0 --channel store --signed
 ```
 
 测试并提交对应版本的 `.build/photojetty-native-<版本>-signed.fpk`。签名失败时构建终止，不会改用调试包。

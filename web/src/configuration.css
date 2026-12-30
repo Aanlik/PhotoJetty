@@ -217,14 +217,13 @@
 }
 
 .configuration-storage > *,
-.configuration-storage-main > *,
 .configuration-storage-policy > * {
   min-width: 0;
 }
 
-.configuration-storage-main,
 .configuration-storage-policy {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--config-gap);
 }
 
@@ -257,6 +256,11 @@
 
 .configuration-storage-check .storage-check-top strong,
 .configuration-storage-check .storage-check-card small {
+  overflow-wrap: anywhere;
+}
+
+.configuration-trial {
+  container-type: inline-size;
   overflow-wrap: anywhere;
 }
 

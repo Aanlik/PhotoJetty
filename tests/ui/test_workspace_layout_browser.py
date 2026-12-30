@@ -46,7 +46,7 @@ def task(title, email, folder, **extra):
 
 STATE = dict(login=True, initialized=True, manual=True, storage=True, schedulerEnabled=True,
              archiveLabel=ROOT, archiveRoots={'default': dict(label='家庭照片', host_path=ROOT, **PERMISSION)},
-             appVersion='1.6.0', active=None, smtpTransportEnabled=False,
+             appVersion='1.7.0', active=None, smtpTransportEnabled=False,
              history=RUNS, others={TASK: task('旅行照片', 'travel@example.invalid', 'Travel', recent=RUNS[1:])})
 STATE.update(task('家庭相册', 'family@example.invalid', 'Family', recent=RUNS[:1],
                   manualConflictCount=13, pendingImports=1971, fileQueueCount=12,
@@ -133,7 +133,9 @@ async def exercise(url):
                                         sender='', recipient='', tls=True, renew=True, expired=True, storage=True, enabled=False))
         elif op == 'notice-list':
             result = dict(rows=[], more=False)
-        elif op in ('trial-cleanup-preview', 'update-check'):
+        elif op == 'trial-cleanup-preview':
+            result = dict(items=[dict(name='trial-' + RUN, file_count=12, total_bytes=34567890, modified_at=AT)])
+        elif op == 'update-check':
             result = {}
         else:
             unsupported.append(op)
@@ -280,6 +282,14 @@ async def exercise(url):
             await visit('系统设置')
             await expect(main.get_by_role('heading', name='存储检查', exact=True)).to_be_visible()
             assert await measure('05-settings') == edges
+            policy = await main.locator('.configuration-retention').bounding_box()
+            trial = await main.locator('.configuration-trial').bounding_box()
+            assert trial['y'] >= policy['y'] + policy['height']
+            assert all(abs(trial[key] - policy[key]) <= 1 for key in ('x', 'width'))
+            await main.get_by_role('button', name='扫描试备份目录').click()
+            await main.get_by_label('全选试备份目录').check()
+            await expect(main.get_by_role('button', name='清理所选（1）')).to_be_visible()
+            assert await measure('05-trial') == edges
             if width in (1440, 390):
                 tabs = main.get_by_role('tablist', name='系统设置分类')
                 for label in ('邮件通知', '通知记录', '版本与更新'):

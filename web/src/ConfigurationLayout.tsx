@@ -78,12 +78,10 @@ export function SettingsStorageLayout({ storage, retention, trial }: {
 }) {
   return (
     <div className="configuration-storage">
-      <div className="configuration-storage-main">
-        <div className="configuration-storage-check">{storage}</div>
-        {trial}
-      </div>
+      <div className="configuration-storage-check">{storage}</div>
       <div className="configuration-storage-policy">
         {retention}
+        {trial}
       </div>
     </div>
   );
