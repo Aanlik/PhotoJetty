@@ -8,9 +8,10 @@ class PyiCloudException(Exception):
 class PyiCloudAPIResponseException(PyiCloudException):
     """iCloud response exception."""
 
-    def __init__(self, reason: str, code: str | None = None):
+    def __init__(self, reason: str, code: str | None = None, *, http_status: int | None = None):
         self.reason = reason
         self.code = code
+        self.http_status = http_status
         message = reason or ""
         if code:
             message += f" ({code})"

@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { ArrowUpCircle, CheckCircle2, Download, ExternalLink, RefreshCw, AlertTriangle } from "lucide-react";
+import { useAlert } from "./ConfirmDialog";
 
 export type UpdateInfo = {
   current_version: string;
@@ -17,21 +19,30 @@ export type UpdateInfo = {
   error: string | null;
 };
 
+function VersionIdentity({ version, channel, children }: {
+  version: string;
+  channel: string;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="configuration-version-identity">
+      <span className="configuration-version-icon"><ArrowUpCircle size={22} aria-hidden="true" /></span>
+      <div>
+        <small>当前版本 · {channel}</small>
+        <h2>PhotoJetty {version}</h2>
+        {children}
+      </div>
+    </div>
+  );
+}
+
 export function StoreUpdateCard({ currentVersion }: { currentVersion: string }) {
   return (
-    <section className="card">
-      <div className="card-head">
-        <div>
-          <h2 className="row" style={{ gap: 8 }}>
-            <ArrowUpCircle size={18} />
-            版本与更新
-            <span className="pill muted">当前 v{currentVersion}</span>
-          </h2>
-          <p className="hint" style={{ margin: "4px 0 0" }}>
-            请在飞牛「应用中心 → 已安装」中为 PhotoJetty 检查并安装更新。
-          </p>
-        </div>
-      </div>
+    <section className="card configuration-version">
+      <VersionIdentity version={currentVersion} channel="飞牛应用中心" />
+      <p className="hint">
+        请在飞牛「应用中心 → 已安装」中为 PhotoJetty 检查并安装更新。
+      </p>
     </section>
   );
 }
@@ -42,51 +53,102 @@ function fmtSize(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function resultTitle(info: UpdateInfo) {
+  if (info.error) return "检查更新失败";
+  if (info.has_update) return `发现新版本 v${info.latest_version}`;
+  return info.current_version.replace(/^v/i, "") === info.latest_version ? "已是最新版本" : "没有可用更新";
+}
+
+type UpdateApi = (op: string, data?: object) => Promise<any>;
+
+export function useUpdateCheck(api: UpdateApi, currentVersion: string, enabled: boolean) {
+  const [info, setInfo] = useState<UpdateInfo | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [offer, setOffer] = useState<UpdateInfo | null>(null);
+  const reqIdRef = useRef(0);
+
+  const check = useCallback(async (force: boolean) => {
+    const reqId = ++reqIdRef.current;
+    if (force) {
+      setBusy(true);
+      setOffer(null);
+    }
+    let result: UpdateInfo;
+    try {
+      result = await api("update-check", { force });
+      if (!result?.error && (!result?.latest_version || !result.current_version || typeof result.has_update !== "boolean")) {
+        throw new Error("Missing release information");
+      }
+    } catch {
+      result = {
+        current_version: currentVersion,
+        latest_version: "",
+        has_update: false,
+        release_name: "",
+        published_at: "",
+        notes: "",
+        release_url: "https://github.com/Aanlik/PhotoJetty/releases",
+        repo_url: "https://github.com/Aanlik/PhotoJetty",
+        download_url: null,
+        asset_name: null,
+        asset_size: 0,
+        checked_at: Math.floor(Date.now() / 1000),
+        error: "未能获取版本信息，请稍后重试。",
+      };
+    }
+    if (reqId !== reqIdRef.current) return;
+    setInfo(result);
+    if (force) {
+      setBusy(false);
+    } else if (result.has_update && !result.error) {
+      try {
+        if (sessionStorage.getItem("pj_dismissed_update") === result.latest_version) return;
+      } catch {
+        // Show the offer even if storage is unavailable.
+      }
+      setOffer(result);
+    }
+    return result;
+  }, [api, currentVersion]);
+
+  useEffect(() => {
+    setInfo(null);
+    setOffer(null);
+    setBusy(false);
+    if (enabled) void check(false);
+    return () => { reqIdRef.current += 1; };
+  }, [check, enabled]);
+  return { info, busy, offer, dismissOffer: () => setOffer(null), recheck: () => check(true) };
+}
+
 export function UpdateCard({
   currentVersion,
-  api,
+  info,
+  busy,
+  recheck,
   nativeHost = false,
 }: {
   currentVersion: string;
-  api: (op: string, data?: object) => Promise<any>;
+  info: UpdateInfo | null;
+  busy: boolean;
+  recheck: () => Promise<UpdateInfo | undefined>;
   nativeHost?: boolean;
 }) {
-  const [info, setInfo] = useState<UpdateInfo | null>(null);
-  const [busy, setBusy] = useState(false);
-  const reqIdRef = useRef(0);
+  const checkButton = useRef<HTMLButtonElement>(null);
+  const alert = useAlert();
 
-  async function check(force: boolean) {
-    const reqId = ++reqIdRef.current;
-    setBusy(true);
-    try {
-      const res: UpdateInfo = await api("update-check", { force });
-      if (reqId === reqIdRef.current) setInfo(res);
-    } catch {
-      if (reqId === reqIdRef.current) {
-        setInfo({
-          current_version: currentVersion,
-          latest_version: "",
-          has_update: false,
-          release_name: "",
-          published_at: "",
-          notes: "",
-          release_url: "https://github.com/Aanlik/PhotoJetty/releases",
-          repo_url: "https://github.com/Aanlik/PhotoJetty",
-          download_url: null,
-          asset_name: null,
-          asset_size: 0,
-          checked_at: Math.floor(Date.now() / 1000),
-          error: "检查更新请求失败，请稍后重试。",
-        });
-      }
-    } finally {
-      if (reqId === reqIdRef.current) setBusy(false);
-    }
+  async function check() {
+    const result = await recheck();
+    if (!result || !checkButton.current) return;
+    await alert(resultTitle(result), result.error || (
+      result.has_update
+        ? `当前版本 v${result.current_version}。请在「版本与更新」查看更新内容和下载方式。`
+        : result.current_version.replace(/^v/i, "") === result.latest_version
+          ? `当前版本 v${result.current_version}。无需更新。`
+          : `当前版本 v${result.current_version} 高于发布版 v${result.latest_version}，无需更新。`
+    ));
+    checkButton.current?.focus();
   }
-
-  useEffect(() => {
-    void check(false);
-  }, []);
 
   const repoUrl = info?.repo_url || "https://github.com/Aanlik/PhotoJetty";
   const releaseUrl = info?.release_url || `${repoUrl}/releases`;
@@ -96,28 +158,21 @@ export function UpdateCard({
       : "";
 
   return (
-    <section className="card">
+    <section className="card configuration-version">
       <div className="card-head">
-        <div>
-          <h2 className="row" style={{ gap: 8 }}>
-            <ArrowUpCircle size={18} />
-            版本与更新
-            <span className="pill muted">当前 v{info?.current_version || currentVersion}</span>
-            {info && !info.error && (
-              <span className={`pill ${info.has_update ? "info" : "ok"}`}>
-                {info.has_update ? `发现新版本 v${info.latest_version}` : "已是最新版本"}
-              </span>
-            )}
-            {info?.error && <span className="pill warn">检查失败</span>}
-          </h2>
-          <p className="hint" style={{ margin: "4px 0 0" }}>
-            从 GitHub Releases 只读检查最新版本并预览更新内容，不会自动修改已安装文件。
-          </p>
-        </div>
-        <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => void check(true)}>
+        <VersionIdentity version={info?.current_version || currentVersion} channel="GitHub Releases">
+          {info && !info.error && (
+            <span className={`pill ${info.has_update ? "info" : "ok"}`}>
+              {resultTitle(info)}
+            </span>
+          )}
+          {info?.error && <span className="pill warn">检查失败</span>}
+        </VersionIdentity>
+        <button ref={checkButton} type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => void check()}>
           <RefreshCw size={14} /> {busy ? "检查中…" : "重新检查更新"}
         </button>
       </div>
+      <p className="hint">检查更新只读取发布信息。下载安装包后，仍需手动安装。</p>
 
       {info?.error && (
         <div className="perm-banner bad" style={{ marginTop: 8 }}>
@@ -147,7 +202,7 @@ export function UpdateCard({
       )}
 
       <div className="btn-group" style={{ marginTop: 14 }}>
-        {info?.download_url && (
+        {info?.has_update && !info.error && info.download_url && (
           <a
             className="btn-link"
             href={info.download_url}
@@ -156,8 +211,10 @@ export function UpdateCard({
             rel="noopener noreferrer"
           >
             <Download size={15} />
-            直接下载安装包（{info.asset_name}
-            {info.asset_size ? ` · ${fmtSize(info.asset_size)}` : ""}）
+            <span>
+              直接下载安装包
+              {info.asset_name && <small>{info.asset_name}{info.asset_size ? ` · ${fmtSize(info.asset_size)}` : ""}</small>}
+            </span>
           </a>
         )}
         <a className="btn-ghost-link" href={releaseUrl} target="_blank" rel="noopener noreferrer">
@@ -168,7 +225,7 @@ export function UpdateCard({
         </a>
       </div>
 
-      {nativeHost && (
+      {nativeHost && info?.has_update && !info.error && (
         <div className="perm-banner info" style={{ marginTop: 14 }}>
           <small>
             侧载版升级：从 Release 页面下载对应的 <code>.fpk</code>，再到飞牛「应用中心 → 手动安装」覆盖升级。

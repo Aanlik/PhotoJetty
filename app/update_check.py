@@ -19,6 +19,7 @@ _lock = threading.Lock()
 _cached_at = 0.0
 _cached_version = ''
 _cached_payload: dict | None = None
+_request_sequence = 0
 
 
 def _ipv4_first_connect(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
@@ -111,12 +112,14 @@ def _error_payload(current_version: str, message: str) -> dict:
     }
 
 
-def _parse_release(data: dict, current_version: str) -> dict:
+def _parse_release(data: dict, current_version: str) -> dict | None:
     tag = str(data.get('tag_name') or '').strip()
     latest_version = tag.lstrip('vV')
     cur_t = parse_semver(current_version)
     new_t = parse_semver(latest_version)
-    has_update = bool(cur_t and new_t and new_t > cur_t)
+    if cur_t is None or new_t is None:
+        return None
+    has_update = new_t > cur_t
 
     raw_html_url = str(data.get('html_url') or '')
     release_url = raw_html_url if raw_html_url.startswith(REPO_URL + '/') else RELEASES_URL
@@ -176,8 +179,9 @@ def _fetch_via_web_redirect(current_version: str) -> dict | None:
     tag = match.group(1)
     latest_version = match.group(2)
     cur_t = parse_semver(current_version)
-    new_t = parse_semver(latest_version)
-    has_update = bool(cur_t and new_t and new_t > cur_t)
+    if cur_t is None:
+        return None
+    has_update = tuple(map(int, latest_version.split('.'))) > cur_t
     return {
         'current_version': current_version,
         'latest_version': latest_version,
@@ -197,13 +201,15 @@ def _fetch_via_web_redirect(current_version: str) -> dict | None:
 
 def check_latest_release(current_version: str, *, force: bool = False) -> dict:
     """Query GitHub Releases for the latest metadata (IPv4-first + redirect fallback + 10m cache)."""
-    global _cached_at, _cached_version, _cached_payload
+    global _cached_at, _cached_version, _cached_payload, _request_sequence
     now = time.time()
     with _lock:
         if (not force and _cached_payload is not None
                 and _cached_version == current_version
                 and now - _cached_at < CACHE_TTL):
             return dict(_cached_payload)
+        _request_sequence += 1
+        sequence = _request_sequence
     api_err_msg = '无法连接 GitHub 获取最新版本，请检查 NAS 网络或稍后重试。'
     payload: dict | None = None
     try:
@@ -218,7 +224,7 @@ def check_latest_release(current_version: str, *, force: bool = False) -> dict:
             data = json.loads(resp.read(1024 * 1024).decode('utf-8'))
         if isinstance(data, dict):
             payload = _parse_release(data, current_version)
-        else:
+        if payload is None:
             api_err_msg = 'GitHub 返回格式异常，请稍后重试。'
     except urllib.error.HTTPError as exc:
         if exc.code == 403:
@@ -235,7 +241,8 @@ def check_latest_release(current_version: str, *, force: bool = False) -> dict:
         payload = fallback
 
     with _lock:
-        _cached_at = time.time()
-        _cached_version = current_version
-        _cached_payload = dict(payload)
+        if sequence == _request_sequence:
+            _cached_at = time.time()
+            _cached_version = current_version
+            _cached_payload = dict(payload)
     return payload

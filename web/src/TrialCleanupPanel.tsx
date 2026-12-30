@@ -92,12 +92,12 @@ export function TrialCleanupPanel({
   }
 
   return (
-    <section className="card">
+    <section className="card configuration-trial">
       <div className="card-head">
         <div>
-          <h2>试备份目录管理与安全清理</h2>
+          <h2>试备份目录</h2>
           <p className="hint">
-            仅扫描并清理带有有效归属标记 <code>.owner</code> 的 <code>trial-*</code> 临时目录，绝对不会列出或删除正式备份目录。
+            仅列出 PhotoJetty 已核对归属的 <code>trial-*</code> 临时目录。清理选中的目录不会影响正式备份。
           </p>
         </div>
         <div className="btn-group">
@@ -112,56 +112,50 @@ export function TrialCleanupPanel({
         </div>
       </div>
 
-      {msg && <p className="status-note ok">{msg}</p>}
-      {err && <p className="inline-error">{err}</p>}
+      {msg && <p className="status-note ok" role="status">{msg}</p>}
+      {err && <p className="inline-error" role="alert">{err}</p>}
 
       {items && items.length > 0 && (
-        <div className="table-wrap">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th style={{ width: 38 }}>
-                  <input
-                    type="checkbox"
-                    checked={chosen.length === items.length && items.length > 0}
-                    onChange={(e) => {
-                      const next: Record<string, boolean> = {};
-                      if (e.target.checked) items.forEach((i) => (next[itemKey(i)] = true));
-                      setSelected(next);
-                    }}
-                  />
-                </th>
-                <th>所属根目录</th>
-                <th>目录名称</th>
-                <th>文件数</th>
-                <th>占用空间</th>
-                <th>最后修改时间</th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((item) => {
-                const key = itemKey(item);
-                return (
-                  <tr key={key}>
-                    <td>
-                      <input
-                        type="checkbox"
-                        checked={Boolean(selected[key])}
-                        onChange={(e) =>
-                          setSelected((prev) => ({ ...prev, [key]: e.target.checked }))
-                        }
-                      />
-                    </td>
-                    <td>{item.root_label ?? "默认目录"}</td>
-                    <td><code>{item.name}</code></td>
-                    <td>{item.file_count}</td>
-                    <td>{fmtBytes(item.total_bytes)}</td>
-                    <td>{new Date(item.modified_at * 1000).toLocaleString("zh-CN")}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+        <div className="trial-directory-results">
+          <label className="trial-select-all">
+            <input
+              type="checkbox"
+              checked={chosen.length === items.length}
+              onChange={(e) => {
+                const next: Record<string, boolean> = {};
+                if (e.target.checked) items.forEach((i) => (next[itemKey(i)] = true));
+                setSelected(next);
+              }}
+            />
+            全选试备份目录
+          </label>
+          <ul aria-label="可清理的试备份目录" className="trial-directory-list">
+            {items.map((item) => {
+              const key = itemKey(item);
+              return (
+                <li className="trial-directory" key={key}>
+                  <label className="trial-directory-name">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(selected[key])}
+                      onChange={(e) =>
+                        setSelected((prev) => ({ ...prev, [key]: e.target.checked }))
+                      }
+                    />
+                    <span>
+                      <code>{item.name}</code>
+                      <small>{item.root_label ?? "默认目录"}</small>
+                    </span>
+                  </label>
+                  <dl className="trial-directory-meta">
+                    <div><dt>文件数</dt><dd>{item.file_count}</dd></div>
+                    <div><dt>占用空间</dt><dd>{fmtBytes(item.total_bytes)}</dd></div>
+                    <div><dt>最后修改时间</dt><dd>{new Date(item.modified_at * 1000).toLocaleString("zh-CN")}</dd></div>
+                  </dl>
+                </li>
+              );
+            })}
+          </ul>
         </div>
       )}
 

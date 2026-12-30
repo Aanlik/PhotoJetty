@@ -51,12 +51,17 @@ class Cleanup:
         key=self.gate(rule,asset,rev,path,evidence)
         row=self.db.execute("""SELECT id,decision,excluded_run FROM backup_conflict
             WHERE (task,account,destination)=(?,?,?) AND json_extract(observation,'$.gate')=?""",(*inv.scope,key)).fetchone()
-        if (row and row[1]=='verified') or self.db.execute("""
+        if (row and row[1] in ('verified','running','interrupted')) or self.db.execute("""
             SELECT 1 FROM cleanup_completed_gate WHERE (task,account,destination,gate)=(?,?,?,?)
             """,(*inv.scope,key)).fetchone():
             return False
-        if row and row[1]=='retry' and row[2]!=inv.run and not detail:
-            return row[0]
+        if row and row[1]=='retry':
+            if rule==LOCAL_DELETE:
+                self.db.execute("""UPDATE backup_conflict SET decision='open',archived=0,keep=0,
+                    approval_stamp=NULL,claim=NULL,excluded_run=NULL,retry_revoked=1
+                    WHERE id=? AND decision='retry'""",(row[0],))
+            elif row[2]!=inv.run and not detail:
+                return row[0]
         previous = asset and self.db.execute("""SELECT 1 FROM backup_conflict WHERE
             (task,account,destination)=(?,?,?) AND json_extract(observation,'$.asset')=? AND
             json_extract(observation,'$.rule')=? AND decision!='verified' LIMIT 1""",(*inv.scope,asset,rule)).fetchone()
@@ -84,11 +89,12 @@ class Cleanup:
         if type(permit) is int:
             changed=self.db.execute("""UPDATE backup_conflict
                 SET decision='running',claim=?,approval_stamp=NULL,
-                    last_run=CASE WHEN decision='allow_delete' THEN ? ELSE last_run END
+                    last_run=?
                 WHERE id=? AND decision=? AND excluded_run IS NOT ?
-                AND approval_stamp IS ? AND archived=0""",
+                AND approval_stamp IS ? AND archived=0
+                AND (? IS NOT NULL OR json_extract(observation,'$.rule') IS NOT ?)""",
                 (self.inv.run,self.inv.run,permit,'allow_delete' if approval is not None else 'retry',
-                 self.inv.run,approval))
+                 self.inv.run,approval,approval,LOCAL_DELETE))
             if changed.rowcount!=1:
                 self.held+=1
                 return False
@@ -113,11 +119,11 @@ class Cleanup:
                     (ticket_id,),
                 )
             raise
-        self.finish_ticket(permit)
 
-    def finish_ticket(self, permit):
+    def finish_ticket(self, permit, outcome):
         if type(permit) is int:
-            self.db.execute("UPDATE backup_conflict SET decision='verified',claim=NULL WHERE id=?",(permit,))
+            self.db.execute("""UPDATE backup_conflict SET decision='verified',claim=NULL,
+                cleanup_outcome=? WHERE id=?""",(outcome,permit))
 
     def refs(self, asset, *, current=False):
         q="""SELECT resource,path,stamp,verified FROM inventory_reference
@@ -163,35 +169,55 @@ class Cleanup:
             return
         # Persist the exact request before sending. A lost response or crash never replays it.
         key=encode([self.inv.scope,self.inv.zone,asset,rev])
-        sent=self.db.execute('SELECT state FROM cleanup_request WHERE identity=?',(key,)).fetchone()
-        if sent and sent[0]=='done':
-            self.finish_ticket(permit)
-            return
-        if sent and permit is True:
-            self.ticket(rule,asset,rev,path,'上次云端请求结果不明，需人工核对')
-            return
         self.inv.guard()
         if not ok():
-            self.ticket(rule,asset,rev,path,'执行前本地文件已变化')
+            self.ticket(rule,asset,rev,path,'执行前本地文件已变化',evidence=list_proof)
             return
+        auto = permit is True
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
-            if not self.claim_ticket(permit):
+            sent=self.db.execute('SELECT state FROM cleanup_request WHERE identity=?',(key,)).fetchone()
+            if sent and sent[0]=='done':
+                # The request ledger records the outcome, not which run sent it.
+                if not auto:
+                    self.db.execute("""UPDATE backup_conflict SET decision='changed',excluded_run=NULL,
+                        observation=json_set(observation,'$.detail','该云端版本已有成功删除记录，本轮未发送请求')
+                        WHERE id=? AND decision='retry' AND archived=0""",(permit,))
                 return
-            self.db.execute("INSERT OR REPLACE INTO cleanup_request VALUES(?,'pending')",(key,))
+            if auto:
+                obs=dict(gate=self.gate(rule,asset,rev,path,list_proof),asset=asset,version=rev,
+                         path=str(path),reason='cleanup',rule=rule,cleanup_settings=self.inv.settings)
+                permit=self.db.execute("""INSERT INTO backup_conflict
+                    (task,account,destination,observation,last_run,decision,claim)
+                    VALUES (?,?,?,?,?,'running',?)""",
+                    (*self.inv.scope,encode(obs),self.inv.run,self.inv.run)).lastrowid
+            elif not self.claim_ticket(permit):
+                return
+            if sent:
+                # A pending request from an older build may not have a recovery row.
+                self.interrupt_cloud(permit)
+                return
+            self.db.execute("INSERT INTO cleanup_request VALUES(?,'pending')",(key,))
         item=SimpleNamespace(_asset_record={'recordName':asset,'recordChangeTag':rev})
         try:
             done=delete(logging.getLogger(__name__),library,item,lambda _:name)
         except Exception:
             done=False
         if done:
-            self.db.execute("UPDATE cleanup_request SET state='done' WHERE identity=?",(key,))
-            self.finish_ticket(permit)
+            with self.db:
+                self.db.execute('BEGIN IMMEDIATE')
+                self.db.execute("UPDATE cleanup_request SET state='done' WHERE identity=?",(key,))
+                if auto:
+                    self.db.execute('DELETE FROM backup_conflict WHERE id=?',(permit,))
+                else:
+                    self.finish_ticket(permit, 'cloud_deleted')
             self.done+=1
         else:
-            if type(permit) is int:
-                self.db.execute("UPDATE backup_conflict SET decision='open',claim=NULL WHERE id=?",(permit,))
-            self.ticket(rule,asset,rev,path,'云端未确认删除，原请求不会自动重放')
+            self.interrupt_cloud(permit)
+
+    def interrupt_cloud(self, permit):
+        self.db.execute("""UPDATE backup_conflict SET decision='interrupted',claim=NULL,
+            observation=json_set(observation,'$.interrupted_state','cloud_unknown') WHERE id=?""",(permit,))
 
     def cloud_list(self, library, delete):
         from icloudpd.base import read_delete_list, _asset_names, _entry_matches, _asset_size
@@ -215,6 +241,20 @@ class Cleanup:
                     if _entry_matches(e,item):
                         found[e.line].add((item._asset_record['recordName'],item._asset_record.get('recordChangeTag')))
         library_photo_ids(library,inspect)
+        if stamp(path)!=before:
+            raise ValueError('清单已变化')
+        # A failed read or incomplete enumeration never retires approvals.
+        # Only supersede grants tied to a different, fully read version of this list.
+        self.db.execute("""UPDATE backup_conflict SET decision='changed',keep=0,excluded_run=NULL,
+            observation=json_set(observation,'$.detail','删除清单已换版，原授权已失效')
+            WHERE (task,account,destination)=(?,?,?) AND decision='retry' AND archived=0
+              AND json_extract(observation,'$.rule')='按清单删除'
+              AND json_extract(observation,'$.cleanup_settings')=?
+              AND json_extract(json_extract(observation,'$.gate'),'$[4]')=json(?)
+              AND json_extract(json_extract(observation,'$.gate'),'$[5]')=json(?)
+              AND json_extract(json_extract(observation,'$.gate'),'$[7][0]')=?
+              AND json_extract(json_extract(observation,'$.gate'),'$[7][1]')<>json(?)""",
+            (*self.inv.scope,self.inv.settings,encode(self.inv.zone),encode(self.inv.volume),str(path),encode(before)))
         for e in entries:
             if stamp(path)!=before:
                 raise ValueError('清单已变化')
@@ -454,7 +494,7 @@ class Cleanup:
 
                 manifests = [str(root / quarantine / batch / manifest) for root in roots]
                 observation = encode(dict(reason='cleanup_recovery', path=str(components[0][0]),
-                                          recovery_paths=manifests))
+                                          recovery_paths=manifests, ticket_id=ticket_id))
                 # The worker connection is autocommit. This is visible to the server
                 # before the first rename, even if the worker never emits a log.
                 recovery_id = self.db.execute("""INSERT INTO backup_conflict
@@ -504,20 +544,23 @@ class Cleanup:
                     for entry in recovery:
                         logger.info("Quarantined %s to %s", _log_path(entry['original']), _log_path(entry['quarantined']))
 
-                self.db.execute("DELETE FROM backup_conflict WHERE id=?", (recovery_id,))
+                with self.db:
+                    self.db.execute('BEGIN IMMEDIATE')
+                    for original, proof, *_ in components:
+                        encoded_proof = encode(proof)
+                        self.db.execute(
+                            """DELETE FROM inventory_reference
+                               WHERE (task,account,destination)=(?,?,?) AND path=? AND stamp=?""",
+                            (*inv.scope, str(original), encoded_proof),
+                        )
+                        self.db.execute(
+                            """DELETE FROM inventory_mov_equivalence
+                               WHERE (task,account,destination)=(?,?,?) AND path=? AND stamp=?""",
+                            (*inv.scope, str(original), encoded_proof),
+                        )
+                    self.finish_ticket(ticket_id, 'local_deleted' if remove else 'isolated')
+                    self.db.execute("DELETE FROM backup_conflict WHERE id=?", (recovery_id,))
                 recovery_id = None
-                for original, proof, *_ in components:
-                    encoded_proof = encode(proof)
-                    self.db.execute(
-                        """DELETE FROM inventory_reference
-                           WHERE (task,account,destination)=(?,?,?) AND path=? AND stamp=?""",
-                        (*inv.scope, str(original), encoded_proof),
-                    )
-                    self.db.execute(
-                        """DELETE FROM inventory_mov_equivalence
-                           WHERE (task,account,destination)=(?,?,?) AND path=? AND stamp=?""",
-                        (*inv.scope, str(original), encoded_proof),
-                    )
                 if remove:
                     # The media has already been deleted. A metadata cleanup failure
                     # must not misreport it as an interrupted media operation.

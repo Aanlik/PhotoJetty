@@ -1,5 +1,6 @@
 """Run after npm run build in web/: python tests/ui/test_task_storage_browser.py."""
 import asyncio
+import os
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,6 +22,9 @@ async def verify(url):
     writes=[]
     update_requests=[]
     release={}
+    startup_gate = startup_result = manual_gate = None
+    smtp=dict(host='', port=465, username='', sender='', recipient='', enabled=False,
+              tls=True, renew=True, expired=True, storage=True)
     pending=None
     async def api(route):
         nonlocal pending
@@ -37,7 +41,17 @@ async def verify(url):
         elif op=='state': result=state
         elif op=='update-check':
             update_requests.append(data)
+            if not data.get('force') and startup_gate is not None:
+                await startup_gate.wait()
+                return await route.fulfill(json=startup_result)
+            if data.get('force') and manual_gate is not None:
+                await manual_gate.wait()
+            if release is None:
+                return await route.fulfill(status=503,json={})
             result=release
+        elif op=='smtp-read':
+            result=dict(settings=smtp, version='one', revision='two', status='empty',
+                        active=False, simulator=False, repair=False)
         elif op=='preview': result=dict(path='/photos/a.jpg', occupied=False, schedule=plan)
         elif op in ('manual','start','task-add','save'):
             writes.append((op,data))
@@ -49,7 +63,7 @@ async def verify(url):
             else:
                 state.update(task=None, schedule=None, linked=False, version='new', recent=[])
             result={}
-        elif op=='notice-list': result=[]
+        elif op=='notice-list': result=dict(rows=[], more=False, enabled=False)
         else: result={}
         await route.fulfill(json=result)
     async with async_playwright() as pw:
@@ -108,6 +122,12 @@ async def verify(url):
         pending.set()
         await page.get_by_text('Directory-default',exact=True).click()
         await expect(page.get_by_placeholder('填 . 表示根目录，或选/建子目录')).to_have_value('Directory-default')
+        await button('选择 / 新建目录').click()
+        picker = page.get_by_role('dialog', name='选择 NAS 本地目录')
+        await expect(picker).to_be_visible()
+        await page.keyboard.press('Escape')
+        await expect(picker).to_have_count(0)
+        await expect(button('选择 / 新建目录')).to_be_focused()
         for enabled, paused, text in [(False,False,'全局自动派发已关闭'),(True,True,'运行计划已手动暂停')]:
             state['schedulerEnabled']=enabled
             plan['manual_paused']=paused
@@ -116,8 +136,14 @@ async def verify(url):
             await expect(page.get_by_text(text,exact=False)).to_be_visible()
         assert not any(op in ('save','task-add','manual') for op,_ in writes)
         key = 'b'*32
-        state['others'][key] = dict(task={**state['task'], 'folder':'Other'}, version='two',
+        state['others'][key] = dict(task={**state['task'], 'folder':'Other-' + 'x'*58}, version='two',
                                     taskName='Other', linked=True, recent=[], schedule=None)
+        await page.set_viewport_size({'width': 390, 'height': 844})
+        await page.goto(url)
+        await settings()
+        await expect(page.get_by_label('切换账号 / 任务')).to_be_visible()
+        assert await page.evaluate('document.documentElement.scrollWidth === innerWidth')
+        await page.set_viewport_size({'width': 1250, 'height': 900})
         await page.goto(url)
         await accounts()
         remove = page.locator('.account-card').filter(has_text='Other').get_by_role('button',name='删除任务',exact=True)
@@ -164,10 +190,97 @@ async def verify(url):
         download=page.get_by_role('link',name='直接下载安装包',exact=False)
         await expect(download).to_have_attribute('href',download_url)
         release.update(download_url=None,asset_name=None)
-        await button('重新检查更新').click()
+        check_update = button('重新检查更新')
+        await check_update.click()
+        result = page.get_by_role('dialog',name='发现新版本 v9.0.0')
+        await expect(result.get_by_text('当前版本 v1.5.26',exact=False)).to_be_visible()
+        await expect(result.get_by_role('button',name='知道了')).to_be_focused()
+        await result.get_by_role('button',name='知道了').click()
+        await expect(check_update).to_be_focused()
         await expect(download).to_have_count(0)
         await expect(page.get_by_role('link',name='查看 Release 页面')).to_have_attribute('href',release_url)
         assert update_requests[-1] == {'force':True}
+        release.update(latest_version='1.5.24',has_update=False,error=None,
+                       download_url=download_url,asset_name='old.fpk')
+        await check_update.click()
+        result = page.get_by_role('dialog',name='没有可用更新')
+        await expect(result.get_by_text('当前版本 v1.5.26 高于发布版 v1.5.24，无需更新。')).to_be_visible()
+        await result.get_by_role('button',name='知道了').click()
+        await expect(download).to_have_count(0)
+        await expect(page.get_by_text('侧载版升级',exact=False)).to_have_count(0)
+        release.update(latest_version='1.5.26',has_update=False,error=None)
+        await check_update.click()
+        result = page.get_by_role('dialog',name='已是最新版本')
+        await expect(result.get_by_text('当前版本 v1.5.26。无需更新。')).to_be_visible()
+        await page.keyboard.press('Escape')
+        await expect(check_update).to_be_focused()
+        await page.set_viewport_size({'width': 390, 'height': 844})
+        release.update(latest_version='',has_update=False,error='无法连接 GitHub，请检查 NAS 网络。')
+        await check_update.click()
+        result = page.get_by_role('dialog',name='检查更新失败')
+        await expect(result.get_by_text('无法连接 GitHub，请检查 NAS 网络。')).to_be_visible()
+        bounds = await result.bounding_box()
+        assert bounds and bounds['x'] >= 0 and bounds['x'] + bounds['width'] <= 390
+        if snapshots := os.environ.get('PJ_LAYOUT_SCREENSHOTS'):
+            await page.screenshot(path=Path(snapshots)/'390-update-check-failed.png')
+        await result.get_by_role('button',name='知道了').click()
+        release = None
+        await check_update.click()
+        await expect(result.get_by_text('未能获取版本信息，请稍后重试。')).to_be_visible()
+        await result.get_by_role('button',name='知道了').click()
+
+        startup_result = dict(current_version='1.5.26',latest_version='9.0.0',has_update=True)
+        for scenario in ('latest','failure','leave'):
+            startup_gate = asyncio.Event()
+            manual_gate = asyncio.Event() if scenario == 'leave' else None
+            release = dict(current_version='1.5.26',latest_version='1.5.26',has_update=False)
+            if scenario == 'failure':
+                release.update(latest_version='',error='手动检查网络失败')
+            async with page.expect_request(lambda r: '/api/update-check' in r.url and not r.post_data_json['force']):
+                await page.reload()
+            await button('系统设置').click()
+            await update_tab.click()
+            async with page.expect_request(lambda r: '/api/update-check' in r.url and r.post_data_json['force']):
+                await check_update.click()
+            if scenario == 'leave':
+                await button('概览').click()
+                async with page.expect_response(lambda r: '/api/update-check' in r.url and r.request.post_data_json['force']):
+                    manual_gate.set()
+            else:
+                result = page.get_by_role('dialog',name='检查更新失败' if scenario=='failure' else '已是最新版本')
+                await result.get_by_role('button',name='知道了').click()
+            async with page.expect_event('requestfinished', lambda r: '/api/update-check' in r.url and not r.post_data_json['force']):
+                startup_gate.set()
+            await button('系统设置').click()
+            await update_tab.click()
+            await expect(page.get_by_text('检查失败' if scenario=='failure' else '已是最新版本',exact=True)).to_be_visible()
+            await expect(page.get_by_role('dialog')).to_have_count(0)
+
+        await update_tab.focus()
+        await page.keyboard.press('Home')
+        tabs = page.get_by_role('tablist',name='系统设置分类')
+        storage_tab = tabs.get_by_role('tab',name='存储与清理')
+        await expect(storage_tab).to_be_focused()
+        await expect(storage_tab).to_have_attribute('aria-selected','true')
+        await expect(page.get_by_role('tabpanel',name='存储与清理').get_by_role('heading',name='试备份目录')).to_be_visible()
+        await expect(page.get_by_role('heading',name='正式照片清理')).to_have_count(0)
+        await page.keyboard.press('ArrowRight')
+        await expect(tabs.get_by_role('tab',name='邮件通知')).to_have_attribute('aria-selected','true')
+        disclosure = page.get_by_role('button',name='配置 SMTP 邮件通知',exact=False)
+        await expect(disclosure).to_have_attribute('aria-expanded','false')
+        await disclosure.click()
+        await expect(page.get_by_label('SMTP 服务器')).to_be_visible()
+        await expect(page.get_by_text('迁移旧邮件设置',exact=True)).to_have_count(0)
+        assert await page.evaluate('document.documentElement.scrollWidth === innerWidth')
+        await disclosure.click()
+        await expect(page.get_by_label('SMTP 服务器')).to_have_count(0)
+        smtp.update(host='smtp.example.invalid',enabled=True)
+        await storage_tab.click()
+        await tabs.get_by_role('tab', name='邮件通知').click()
+        await expect(disclosure).to_have_attribute('aria-expanded','false')
+        await expect(page.get_by_label('SMTP 服务器')).to_have_count(0)
+        await disclosure.click()
+        await expect(page.get_by_label('SMTP 服务器')).to_have_value('smtp.example.invalid')
         await browser.close()
 
 

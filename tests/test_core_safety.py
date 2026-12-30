@@ -9,6 +9,8 @@ import time
 import unittest
 import urllib.error
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -419,6 +421,39 @@ class TestSummaryScheduleAndUpdateCheck(unittest.TestCase):
             res = uc.check_latest_release('1.2.4', force=True)
         self.assertFalse(res['has_update'])
         self.assertIn('403', res['error'])
+
+    def test_update_check_does_not_treat_invalid_version_as_up_to_date(self):
+        for tag in (None, 'unknown'):
+            with self.subTest(tag=tag), patch.object(uc, '_open_url', side_effect=[
+                io.BytesIO(json.dumps({'tag_name': tag}).encode()), OSError('timed out'),
+            ]):
+                res = uc.check_latest_release('1.2.4', force=True)
+            self.assertEqual(res['latest_version'], '')
+            self.assertIn('格式异常', res['error'])
+
+    def test_older_release_check_cannot_overwrite_newer_cache(self):
+        started, resume = Event(), Event()
+
+        def slow_response(*args, **kwargs):
+            if not started.is_set():
+                started.set()
+                if not resume.wait(5):
+                    raise AssertionError('manual check never completed')
+                tag = 'v7.0.1'
+            else:
+                tag = 'v7.0.0'
+            return io.BytesIO(json.dumps({'tag_name': tag}).encode())
+
+        with patch.object(uc, '_open_url', side_effect=slow_response) as fetch, ThreadPoolExecutor(1) as executor:
+            old = executor.submit(uc.check_latest_release,'7.0.0')
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertFalse(uc.check_latest_release('7.0.0',force=True)['has_update'])
+            finally:
+                resume.set()
+            self.assertTrue(old.result(5)['has_update'])
+            self.assertEqual(uc.check_latest_release('7.0.0')['latest_version'],'7.0.0')
+            self.assertEqual(fetch.call_count,2)
 
     def test_smtp_docs_match_0400_requirement(self):
         root = Path(__file__).resolve().parents[1]
@@ -1243,6 +1278,28 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
         job = Job('backup', 'user@example.com', 'primary', 'com')
         with self.assertRaises(BlockingIOError):
             ev.start(job, acct, claim=claim)
+
+    def test_active_backup_and_history_share_schedule_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task = cfg.Task.parse(dict(email='schedule@example.invalid',folder='Photos',region='com',videos=True))
+            runner = Runner(root,_make_volume(root),lambda *args:None)
+            try:
+                claim = 'reserved:' + 'b' * 32
+                for scheduled in (False,True):
+                    if scheduled:
+                        runner.db.execute("""INSERT INTO schedule_state(task_id,account_id,version,due,claim,claimed_at)
+                            VALUES('primary',?,'v1','100',?,100)""",(task.identity,claim))
+                    with patch('app.runner.threading.Thread'):
+                        key = runner.start_scheduled(task,claim) if scheduled else runner.start(task,'backup')
+                    active = runner.status()
+                    self.assertEqual((active['id'],active['scheduled']),(key,scheduled))
+                    with runner.lock:
+                        runner._settle(task,runner.current,'completed',None)
+                    recent = runner.recent('primary',task.identity)[0]
+                    self.assertEqual((recent['id'],recent['scheduled']),(key,scheduled))
+            finally:
+                runner.close()
 
     def test_autodelete_manifest_reset_existing_handles_corrupt_and_rejects_symlink(self):
         manifest_src = (

@@ -1,6 +1,7 @@
 """M1 single active operation. Only the current challenge lives in memory."""
 from contextlib import ExitStack
 import json
+import logging
 import os
 import re
 import secrets
@@ -221,11 +222,12 @@ class EngineDeadline(Stop):
 
 
 class Job:
-    def __init__(self, action, account, task_id=None, region=None):
+    def __init__(self, action, account, task_id=None, region=None, *, scheduled=False):
         self.task_id,self.region = task_id,region
         self.account = account
         self.id = secrets.token_hex(12)
         self.action = action
+        self.scheduled = scheduled
         self.stage = 'running'
         self.started = int(time.time())
         self.cv = threading.Condition()
@@ -374,42 +376,52 @@ class Runner:
             except sqlite3.Error:
                 pass
 
-    def get_run_logs(self, run_id, *, category=None, after=0, limit=200):
+    def get_run_logs(self, run_id, *, category=None, after=0, limit=200, before=None):
         with self.lock:
-            return self.run_logs.read(run_id, category=category, after=after, limit=limit)
+            return self.run_logs.read(run_id, category=category, after=after, limit=limit, before=before)
 
-    def clear_run_logs(self, run_id=None):
-        with self.lock:
+    def _clear_run_data(self, run_id=None, *, archive_conflicts=False):
+        with self.lock, self.db, self.logs_db:
             if self.current and (run_id is None or self.current.id == run_id):
                 raise BlockingIOError
-            if run_id is not None:
-                logs_deleted = self.run_logs.delete_run(run_id)
-                events_deleted = self.log.clear(run_id)
-            else:
-                logs_deleted = self.run_logs.clear()
-                events_deleted = self.log.clear()
-            backup_conflicts.clear_history(self.db,run=run_id)
-            return {'cleared': logs_deleted, 'events_cleared': events_deleted}
+            self.db.execute('BEGIN IMMEDIATE')
+            protected = self.log._protected_run_ids()
+            if run_id in protected:
+                raise BlockingIOError
+            self.logs_db.execute('BEGIN IMMEDIATE')
+            events_deleted = self.log.clear(run_id)
+            logs_deleted = (self.run_logs.delete_run(run_id) if run_id is not None
+                            else self.run_logs.clear(exclude=protected))
+            if archive_conflicts:
+                backup_conflicts.clear_history(self.db,run=run_id,exclude=protected)
+            return logs_deleted, events_deleted, len(protected) if run_id is None else 0
+
+    def clear_run_logs(self, run_id=None):
+        logs, events, skipped = self._clear_run_data(run_id, archive_conflicts=True)
+        return {'cleared': logs, 'events_cleared': events, 'protected_runs': skipped}
 
     def clear_events(self):
-        with self.lock:
-            if self.current:
-                raise BlockingIOError
-            events_deleted = self.log.clear()
-            logs_deleted = self.run_logs.clear()
-            return {'cleared': events_deleted, 'logs_cleared': logs_deleted}
+        logs, events, _ = self._clear_run_data()
+        return {'cleared': events, 'logs_cleared': logs}
 
     def prune_logs(self, *, max_age_days=None):
         with self.lock:
             days = load_retention(self.state)['log_retention_days'] if max_age_days is None else max_age_days
-            active_id = self.current.id if self.current else None
-            try:
-                logs_deleted = self.run_logs.prune_old(max_age_days=days, exclude_run_id=active_id)
-                backup_conflicts.prune_history(self.db, days, active_run=active_id)
-                events_deleted = self.log.prune_old(max_age_days=days)
-                return {'logs_deleted': logs_deleted, 'events_deleted': events_deleted}
-            except sqlite3.Error:
-                return {'logs_deleted': 0, 'events_deleted': 0}
+            protected = self.log._protected_run_ids()
+            if self.current:
+                protected.add(self.current.id)
+            result = dict(logs_deleted=0, conflicts_deleted=0, events_deleted=0, cleanup_failed=[])
+            for key, prune in (
+                ('logs', lambda: self.run_logs.prune_old(max_age_days=days, exclude=protected)),
+                ('conflicts', lambda: backup_conflicts.prune_history(self.db, days, exclude=protected)),
+                ('events', lambda: self.log.prune_old(max_age_days=days)),
+            ):
+                try:
+                    result[key+'_deleted'] = prune()
+                except sqlite3.Error:
+                    logging.getLogger(__name__).exception('Failed to prune %s', key)
+                    result['cleanup_failed'].append(key)
+            return result
 
     def iter_run_logs_export(self, run_id, fmt='text'):
         with self.lock:
@@ -458,7 +470,7 @@ class Runner:
             if self.current:
                 return dict(id=self.current.id, action=self.current.action, stage=self.current.stage,
                             cancelling=self.current.cancelled, started=self.current.started,
-                            task_id=self.current.task_id,
+                            task_id=self.current.task_id, scheduled=self.current.scheduled,
                             account=self.current.account, region=self.current.region, progress=None)
             return next(iter(self.history()), {})
 
@@ -510,7 +522,7 @@ class Runner:
                 raise OSError("run ledger unavailable")
             if self.current:
                 raise BlockingIOError
-            job = Job(action, task.email, task_id, task.region)
+            job = Job(action, task.email, task_id, task.region, scheduled=claim is not None)
             try:
                 self.log.start(job, task.identity, claim=claim)
             except sqlite3.Error:
@@ -692,12 +704,9 @@ class Runner:
                 self.record_log(job, detail, level='info' if nonfailure else 'error',
                                 category='system' if nonfailure else 'error')
                 try:
-                    days = load_retention(self.state)['log_retention_days']
-                    self.run_logs.prune_old(max_age_days=days)
-                    backup_conflicts.prune_history(self.db, days, active_run=job.id)
-                    self.log.prune_old(max_age_days=days)
+                    self.prune_logs()
                 except sqlite3.Error:
-                    pass
+                    logging.getLogger(__name__).exception('Failed to read protected runs')
                 self._settle(task,job,status,fault)
 
     def _settle(self,task,job,status,fault):

@@ -2,22 +2,52 @@
 import json
 import re
 import time
-from typing import NamedTuple
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import NamedTuple, TypedDict
 
 CATEGORIES = frozenset({'download', 'skip', 'delete', 'auth', 'error', 'system'})
 LEVELS = frozenset({'info', 'warn', 'error'})
 
 MAX_LOGS_PER_RUN = 500
 MAX_BYTES_PER_RUN = 131072
-# Managed cleanup runs after download/skip output. Keep part of the same
-# per-run budget for its late evidence, including on a very large library.
+# Partition the bounded budget so routine file activity cannot use up the
+# space for later cleanup, errors or terminal results.
 CLEANUP_LOGS_PER_RUN = 100
 CLEANUP_BYTES_PER_RUN = 32768
+DIAGNOSTIC_LOGS_PER_RUN = 90
+DIAGNOSTIC_BYTES_PER_RUN = 24576
+MEDIA_LOGS_PER_RUN = 23
+MEDIA_BYTES_PER_RUN = 8192
+MEDIA_ROWS_PER_STATUS = 4
+RESULT_LOGS_PER_RUN = 10
+RESULT_BYTES_PER_RUN = 4096
 _TRUNCATED = '日志已达到单次运行上限，后续明细已截断'
 _CLEANUP_TRUNCATED = '清理日志已达到单次运行上限，后续明细已截断'
+_DIAGNOSTIC_TRUNCATED = '错误日志已达到单次运行上限，后续明细已截断'
+_MEDIA_TRUNCATED = '媒体响应日志已达到单次运行或单个状态码上限，部分明细未保留'
+_RESULT_TRUNCATED = '运行结果日志已达到单次运行上限，后续明细已截断'
+_HISTORY_PRUNED = '部分历史明细已按留存策略清理，以下仅包含仍留存的日志。'
+_MARKERS = (_TRUNCATED, _CLEANUP_TRUNCATED, _DIAGNOSTIC_TRUNCATED, _MEDIA_TRUNCATED, _RESULT_TRUNCATED)
 MAX_LINE_LEN = 400
 RETAIN_RUNS = 100
 MAX_TOTAL_ROWS = 10000
+
+# Keep observed process and task outcomes even in a noisy run. This key
+# uses the same persisted fields for existing databases and new runs.
+_RESULT_PREFIXES = ('引擎步骤完成（action=', '引擎异常退出（action=', '任务结束：status=')
+_BUCKET_LIMITS = {
+    'cleanup': (CLEANUP_LOGS_PER_RUN, CLEANUP_BYTES_PER_RUN, 'delete', _CLEANUP_TRUNCATED),
+    # Pay for the extra truncation marker out of the error budget as well.
+    'diagnostic': (DIAGNOSTIC_LOGS_PER_RUN - MEDIA_LOGS_PER_RUN - 1,
+                   DIAGNOSTIC_BYTES_PER_RUN - MEDIA_BYTES_PER_RUN - len(_MEDIA_TRUNCATED.encode()),
+                   'error', _DIAGNOSTIC_TRUNCATED),
+    'media': (MEDIA_LOGS_PER_RUN, MEDIA_BYTES_PER_RUN, 'error', _MEDIA_TRUNCATED),
+    'result': (RESULT_LOGS_PER_RUN, RESULT_BYTES_PER_RUN, 'system', _RESULT_TRUNCATED),
+    'ordinary': (MAX_LOGS_PER_RUN - CLEANUP_LOGS_PER_RUN - DIAGNOSTIC_LOGS_PER_RUN - RESULT_LOGS_PER_RUN,
+                 MAX_BYTES_PER_RUN - CLEANUP_BYTES_PER_RUN - DIAGNOSTIC_BYTES_PER_RUN - RESULT_BYTES_PER_RUN,
+                 'system', _TRUNCATED),
+}
 
 _ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 _CTRL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
@@ -74,6 +104,52 @@ _DOWNLOAD_TOTAL = re.compile(
 )
 _REBUILD_PROGRESS = re.compile(r'^Baseline rebuild progress:\s*(\d+)/(\d+)\s*\(bound\s+(\d+)\)')
 _EARLY_STOP = re.compile(r'^Found \d+ consecutive previously downloaded photos\. Exiting')
+_MEDIA_HTTP = re.compile(
+    r'(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d +)?WARNING +'
+    r'Media download response: HTTP ([45][0-9]{2}); '
+    r'component=(asset-(?:original|adjusted|alternative|medium|thumb)|live-(?:original|adjusted|medium|small)); '
+    r'file=(.+)'
+)
+
+
+class MediaHttp(TypedDict):
+    status: int
+    kind: str
+    version: str
+    file: str
+
+
+def parse_media_http(message: str, category: str) -> MediaHttp | None:
+    """Extract only the observed-status event emitted by the download engine."""
+    match = _MEDIA_HTTP.fullmatch(message) if category == 'error' else None
+    if match is None:
+        return None
+    status, component, file = match.groups()
+    kind, version = component.split('-', 1)
+    return {'status': int(status), 'kind': kind, 'version': version, 'file': file}
+
+
+def _bucket(message: str, category: str, media: MediaHttp | None) -> str:
+    if category == 'delete':
+        return 'cleanup'
+    if message.startswith(_RESULT_PREFIXES) or message == _RESULT_TRUNCATED:
+        return 'result'
+    if category == 'error':
+        return 'media' if media is not None or message == _MEDIA_TRUNCATED else 'diagnostic'
+    return 'ordinary'
+
+
+@dataclass
+class _Budget:
+    count: int = 0
+    total_bytes: int = 0
+    marked: bool = False
+
+
+@dataclass
+class _RunBudgets:
+    buckets: dict[str, _Budget] = field(default_factory=dict)
+    media_by_status: Counter[int] = field(default_factory=Counter)
 
 
 class LogEvent(NamedTuple):
@@ -165,8 +241,27 @@ class RunLogStore:
             );
             CREATE INDEX IF NOT EXISTS run_logs_run ON run_logs(run_id, seq);
             CREATE INDEX IF NOT EXISTS run_logs_at ON run_logs(at);
+            CREATE TABLE IF NOT EXISTS run_logs_pruned (run_id TEXT PRIMARY KEY);
         """)
-        self._counts: dict[str, dict[bool, tuple[int, int, bool]]] = {}
+        self._budgets: dict[str, _RunBudgets] = {}
+
+    def _load_budgets(self, run_id: str) -> _RunBudgets:
+        state = _RunBudgets()
+        for message, category in self.db.execute(
+            'SELECT message, category FROM run_logs WHERE run_id=?', (run_id,),
+        ):
+            media = parse_media_http(message, category)
+            bucket = _bucket(message, category, media)
+            budget = state.buckets.setdefault(bucket, _Budget())
+            if message == _BUCKET_LIMITS[bucket][3]:
+                budget.marked = True
+            else:
+                budget.count += 1
+                budget.total_bytes += len(message.encode('utf-8'))
+            if media is not None:
+                state.media_by_status[media['status']] += 1
+        self._budgets[run_id] = state
+        return state
 
     def append(self, run_id: str, message: str, *, level: str | None = None,
                category: str | None = None, email: str | None = None, at: int | None = None,
@@ -177,36 +272,33 @@ class RunLogStore:
         event = event or parse_log_event(clean)
         lvl = level if level in LEVELS else event.level
         cat = category if category in CATEGORIES else event.category
-        cleanup = cat == 'delete'
-        buckets = self._counts.setdefault(run_id, {})
-        state = buckets.get(cleanup)
-        marker = _CLEANUP_TRUNCATED if cleanup else _TRUNCATED
-        if state is None:
-            row = self.db.execute(
-                """SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(message AS BLOB))),0), MAX(message=?)
-                   FROM run_logs WHERE run_id=? AND (category='delete')=?""",
-                (marker,run_id,cleanup),
-            ).fetchone()
-            state = buckets[cleanup] = (int(row[0]),int(row[1]),bool(row[2]))
-        count, total_bytes, truncated = state
-        if truncated:
+        media = parse_media_http(clean, cat)
+        bucket = _bucket(clean, cat, media)
+        row_limit, byte_limit, marker_category, marker = _BUCKET_LIMITS[bucket]
+        state = self._budgets.get(run_id) or self._load_budgets(run_id)
+        budget = state.buckets.setdefault(bucket, _Budget())
+        if budget.marked and bucket != 'media':
             return False
         msg_bytes = len(clean.encode('utf-8'))
         ts = int(time.time()) if at is None else int(at)
-        row_limit = CLEANUP_LOGS_PER_RUN if cleanup else MAX_LOGS_PER_RUN - CLEANUP_LOGS_PER_RUN
-        byte_limit = CLEANUP_BYTES_PER_RUN if cleanup else MAX_BYTES_PER_RUN - CLEANUP_BYTES_PER_RUN
-        if count >= row_limit or total_bytes + msg_bytes > byte_limit:
-            self.db.execute(
-                'INSERT INTO run_logs(run_id, at, level, category, message) VALUES(?,?,?,?,?)',
-                (run_id, ts, 'warn', 'delete' if cleanup else 'system', marker),
-            )
-            buckets[cleanup] = (count + 1, total_bytes, True)
+        status = media['status'] if media is not None else None
+        if (budget.count >= row_limit or budget.total_bytes + msg_bytes > byte_limit
+                or status is not None and state.media_by_status[status] >= MEDIA_ROWS_PER_STATUS):
+            if not budget.marked:
+                self.db.execute(
+                    'INSERT INTO run_logs(run_id, at, level, category, message) VALUES(?,?,?,?,?)',
+                    (run_id, ts, 'warn', marker_category, marker),
+                )
+                budget.marked = True
             return False
         self.db.execute(
             'INSERT INTO run_logs(run_id, at, level, category, message) VALUES(?,?,?,?,?)',
             (run_id, ts, lvl, cat, clean),
         )
-        buckets[cleanup] = (count + 1, total_bytes + msg_bytes, False)
+        budget.count += 1
+        budget.total_bytes += msg_bytes
+        if status is not None:
+            state.media_by_status[status] += 1
         return True
 
     def prune_old(
@@ -215,47 +307,46 @@ class RunLogStore:
         max_rows: int = MAX_TOTAL_ROWS,
         max_age_days: int | None = None,
         exclude_run_id: str | None = None,
+        exclude=(),
     ) -> int:
+        protected = set(exclude)
+        if exclude_run_id is not None:
+            protected.add(exclude_run_id)
+        exclusions = json.dumps(list(protected))
+        outside = 'run_id NOT IN (SELECT value FROM json_each(?))'
         deleted = 0
         self.db.execute('BEGIN IMMEDIATE')
         try:
             if max_age_days is not None:
                 cutoff = int(time.time()) - int(max_age_days) * 86400
-                if exclude_run_id:
-                    cur = self.db.execute(
-                        'DELETE FROM run_logs WHERE at < ? AND run_id != ?',
-                        (cutoff, exclude_run_id),
-                    )
-                else:
-                    cur = self.db.execute('DELETE FROM run_logs WHERE at < ?', (cutoff,))
+                args = (cutoff, exclusions)
+                where = ' WHERE at < ? AND '+outside
+                self.db.execute('INSERT OR IGNORE INTO run_logs_pruned SELECT DISTINCT run_id FROM run_logs'+where,args)
+                cur = self.db.execute('DELETE FROM run_logs'+where,args)
                 deleted += int(cur.rowcount or 0)
                 if cur.rowcount:
-                    self._counts.clear()
+                    self._budgets.clear()
             rows = self.db.execute(
                 'SELECT run_id FROM run_logs GROUP BY run_id ORDER BY MAX(seq) DESC LIMIT -1 OFFSET ?',
                 (keep_runs,),
             ).fetchall()
             for (old_id,) in rows:
-                if exclude_run_id and old_id == exclude_run_id:
+                if old_id in protected:
                     continue
                 cur = self.db.execute('DELETE FROM run_logs WHERE run_id=?', (old_id,))
                 deleted += int(cur.rowcount or 0)
-                self._counts.pop(old_id, None)
+                self._budgets.pop(old_id, None)
             total = int(self.db.execute('SELECT COUNT(*) FROM run_logs').fetchone()[0])
             if total > max_rows:
                 excess = total - max_rows
-                if exclude_run_id:
-                    cur = self.db.execute(
-                        'DELETE FROM run_logs WHERE seq IN (SELECT seq FROM run_logs WHERE run_id != ? ORDER BY seq ASC LIMIT ?)',
-                        (exclude_run_id, excess),
-                    )
-                else:
-                    cur = self.db.execute(
-                        'DELETE FROM run_logs WHERE seq IN (SELECT seq FROM run_logs ORDER BY seq ASC LIMIT ?)',
-                        (excess,),
-                    )
+                args = (exclusions, excess)
+                where = ' WHERE seq IN (SELECT seq FROM run_logs WHERE '+outside+' ORDER BY seq LIMIT ?)'
+                self.db.execute('INSERT OR IGNORE INTO run_logs_pruned SELECT DISTINCT run_id FROM run_logs'+where,args)
+                cur = self.db.execute('DELETE FROM run_logs'+where,args)
                 deleted += int(cur.rowcount or 0)
-                self._counts.clear()
+                self._budgets.clear()
+            self.db.execute('DELETE FROM run_logs_pruned WHERE NOT EXISTS (SELECT 1 FROM run_logs '
+                            'WHERE run_logs.run_id=run_logs_pruned.run_id)')
             self.db.execute('COMMIT')
             return deleted
         except Exception:
@@ -264,21 +355,31 @@ class RunLogStore:
 
     def delete_run(self, run_id: str) -> int:
         cur = self.db.execute('DELETE FROM run_logs WHERE run_id=?', (run_id,))
-        self._counts.pop(run_id, None)
+        self.db.execute('DELETE FROM run_logs_pruned WHERE run_id=?', (run_id,))
+        self._budgets.pop(run_id, None)
         return int(cur.rowcount or 0)
 
-    def clear(self) -> int:
-        cur = self.db.execute('DELETE FROM run_logs')
-        self._counts.clear()
+    def clear(self, *, exclude=()) -> int:
+        where = ' WHERE run_id NOT IN (SELECT value FROM json_each(?))' if exclude else ''
+        args = (json.dumps(list(exclude)),) if exclude else ()
+        cur = self.db.execute('DELETE FROM run_logs'+where,args)
+        self.db.execute('DELETE FROM run_logs_pruned'+where,args)
+        self._budgets.clear()
         return int(cur.rowcount or 0)
 
-    def read(self, run_id: str, *, category: str | None = None, after: int = 0, limit: int = 200) -> dict:
+    def read(self, run_id: str, *, category: str | None = None, after: int = 0,
+             limit: int = 200, before: int | None = None) -> dict:
         if category is not None and category not in CATEGORIES:
             raise ValueError('invalid log category')
-        if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 200:
+        if (type(after) is not int or not 0 <= after < 2**63
+                or type(limit) is not int or not 1 <= limit <= 200
+                or before is not None and (type(before) is not int or not 0 < before < 2**63 or after != 0)):
             raise ValueError('invalid log cursor')
         sql = 'SELECT seq, run_id, at, level, category, message FROM run_logs WHERE run_id=? AND seq>?'
         args: list[object] = [run_id, after]
+        if before is not None:
+            sql += ' AND seq<?'
+            args.append(before)
         if category is not None:
             sql += ' AND category=?'
             args.append(category)
@@ -291,28 +392,42 @@ class RunLogStore:
             sql += ' ORDER BY seq ASC LIMIT ?'
             args.append(limit)
             rows = [dict(row) for row in self.db.execute(sql, args)]
+        for row in rows:
+            if media := parse_media_http(row['message'], row['category']):
+                row['media_http'] = media
         counts = {k: 0 for k in ('download', 'skip', 'delete', 'auth', 'error', 'system')}
-        truncated = False
+        history_pruned = self.history_pruned(run_id)
+        truncated = history_pruned
         for cat, cnt in self.db.execute(
             'SELECT category, COUNT(*) FROM run_logs WHERE run_id=? GROUP BY category', (run_id,)
         ):
             if cat in counts:
                 counts[cat] = int(cnt)
         if self.db.execute(
-            'SELECT 1 FROM run_logs WHERE run_id=? AND message IN (?,?) LIMIT 1',
-            (run_id,_TRUNCATED,_CLEANUP_TRUNCATED),
+            'SELECT 1 FROM run_logs WHERE run_id=? AND message IN (?,?,?,?,?) LIMIT 1',
+            (run_id, *_MARKERS),
         ).fetchone():
             truncated = True
         return {
             'rows': rows,
             'cursor': rows[-1]['seq'] if rows else after,
             'truncated': truncated,
+            'history_pruned': history_pruned,
             'counts': counts,
         }
+
+    def history_pruned(self, run_id):
+        return self.db.execute('SELECT 1 FROM run_logs_pruned WHERE run_id=?',(run_id,)).fetchone() is not None
 
     def iter_export(self, run_id: str, fmt: str = 'text'):
         if fmt not in ('text', 'jsonl'):
             raise ValueError('invalid export format')
+        if self.history_pruned(run_id):
+            if fmt == 'jsonl':
+                yield json.dumps(dict(type='retention_notice', run_id=run_id, message=_HISTORY_PRUNED),
+                                 ensure_ascii=False) + '\n'
+            else:
+                yield '[留存提示] '+_HISTORY_PRUNED+'\n'
         after = 0
         while True:
             rows = [dict(r) for r in self.db.execute(

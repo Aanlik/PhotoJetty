@@ -66,23 +66,6 @@ class MailConfig(BaseModel):
         return cfg
 
 
-LEGACY_MAIL = {
-    'smtp_host':'host', 'smtp_port':'port', 'smtp_username':'username',
-    'notification_email':'recipient', 'notification_email_from':'sender',
-}
-
-
-def preview_mail(fields):
-    if (not isinstance(fields,dict) or not fields.keys() & LEGACY_MAIL.keys()
-            or fields.keys() - LEGACY_MAIL.keys() - {'smtp_no_tls'}
-            or type(fields.get('smtp_no_tls', False)) is not bool):
-        raise Invalid
-    # Never inherit activation, subscriptions or credentials from either source.
-    cfg = MailConfig.parse({target:fields[key] for key,target in LEGACY_MAIL.items() if key in fields})
-    return dict(settings=cfg.model_dump(exclude={'credential_ref'}),
-                tls_warning=fields.get('smtp_no_tls', False))
-
-
 FIELDS = {
     'smtp-save': {'settings'}, 'smtp-review': set(), 'smtp-password': {'password'},
     'smtp-cancel': {'nonce'}, 'smtp-replace': {'password','confirmed','nonce'}, 'smtp-test': set(),
@@ -159,8 +142,6 @@ class SMTPSettings:
     def handle(self, op, data, token):
         if not isinstance(data,dict):
             raise ValueError
-        if op == 'smtp-preview' and set(data) == {'fields'}:
-            return preview_mail(data['fields'])
         if op == 'smtp-read' and not data:
             return self.refresh()
         fields = FIELDS.get(op)

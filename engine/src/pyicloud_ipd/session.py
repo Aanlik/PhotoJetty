@@ -99,7 +99,7 @@ class PyiCloudSession(Session):
         if not response.ok and (
             content_type not in json_mimetypes or response.status_code in [421, 450, 500]
         ):
-            self._raise_error(str(response.status_code), response.reason)
+            self._raise_error(str(response.status_code), response.reason, http_status=response.status_code)
 
         if content_type not in json_mimetypes:
             if self.service.session_data.get("apple_rscd") == "401":
@@ -125,7 +125,10 @@ class PyiCloudSession(Session):
                     detail = {}
                 code = detail.get("code") or data.get("errorCode") or data.get("serverErrorCode")
                 reason = detail.get("message") or data.get("errorMessage") or data.get("reason")
-                self._raise_error(str(code or "Unknown"), str(reason or "Unknown reason"))
+                self._raise_error(
+                    str(code or "Unknown"), str(reason or "Unknown reason"),
+                    http_status=None if response.ok else response.status_code,
+                )
             elif not data.get("success"):
                 reason = data.get("errorMessage")
                 reason = reason or data.get("reason")
@@ -142,11 +145,11 @@ class PyiCloudSession(Session):
                     code = data.get("error")
 
                 if reason:
-                    self._raise_error(code or "Unknown", reason)
+                    self._raise_error(code or "Unknown", reason, http_status=None if response.ok else response.status_code)
 
         return response
 
-    def _raise_error(self, code: str, reason: str) -> NoReturn:
+    def _raise_error(self, code: str, reason: str, *, http_status: int | None = None) -> NoReturn:
         if self.service.requires_2sa and reason == "Missing X-APPLE-WEBAUTH-TOKEN cookie":
             raise PyiCloud2SARequiredException(self.service.user["accountName"])
         if code in ("ZONE_NOT_FOUND", "AUTHENTICATION_FAILED"):
@@ -154,7 +157,7 @@ class PyiCloudSession(Session):
                 "Apple iCloud setup is not complete. Please log into https://icloud.com/ to manually "
                 "finish setting up your iCloud service"
             )
-            api_error: Exception = PyiCloudServiceNotActivatedException(reason, code)
+            api_error: Exception = PyiCloudServiceNotActivatedException(reason, code, http_status=http_status)
             LOGGER.error(api_error)
 
             raise (api_error)
@@ -166,6 +169,6 @@ class PyiCloudSession(Session):
         if code in ["421", "450", "500"]:
             reason = "Authentication required for Account."
 
-        api_error = PyiCloudAPIResponseException(reason, code)
+        api_error = PyiCloudAPIResponseException(reason, code, http_status=http_status)
         LOGGER.error(api_error)
         raise api_error

@@ -93,8 +93,11 @@ class Inventory:
             return  # candidate() already persisted this observation before any decision
         self.db.execute("""INSERT INTO backup_conflict(task,account,destination,observation,last_run)
                        VALUES(?,?,?,?,?) ON CONFLICT(task,account,destination,observation)
-                       DO UPDATE SET last_run=excluded.last_run,decision=CASE WHEN backup_conflict.decision='verified'
-                       THEN 'open' ELSE backup_conflict.decision END""",
+                       DO UPDATE SET last_run=excluded.last_run,decision=CASE WHEN (backup_conflict.decision='verified' OR (backup_conflict.decision='changed'
+                            AND json_extract(excluded.observation,'$.reason')='transfer'))
+                       THEN 'open' ELSE backup_conflict.decision END,
+                       archived=CASE WHEN (backup_conflict.decision='verified' OR (backup_conflict.decision='changed'
+                            AND json_extract(excluded.observation,'$.reason')='transfer')) THEN 0 ELSE backup_conflict.archived END""",
                        (*self.scope,encode(observation),self.run))
 
     def asset(self, photo):
@@ -139,13 +142,23 @@ class Inventory:
                            WHERE (task,account,destination)=(?,?,?) AND path=? AND resource=?""",
                         (*self.scope, path, old_raw),
                     )
-            self.db.execute("""UPDATE backup_conflict SET decision='verified',keep=0,last_run=?
-                WHERE task=? AND account=? AND destination=? AND json_extract(observation,'$.asset')=?
-                AND json_extract(observation,'$.component')=? AND json_extract(observation,'$.reason')='transfer'
-                AND json_extract(observation,'$.path')=? AND json_extract(observation,'$.version') IS ?
-                AND json_extract(observation,'$.resource') IS ? AND json_extract(observation,'$.zone')=json(?)""",
-                (self.run,*self.scope,resource['asset'],resource['component'],path,resource['version'],
-                 resource['resource'],encode(resource['zone'])))
+            # Successful exact transfers are verified. Older revisions of the same
+            # asset/component are superseded, not evidence of their successful download.
+            if all(resource.get(key) for key in ('asset','component','version','zone')):
+                self.db.execute("""UPDATE backup_conflict
+                    SET decision=CASE WHEN json_extract(observation,'$.version')=? THEN 'verified' ELSE 'changed' END,
+                        keep=0,last_run=CASE WHEN json_extract(observation,'$.version')=? THEN ? ELSE last_run END
+                    WHERE (task,account,destination)=(?,?,?) AND decision='open'
+                    AND json_extract(observation,'$.asset')=?
+                    AND json_extract(observation,'$.component')=? AND json_extract(observation,'$.reason')='transfer'
+                    AND json_extract(observation,'$.zone')=json(?)
+                    AND json_extract(observation,'$.volume')=json(?)
+                    AND ((json_extract(observation,'$.version')=? AND json_extract(observation,'$.path')=?
+                          AND json_extract(observation,'$.resource') IS ?)
+                         OR json_extract(observation,'$.version')<>?)""",
+                    (resource['version'],resource['version'],self.run,*self.scope,resource['asset'],
+                     resource['component'],encode(resource['zone']),encode(resource['volume']),
+                     resource['version'],path,resource['resource'],resource['version']))
 
     def trusted(self, resource, path):
         if not all(resource[k] for k in ('zone','asset','master','resource','expected')):
@@ -292,7 +305,7 @@ class Inventory:
                                 (*self.scope, selected, old_raw),
                             )
                 self.db.execute(
-                    """UPDATE backup_conflict SET decision='verified',keep=0,claim=NULL,last_run=?
+                    """UPDATE backup_conflict SET decision='verified',keep=0,claim=NULL,last_run=?,archived=0
                        WHERE task=? AND account=? AND destination=? AND observation=?
                        AND decision IN ('open','keep','verify','mismatch')""",
                     (self.run, *self.scope, encoded),
@@ -310,6 +323,9 @@ class Inventory:
                 (path,encode(sig),encode(resource),*self.scope)).fetchone()
             if disputed:
                 self.db.execute("""UPDATE backup_conflict SET grouped=-1,archived=0 WHERE grouped=1 AND decision='open'
+                    AND json_extract(observation,'$.path')=?""",(path,))
+                self.db.execute("""UPDATE backup_conflict SET grouped=-1,archived=0
+                    WHERE grouped=0 AND decision='keep' AND archived=1
                     AND json_extract(observation,'$.path')=?""",(path,))
             self.record(resource,path,sig,False)
             self.db.execute("""INSERT INTO backup_conflict(task,account,destination,observation,last_run)
@@ -331,7 +347,8 @@ class Inventory:
                 # Never replay an interrupted repair. If the planned name is absent,
                 # fresh evidence permits a new, explicit choice on a later run.
                 state='interrupted' if os.path.lexists(dest) else 'open'
-                self.db.execute("UPDATE backup_conflict SET decision=? WHERE id=?", (state,key))
+                self.db.execute("""UPDATE backup_conflict SET decision=?,archived=0,blocked_copy=?
+                    WHERE id=?""", (state,str(dest) if state=='interrupted' else None,key))
                 return path,False,obs
             if (excluded_run==self.run or not (
                 (decision=='save' and eligible)
@@ -403,6 +420,10 @@ class Inventory:
                             return path,False,obs
                         if not _publish_no_overwrite(logging.getLogger(__name__), str(temp),dest.name,
                                                      destination_fd=fd):
+                            if os.path.lexists(dest):
+                                state='interrupted'
+                                self.db.execute('UPDATE backup_conflict SET blocked_copy=? WHERE id=? AND claim=?',
+                                                (str(dest),key,self.run))
                             return path,False,obs
                     proof=stamp(dest)
                     if not proof or proof[:4]!=[info.st_dev,info.st_ino,expected,info.st_mtime_ns]:

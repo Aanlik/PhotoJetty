@@ -148,31 +148,26 @@ class EventLog:
         return {r[0] for r in rows if r[0]}
 
     def clear(self, run_id=None):
-        """Remove finished run summaries and events, never touching active/pending-claim runs."""
-        self.db.execute('BEGIN IMMEDIATE')
-        try:
-            protected = self._protected_run_ids()
-            if run_id is not None:
-                if run_id in protected:
-                    self.db.execute('COMMIT')
-                    return 0
-                cur = self.db.execute('DELETE FROM run_events WHERE run_id=?', (run_id,))
-                self.db.execute('DELETE FROM runs WHERE id=?', (run_id,))
-                self.db.execute('COMMIT')
-                return int(cur.rowcount or 0)
-            if protected:
-                marks = ','.join('?' for _ in protected)
-                args = tuple(protected)
-                cur = self.db.execute(f'DELETE FROM run_events WHERE run_id NOT IN ({marks})', args)
-                self.db.execute(f'DELETE FROM runs WHERE id NOT IN ({marks})', args)
-            else:
-                cur = self.db.execute('DELETE FROM run_events')
-                self.db.execute('DELETE FROM runs')
-            self.db.execute('COMMIT')
-            return int(cur.rowcount or 0)
-        except Exception:
-            self.db.execute('ROLLBACK')
-            raise
+        """Remove finished summaries/events, leaving active or unreconciled runs intact."""
+        if self.db.in_transaction:
+            return self._clear(run_id)
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            return self._clear(run_id)
+
+    def _clear(self, run_id):
+        protected = self._protected_run_ids()
+        if run_id is not None:
+            if run_id in protected:
+                return 0
+            where, args = ' WHERE run_id=?', (run_id,)
+        elif protected:
+            where, args = ' WHERE run_id NOT IN (SELECT value FROM json_each(?))', (json.dumps(list(protected)),)
+        else:
+            where, args = '', ()
+        cur = self.db.execute('DELETE FROM run_events'+where, args)
+        self.db.execute('DELETE FROM runs'+where.replace('run_id','id'), args)
+        return int(cur.rowcount or 0)
 
     def prune_old(self, keep_runs=100, max_age_days=None):
         """Keep at most keep_runs finished runs and optionally drop runs older than max_age_days."""

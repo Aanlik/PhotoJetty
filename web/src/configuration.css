@@ -1,0 +1,563 @@
+.configuration-page {
+  --config-gap: 14px;
+  --config-pad: clamp(14px, 2.2cqi, 22px);
+  container-type: inline-size;
+  min-width: 0;
+}
+
+.configuration-page :is(.card, .step-card, .notices, .smtp) {
+  padding: var(--config-pad);
+  min-width: 0;
+}
+
+.configuration-page :is(.card-head, .notice-head, .step-head) > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.configuration-page :is(.hint, small, input, select) {
+  min-width: 0;
+}
+
+.configuration-page code {
+  overflow-wrap: anywhere;
+}
+
+.configuration-page :is(.card-head, .notice-head, .account-card-head, .step-head) svg,
+.configuration-disclosure svg {
+  flex-shrink: 0;
+}
+
+.configuration-page :is(.card-head, .notice-head) h2 {
+  flex-wrap: wrap;
+}
+
+.account-task-switcher {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 12px;
+  max-width: 620px;
+  margin-block-end: 12px;
+  color: var(--ink-secondary);
+}
+
+.account-task-switcher select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+
+.account-workspace .account-index {
+  display: grid;
+  gap: var(--config-gap);
+  padding: 0;
+  background: none;
+  border: 0;
+  box-shadow: none;
+}
+
+.account-index > .card-head {
+  margin: 0;
+  align-items: center;
+}
+
+.account-index > .card-head .hint {
+  margin-bottom: 0;
+}
+
+.account-index .account-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 376px), 1fr));
+  gap: var(--config-gap);
+}
+
+.account-index .account-card {
+  padding: var(--config-pad);
+  gap: 14px;
+}
+
+.account-index .account-card-head {
+  gap: 10px 12px;
+}
+
+.account-index .account-card-title {
+  font-size: 17px;
+}
+
+.account-index .account-card-meta {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+
+.account-index .account-card-path {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.account-index .account-card-path code {
+  padding-inline: 0;
+  background: transparent;
+}
+
+.account-index .account-card-actions {
+  flex-direction: row;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.account-index .account-card-actions > button:first-child {
+  margin-inline-end: auto;
+}
+
+.account-index .account-card-backup-actions {
+  justify-content: flex-end;
+}
+
+.account-workspace .task-editor-layout {
+  grid-template-columns: minmax(0, 1fr) minmax(255px, 30%);
+  gap: var(--config-gap);
+  margin-block-end: var(--config-gap);
+}
+
+.account-workspace .editor-main {
+  gap: var(--config-gap);
+}
+
+.account-workspace .editor-side {
+  position: sticky;
+  top: 18px;
+}
+
+.account-workspace .sticky-card {
+  position: static;
+}
+
+.account-workspace .scope-card {
+  min-width: 0;
+}
+
+.account-workspace .step-head {
+  flex-wrap: wrap;
+}
+
+.account-workspace .step-head > div {
+  flex: 1 1 160px !important;
+}
+
+.account-workspace .step-head > button {
+  margin-inline-start: auto;
+}
+
+.account-workspace .perm-banner {
+  flex-wrap: wrap;
+}
+
+.account-workspace .perm-banner > div {
+  flex: 1 1 150px;
+  min-width: 0;
+}
+
+.account-workspace .advanced-panel > summary,
+.account-workspace .advanced-body {
+  padding-inline: var(--config-pad);
+}
+
+.account-workspace .adv-tabs {
+  flex-wrap: wrap;
+  overflow: visible;
+}
+
+.settings-workspace {
+  display: grid;
+  gap: var(--config-gap);
+}
+
+.configuration-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, max-content));
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.configuration-tabs > button {
+  min-height: 40px;
+  padding-inline: 13px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  background: transparent;
+  color: var(--ink-secondary);
+}
+
+.configuration-tabs > button:hover:not(:disabled),
+.configuration-tabs > button[aria-selected="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.configuration-tab-content,
+.configuration-tab-content > * {
+  min-width: 0;
+}
+
+.configuration-tab-content :is(.card, .notices, .smtp) {
+  margin: 0;
+}
+
+.configuration-storage {
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 1.65fr) minmax(300px, 1fr);
+  gap: var(--config-gap);
+}
+
+.configuration-storage > *,
+.configuration-storage-main > *,
+.configuration-storage-policy > * {
+  min-width: 0;
+}
+
+.configuration-storage-main,
+.configuration-storage-policy {
+  display: grid;
+  gap: var(--config-gap);
+}
+
+.configuration-storage-policy .adv-grid-2 {
+  grid-template-columns: 1fr;
+}
+
+.configuration-storage-policy .adv-grid-2 > label {
+  margin: 0;
+}
+
+.configuration-storage-check .storage-check-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr));
+}
+
+.configuration-storage-check .storage-check-card.ok {
+  border-color: var(--border);
+  background: var(--surface-subtle);
+}
+
+.configuration-storage-check .storage-check-card.bad {
+  background: var(--bad-soft);
+  border-color: #fecaca;
+}
+
+.configuration-storage-check .storage-check-top {
+  flex-wrap: wrap;
+  gap: 4px 7px;
+}
+
+.configuration-storage-check .storage-check-top strong,
+.configuration-storage-check .storage-check-card small {
+  overflow-wrap: anywhere;
+}
+
+.configuration-trial .hint {
+  margin-block-end: 0;
+}
+
+.trial-directory-results {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.trial-directory-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.configuration-trial :is(.trial-select-all, .trial-directory-name) {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+
+.trial-select-all {
+  padding: 9px 12px;
+  background: var(--surface-subtle);
+}
+
+.trial-directory {
+  display: grid;
+  grid-template-columns: minmax(155px, 1fr) minmax(0, 1.5fr);
+  gap: 10px 14px;
+  align-items: center;
+  padding: 10px 12px;
+  border-block-start: 1px solid var(--border);
+}
+
+.trial-directory-meta {
+  display: grid;
+  grid-template-columns: minmax(0, 0.55fr) minmax(0, 0.9fr) minmax(0, 1.35fr);
+  gap: 8px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.trial-directory-meta dt {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.trial-directory-meta dd {
+  margin: 2px 0 0;
+}
+
+.configuration-page :is(.smtp-fields, .smtp-fields > label) {
+  margin-bottom: 0;
+}
+
+.configuration-page .smtp-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-block-end: 14px;
+}
+
+.configuration-page .smtp-fields > label:last-child {
+  grid-column: 1 / -1;
+}
+
+.configuration-page .smtp-settings-form {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-inline-size: 0;
+}
+
+.configuration-page .smtp-events {
+  gap: 8px 14px;
+  margin-block: 8px 0;
+}
+
+.configuration-page .smtp-events > label {
+  margin: 0;
+}
+
+.configuration-disclosure {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  text-align: left;
+  width: 100%;
+  gap: 12px;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  color: var(--ink);
+  background: var(--surface-subtle);
+  white-space: normal;
+}
+
+.configuration-disclosure:hover:not(:disabled) {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--border-strong);
+}
+
+.configuration-disclosure[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.configuration-disclosure strong {
+  display: block;
+  margin-block-end: 2px;
+}
+
+.configuration-page .smtp-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 9px;
+  border-block-start: 1px solid var(--border);
+  margin-block-start: 14px;
+  padding-block-start: 14px;
+}
+
+.configuration-page .notice-lookup > input {
+  min-width: 0;
+}
+
+.configuration-page .notice-line div {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.configuration-page .attempts {
+  overflow-wrap: anywhere;
+}
+
+.configuration-page .attempts button,
+.configuration-page :is(.btn-link, .btn-ghost-link) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.configuration-version-identity {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.configuration-version-identity h2 {
+  margin: 2px 0;
+  font-size: 20px;
+}
+
+.configuration-version-identity .pill {
+  margin-block-start: 4px;
+}
+
+.configuration-version-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 42px;
+  height: 42px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.configuration-version > .hint {
+  margin: 8px 0 0;
+}
+
+.configuration-version .btn-link {
+  text-align: start;
+}
+
+.configuration-version .btn-link svg {
+  flex-shrink: 0;
+}
+
+.configuration-version .btn-link small {
+  color: inherit;
+  font-weight: 400;
+}
+
+.configuration-page .directory-dialog {
+  padding: 0;
+  width: min(calc(100% - 24px), 560px);
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--ink);
+  background: var(--surface);
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.22);
+}
+
+.directory-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.50);
+}
+
+.configuration-page .directory-dialog .dir-picker {
+  border: 0;
+  width: 100% !important;
+  padding: 16px;
+  box-shadow: none;
+}
+
+.directory-dialog .root-tabs {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+}
+
+.directory-dialog :is(.dir-row, .dir-row-main) {
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  flex-wrap: wrap;
+}
+
+.directory-dialog .dir-row-main svg {
+  flex-shrink: 0;
+}
+
+.directory-dialog .dir-create > input {
+  width: 100%;
+}
+
+@container (max-width: 800px) {
+  .account-workspace .task-editor-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .account-workspace .editor-side {
+    position: static;
+  }
+}
+
+@container (max-width: 730px) {
+  .configuration-storage {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .configuration-storage-policy .adv-grid-2 {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr));
+  }
+}
+
+@container (max-width: 485px) {
+  .configuration-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .configuration-tabs > button {
+    justify-content: flex-start;
+    padding-inline: 9px;
+  }
+
+  .configuration-page .smtp-fields,
+  .configuration-page .trial-directory {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .trial-directory-meta {
+    margin-inline-start: 24px;
+  }
+}
+
+@container (max-width: 430px) {
+  .account-index .account-card-head {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .account-index .account-card-head > button {
+    grid-column: 2;
+    justify-self: start;
+  }
+
+  .account-index .account-card-meta {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .account-index .account-card-backup-actions {
+    justify-content: flex-start;
+    width: 100%;
+    order: -1;
+  }
+
+  .account-index .account-card-actions > button:first-child {
+    margin-top: 2px;
+  }
+
+  .directory-dialog .dir-create {
+    flex-direction: column;
+  }
+}
+
+@media (max-width: 520px) {
+  .account-task-switcher {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

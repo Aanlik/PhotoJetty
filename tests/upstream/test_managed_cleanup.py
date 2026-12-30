@@ -20,7 +20,7 @@ def backup(tmp_path,monkeypatch,media_writer):
     monkeypatch.setattr('icloudpd.photojetty_inventory.check_host',lambda _:None)
     monkeypatch.setenv('PHOTOJETTY_SUMMARY_PATH',str(tmp_path/'summary'))
     n=0
-    def run(items,rules,removed=(),hidden=(),*,xmp=True,limits=()):
+    def run(items,rules,removed=(),hidden=(),*,xmp=True,limits=(),cloud_response=True):
         nonlocal n
         n+=1
         c.begin_scan(db,'primary',task,str(n))
@@ -28,7 +28,7 @@ def backup(tmp_path,monkeypatch,media_writer):
                    volume=[1,2,3],roots=[str(root)],guard_fd=-1,cleanup=rules)))
         current=library(*items); current.indexing_state_ignored=False;current.library_type='shared'
         current.recently_deleted=album(*removed); current.hidden=album(*hidden)
-        with patch('icloudpd.base.delete_photo',return_value=True) as remove:
+        with patch('icloudpd.base.delete_photo',return_value=cloud_response) as remove:
             flags = ('--xmp-sidecar',) if xmp else ()
             assert sync(root,items,'--folder-structure','none',*flags,*limits,current=current)==0
         c.finish_scan(db,str(n),'completed',False)
@@ -66,6 +66,8 @@ def test_partial_cleanup_emits_only_a_run_notice_and_keeps_files(backup):
 
 
 def test_upgrade_archives_old_scope_notices_without_spending_file_approvals(backup):
+    from icloudpd.photojetty_inventory import encode
+
     _, root, db, task = backup
     entries = [
         ('清理范围', '本轮清单不足以验证清理范围'),
@@ -76,10 +78,17 @@ def test_upgrade_archives_old_scope_notices_without_spending_file_approvals(back
     old = [dict(reason='cleanup', rule=rule, detail=detail, asset=None, version=None,
                 path=str(root), gate=rule, can_retry=True, cleanup_settings=c.task_settings(task))
            for rule, detail in entries]
-    file_record = dict(old[-1], path=str(root/'old.JPG'), detail='需核验本地原件', gate='real-file')
-    list_record = dict(file_record, rule='按清单删除', path='list.txt · 第 2 行', gate='manifest-entry')
-    c.observe(db, 'primary', task, 'old-run', [*old, file_record, list_record])
-    for row in c.records(db, 'primary', task):
+    c.observe(db, 'primary', task, 'old-run', old)
+    db.execute("UPDATE backup_conflict SET decision='retry'")  # Legacy releases queued run-wide notices.
+    file_path = str(root/'old.JPG')
+    list_path = 'list.txt · 第 2 行'
+    settings = c.task_settings(task)
+    file_record = dict(old[-1], asset='asset-a', version='rev', path=file_path, detail='需核验本地原件',
+                       gate=encode([old[-1]['rule'],'asset-a','rev',file_path,'zone',[1,2,3],settings,None]))
+    list_record = dict(file_record, asset='asset-b', rule='按清单删除', path=list_path,
+                       gate=encode(['按清单删除','asset-b','rev',list_path,'zone',[1,2,3],settings,None]))
+    c.observe(db, 'primary', task, 'old-run', [file_record, list_record])
+    for row in c.records(db, 'primary', task)[:2]:
         assert c.select_action(db, 'primary', task, row['id'], row['run'], 'retry')
 
     c.init(db)
@@ -185,9 +194,35 @@ def test_local_cleanup_preserves_replaced_media_and_shared_references(backup):
     db.execute("DELETE FROM inventory_reference WHERE task='another'")
     run([b],rules,[a],xmp=False);assert (root/'first.JPG').exists()  # evidence improved, still not permission
     row=next(row for row in c.records(db,'primary',t) if row['reason']=='cleanup')
-    assert c.select_action(db,'primary',t,row['id'],row['run'],'retry')
+    assert not c.select_action(db,'primary',t,row['id'],row['run'],'retry')
+    db.execute("UPDATE backup_conflict SET decision='retry' WHERE id=?",(row['id'],))
+    held,_=run([b],rules,[a],xmp=False)  # Legacy queued retry cannot delete even the unchanged original.
+    assert held['cleanup_held']==1 and held['files_deleted']==0
+    assert (root/'first.JPG').read_bytes()==b'photo'
+    row,=c.records(db,'primary',t)
+    assert row['decision']=='open' and row['retry_revoked']
+    assert c.select_action(db,'primary',t,row['id'],row['run'],'allow-delete')
     (root/'first.JPG').write_bytes(b'other')
     run([b],rules,[a],xmp=False);assert (root/'first.JPG').read_bytes()==b'other'
+
+
+def test_legacy_local_retry_cannot_claim_at_the_execution_boundary(backup):
+    from icloudpd.photojetty_cleanup import Cleanup
+    from icloudpd.photojetty_inventory import stamp
+
+    _,root,db,task = backup
+    path=root/'untouched.JPG'
+    path.write_bytes(b'original')
+    inv=SimpleNamespace(db=db,run='next',scope=('primary',task.identity,c.destination(task)),
+                        zone='z',volume=[],settings=c.task_settings(task),roots=[root],guard=lambda:None)
+    cleanup=Cleanup(inv,{})
+    assert not cleanup.ticket(c.LOCAL_DELETE,'asset','rev',path,require_choice=True)
+    row, = c.records(db,'primary',task)
+    db.execute("UPDATE backup_conflict SET decision='retry',excluded_run='previous' WHERE id=?",(row['id'],))
+    held_before=cleanup.held
+    cleanup.move_group(row['id'],[(path,stamp(path))],remove=True)
+    assert path.read_bytes()==b'original'
+    assert cleanup.held==held_before+1 and cleanup.done==0
 
 @pytest.mark.parametrize("reply,confirmed", [
     ({"records":[{"recordName":"A0","fields":{"isDeleted":{"value":1}}}]},True),
@@ -470,7 +505,7 @@ def test_expired_cleanup_history_does_not_replay_spent_gate(backup):
     db.execute("UPDATE backup_conflict SET decision='retry'")
     permit=worker.ticket('rule','asset','rev',path)
     assert worker.claim_ticket(permit)
-    worker.finish_ticket(permit)
+    worker.finish_ticket(permit, 'isolated')
     db.execute("UPDATE backup_conflict SET finished_at=1")
     inv.run='new'
     c.prune_history(db,1)

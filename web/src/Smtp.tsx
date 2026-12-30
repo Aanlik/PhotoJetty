@@ -1,7 +1,6 @@
-import { MailMigration } from "./MailMigration";
 import { RequestRejected } from "./apiErrors";
-import { useEffect, useState, useRef } from "react";
-import { KeyRound, Mail } from "lucide-react";
+import { useEffect, useId, useState, useRef } from "react";
+import { ChevronDown, KeyRound, Mail } from "lucide-react";
 
 const testKey = "photojetty.smtp.pendingTest";
 function pendingTest() {
@@ -12,7 +11,7 @@ function pendingTest() {
   }
 }
 
-export type Settings = {
+type Settings = {
   host: string;
   port: number;
   username: string;
@@ -76,7 +75,7 @@ export function Smtp({
 }) {
   const [snapshot, set] = useState<Snapshot>();
   const [draft, edit] = useState<Settings>();
-  const [expanded, setExpanded] = useState<boolean | null>(null);
+  const [expanded, setExpanded] = useState(false);
   const [pickedPreset, setPickedPreset] = useState<string>("");
   const [pendingWrite, setPendingWrite] = useState<Write>();
   const [busy, wait] = useState(false);
@@ -123,6 +122,7 @@ export function Smtp({
   useEffect(() => {
     reload();
   }, []);
+  const panelId = useId();
   if (!snapshot || !draft)
     return (
       <section>
@@ -274,17 +274,7 @@ export function Smtp({
       />
     </label>
   );
-  const isExpanded =
-    expanded ??
-    Boolean(
-      s.settings.enabled ||
-        s.settings.host ||
-        s.repair ||
-        s.status === "unreadable" ||
-        pendingWrite ||
-        approval ||
-        testId,
-    );
+  const deliveryAvailable = s.simulator || transportEnabled;
   return (
     <section className="smtp">
       <div className="notice-head">
@@ -292,8 +282,8 @@ export function Smtp({
           <h2 className="row" style={{ gap: 8 }}>
             <Mail size={19} />
             邮件通知（SMTP）
-            <span className={`pill ${s.active ? "ok" : "muted"}`}>
-              {s.active ? "已启用" : "未启用"}
+            <span className={`pill ${s.active && deliveryAvailable ? "ok" : "muted"}`}>
+              {deliveryAvailable ? (s.active ? "已启用" : "未启用") : "仅配置"}
             </span>
           </h2>
           <small style={{ marginTop: 4 }}>
@@ -308,34 +298,26 @@ export function Smtp({
           重新读取
         </button>
       </div>
-      <label className="patch-card" style={{ marginBottom: isExpanded ? 14 : 0 }}>
-        <input
-          type="checkbox"
-          checked={isExpanded}
-          onChange={(e) => setExpanded(e.target.checked)}
-        />
-        <div>
+      <button
+        type="button"
+        className="configuration-disclosure"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        onClick={() => setExpanded(value => !value)}
+      >
+        <span>
           <strong>配置 SMTP 邮件通知</strong>
-          <small>勾选后展开服务器、加密方式、收发件人、通知类型及密码设置</small>
-        </div>
-        <span className={`pill ${isExpanded ? "info" : "muted"}`}>
-          {isExpanded ? "已展开" : "已折叠"}
+          <small>服务器、收发件人和告警类型</small>
         </span>
-      </label>
-      {isExpanded && (
-      <div style={{ marginTop: 14 }}>
+        <ChevronDown size={18} aria-hidden="true" />
+      </button>
+      {!expanded && error && <p role="alert">{error}</p>}
+      <div id={panelId} hidden={!expanded}>
+      {expanded && <div style={{ marginTop: 14 }}>
       {s.repair && (
         <p role="alert">SMTP 配置无效，请修复 smtp.toml 后重新读取。</p>
       )}
-      {!locked && !approval && !dirty && (
-        <MailMigration api={api} apply={(settings) => {
-          if (secret.current) secret.current.value = "";
-          edit(settings);
-          warn("");
-          tell("已填入通知草稿，请核对后保存。");
-        }} />
-      )}
-      <fieldset disabled={locked || !!approval}>
+      <fieldset className="smtp-settings-form" disabled={locked || !!approval}>
         <div className="preset-section">
           <small style={{ marginBottom: 6 }}>常用邮箱一键预设（选择后只需输入邮箱账号与授权码）</small>
           <div className="preset-grid" role="group" aria-label="常用邮箱预设">
@@ -471,7 +453,7 @@ export function Smtp({
           />
           启用邮件通知
         </label>
-        <div className="smtp-actions">
+        <div className="smtp-actions smtp-events" role="group" aria-label="发送邮件的事件">
           {events.map(([key, name]) => (
             <label className="row" key={key}>
               <input
@@ -483,7 +465,13 @@ export function Smtp({
             </label>
           ))}
         </div>
-        <div className="smtp-actions">
+        <div className="smtp-action-row">
+          {(s.simulator || transportEnabled) && (!testId || missing) && (
+            <button className="light" disabled={!s.active || dirty || hasPasswordInput}
+              onClick={() => perform(() => testDelivery(true))}>
+              {missing ? "用原编号重试" : s.simulator ? "本地投递测试" : "发送测试邮件"}
+            </button>
+          )}
           <button
             disabled={!canSave}
             onClick={() =>
@@ -497,12 +485,6 @@ export function Smtp({
           >
             保存通知设置
           </button>
-          {(s.simulator || transportEnabled) && (!testId || missing) && (
-            <button className="light" disabled={!s.active || dirty || hasPasswordInput}
-              onClick={() => perform(() => testDelivery(true))}>
-              {missing ? "用原编号重试" : s.simulator ? "本地投递测试" : "发送测试邮件"}
-            </button>
-          )}
         </div>
       </fieldset>
       {(testMessage || testId) && (
@@ -608,8 +590,8 @@ export function Smtp({
       )}
       {error && <p role="alert">{error}</p>}
       {message && <p role="status">{message}</p>}
+      </div>}
       </div>
-      )}
     </section>
   );
 }

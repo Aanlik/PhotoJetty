@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .destinations import Destinations
-from . import backup_conflicts
+from . import backup_conflicts, conflict_workspace
 from .gateway import Gateway, listener
 from . import deployment
 from . import config as task_config
@@ -199,6 +199,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
     from .upgrade import snapshot_before_upgrade
     snapshot_before_upgrade(root)
     runner = Runner(root, volume, engine, schedule_clock=schedule_clock)
+    conflict_workspace.init(runner.db)
     discovery_cache = DiscoveryCache(runner.db)
     clock=schedule_clock or UTCClock()
     if getattr(deployment, 'SHARED_ARCHIVE', False):
@@ -209,9 +210,8 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
     migrate_legacy_bindings(root, catalog, runner.db)
 
     async def maintain_history():
-        retention = await asyncio.to_thread(load_retention, runner.state)
-        await asyncio.to_thread(runner.prune_logs, max_age_days=retention['log_retention_days'])
-        app.state.notices.prune_old(max_age_days=retention['notice_retention_days'])
+        await asyncio.to_thread(runner.prune_logs)
+        app.state.notices.prune_old(max_age_days=load_retention(runner.state)['notice_retention_days'])
 
     async def dispatch_due():
         await asyncio.to_thread(catalog.dispatch_once, dispatch_enabled=True)
@@ -312,6 +312,15 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                 snap = plan.config.read()
                 if snap.task:
                     desc['pendingImports'] = backup_conflicts.pending_imports(runner.db,plan.task_id,snap.task)
+                    scope = (plan.task_id,snap.task.identity,backup_conflicts.destination(snap.task))
+                    # Read the revision before the counts so a concurrent engine
+                    # commit cannot be missed by the next poll.
+                    desc['conflictRevision'] = conflict_workspace.view_revision(runner.db,scope)
+                    workspace_counts = conflict_workspace.view_counts(runner.db,scope)
+                    desc['hiddenImports'] = workspace_counts['hidden']
+                    desc['manualConflictCount'] = workspace_counts['manual']
+                    desc['fileQueueCount'] = workspace_counts['queue']
+                    desc['cleanupPending'] = workspace_counts['cleanup_pending']
                     desc['conflictCount'] = backup_conflicts.count(runner.db,plan.task_id,snap.task)
                     desc['taskConflictCount'] = backup_conflicts.count_view(runner.db,plan.task_id,snap.task,backup_conflicts.TASK_VISIBLE)
                     desc['conflictHistory'] = backup_conflicts.count_view(runner.db,plan.task_id,snap.task,backup_conflicts.HISTORY)
@@ -352,6 +361,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         manual=manual, storage=storage, writeBlocked=runner.write_blocked,
                         mountsSyncError=(runner.state / 'mounts-sync-error.txt').is_file(),
                         cleanupRecoveryCount=backup_conflicts.recovery_count(runner.db),
+                        cleanupRecoveryRevision=backup_conflicts.recovery_revision(runner.db),
                         **primary_desc,
                         others=others_desc,
                         active=runner.status() if runner.current else None, history=history)
@@ -376,14 +386,17 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     row['task_alias']=task_alias(row['task_id'])
                 return dict(rows=page[:20],more=len(page)>20)
             if op=='cleanup-recovery-ack':
-                if (not isinstance(data,dict) or set(data)!={'id','run'}
+                if (not isinstance(data,dict) or set(data) not in ({'id','run'}, {'id','run','revision'})
+                        or ('revision' in data and not conflict_workspace.valid_revision(data['revision']))
                         or type(data['id']) is not int or not 0<data['id']<2**63
                         or not isinstance(data['run'],str)):
                     raise ValueError
                 with runner.lock:
-                    if not backup_conflicts.acknowledge_recovery(runner.db,data['id'],data['run']):
+                    if not backup_conflicts.acknowledge_recovery(runner.db,data['id'],data['run'],revision=data.get('revision')):
                         raise Conflict
                 return {}
+            if op in conflict_workspace.OPS:
+                return conflict_workspace.dispatch(op,data,runner,catalog)
             if op=='conflict-list':
                 if (not isinstance(data,dict) or set(data)-{'imports','history','queued','exclude_recovery'}!={'task_id','version','before'}
                         or any(type(data.get(k,False)) is not bool for k in ('imports','history','queued','exclude_recovery'))
@@ -402,12 +415,14 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     result=dict(rows=page[:20],more=len(page)>20)
                     if data['before'] is None and not any(data.get(k) for k in ('imports','history','queued')):
                         scope=(data['task_id'],snap.task.identity,backup_conflicts.destination(snap.task))
-                        candidates=backup_conflicts.verification_candidates(runner.db,scope,backup_conflicts.task_settings(snap.task))
-                        if candidates:
-                            result['verify_all']=dict(count=len(candidates),through=candidates[-1])
+                        with runner.db:
+                            runner.db.execute('BEGIN')
+                            plan=conflict_workspace.verification_plan(runner.db,scope,backup_conflicts.task_settings(snap.task))
+                        if plan:
+                            result['verify_all']=plan
                     return result
             if op in ('conflict-batch','conflict-clear','dismiss-imports','conflict-verify-all'):
-                fields={'task_id','version'} | ({'items','choice'} if op=='conflict-batch' else {'through','count'} if op in ('dismiss-imports','conflict-verify-all') else set())
+                fields={'task_id','version'} | ({'items','choice'} if op=='conflict-batch' else {'through','count','revision'} if op=='conflict-verify-all' else {'through','count'} if op=='dismiss-imports' else set())
                 if not isinstance(data,dict) or set(data)!=fields or not all(isinstance(data[k],str) for k in ('task_id','version')):
                     raise ValueError
                 with runner.lock, runner.db:
@@ -420,6 +435,9 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     if op=='conflict-verify-all':
                         if any(type(data[k]) is not int or not 0<data[k]<2**63 for k in ('through','count')):
                             raise ValueError
+                        if (not conflict_workspace.valid_revision(data['revision'])
+                                or conflict_workspace.view_revision(runner.db,scope)!=data['revision']):
+                            raise Conflict('核验范围已变化，请重新读取。')
                         candidates=backup_conflicts.verification_candidates(runner.db,scope,backup_conflicts.task_settings(task),data['through'])
                         if len(candidates)!=data['count'] or candidates[-1]!=data['through']:
                             raise Conflict
@@ -435,21 +453,27 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     if op=='conflict-clear':
                         return dict(cleared=backup_conflicts.clear_history(runner.db,scope=scope))
                     items=data['items']
-                    if not isinstance(items,list) or not 1<=len(items)<=100 or data['choice'] not in ('keep','save','open','retry','verify'):
+                    if (not isinstance(items,list) or not 1<=len(items)<=100
+                            or data['choice'] not in ('keep','save','open','retry','verify')
+                            or (data['choice']=='retry' and len(items)!=1)):
                         raise ValueError
                     for entry in items:
-                        if (not isinstance(entry,dict) or set(entry)!={'id','run','decision'} or type(entry['id'])!=int
+                        if (not isinstance(entry,dict) or set(entry) not in ({'id','run','decision'},{'id','run','decision','revision'}) or type(entry['id'])!=int
                                 or not all(isinstance(entry[k],str) for k in ('run','decision'))):
                             raise ValueError
+                        if (('revision' in entry or data['choice']=='retry')
+                                and not conflict_workspace.valid_revision(entry.get('revision'))):
+                            raise Conflict('请重新读取清理记录后确认。')
                         old=runner.db.execute('SELECT decision FROM backup_conflict WHERE id=?',(entry['id'],)).fetchone()
                         if not old or old[0]!=entry['decision'] or not backup_conflicts.select_action(
                                 runner.db,data['task_id'],task,entry['id'],entry['run'],data['choice'],
-                                active_run=runner.current.id if runner.current else None):
+                                active_run=runner.current.id if runner.current else None,revision=entry.get('revision')):
                             raise Conflict
                     return dict(updated=len(items))
             if op=='conflict-decision':
                 if (not isinstance(data,dict) or set(data) not in (
-                        {'task_id','version','id','run','keep'}, {'task_id','version','id','run','choice'})
+                        {'task_id','version','id','run','keep'}, {'task_id','version','id','run','choice'},
+                        {'task_id','version','id','run','choice','revision'})
                         or type(data['id']) is not int or not all(
                             isinstance(data[k],str) for k in ('task_id','version','run'))):
                     raise ValueError
@@ -459,11 +483,15 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     choice = 'keep' if data['keep'] else 'open'
                 else:
                     choice = data['choice']
-                with runner.lock:
+                if ((choice in ('retry','allow-delete') or 'revision' in data)
+                        and not conflict_workspace.valid_revision(data.get('revision'))):
+                    raise Conflict('请重新读取清理记录后确认。')
+                with runner.lock, runner.db:
+                    runner.db.execute('BEGIN IMMEDIATE')
                     snap=catalog.lookup(data['task_id']).config.read()
                     if not snap.task or snap.version!=data['version'] or not backup_conflicts.select_action(
                             runner.db,data['task_id'],snap.task,data['id'],data['run'],choice,
-                            active_run=runner.current.id if runner.current else None):
+                            active_run=runner.current.id if runner.current else None,revision=data.get('revision')):
                         raise Conflict
                 return {}
             if op=='storage-check':
@@ -539,12 +567,28 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     raise ValueError
                 return load_retention(runner.state)
             if op == 'retention-save':
-                saved = save_retention(runner.state, data)
-                log_res = runner.prune_logs(max_age_days=saved['log_retention_days'])
-                notices_pruned = app.state.notices.prune_old(max_age_days=saved['notice_retention_days'])
-                return {**saved, **log_res, 'notices_deleted': notices_pruned}
+                if not isinstance(data, dict) or set(data) != {'expected', 'settings'}:
+                    raise ValueError
+                with runner.lock:
+                    current = load_retention(runner.state)
+                    if data['expected'] != current:
+                        raise Conflict('保留设置已变化，请重新读取后再保存。')
+                    saved = save_retention(runner.state, data['settings'])
+                    try:
+                        log_res = runner.prune_logs(max_age_days=saved['log_retention_days'])
+                    except sqlite3.Error:
+                        logging.getLogger(__name__).exception('Failed to read protected runs')
+                        log_res = dict(logs_deleted=0, conflicts_deleted=0, events_deleted=0,
+                                       cleanup_failed=['logs','conflicts','events'])
+                    try:
+                        notices_pruned = app.state.notices.prune_old(max_age_days=saved['notice_retention_days'])
+                    except sqlite3.Error:
+                        logging.getLogger(__name__).exception('Failed to prune notices')
+                        log_res['cleanup_failed'].append('notices')
+                        notices_pruned = 0
+                    return {**saved, **log_res, 'notices_deleted': notices_pruned}
             if op == 'run-logs':
-                if not isinstance(data, dict) or data.keys() - {'run_id','category','after','limit'}:
+                if not isinstance(data, dict) or data.keys() - {'run_id','category','after','limit','before'}:
                     raise ValueError
                 run_id = data.get('run_id')
                 if not isinstance(run_id, str) or not re.fullmatch(r'[a-f0-9]{24}|cleanup-[a-f0-9]{16}', run_id):
@@ -554,7 +598,7 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                     raise ValueError
                 after = data.get('after', 0)
                 limit = data.get('limit', 200)
-                return runner.get_run_logs(run_id, category=cat, after=after, limit=limit)
+                return runner.get_run_logs(run_id, category=cat, after=after, limit=limit, before=data.get('before'))
             if op == 'run-logs-clear':
                 if not isinstance(data, dict) or data.keys() - {'run_id'}:
                     raise ValueError

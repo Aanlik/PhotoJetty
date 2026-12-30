@@ -26,7 +26,7 @@ from pyicloud_ipd.exceptions import (
     PyiCloudConnectionErrorException,
 )
 from pyicloud_ipd.services.photos import PhotoAsset
-from pyicloud_ipd.version_size import VersionSize
+from pyicloud_ipd.version_size import LivePhotoVersionSize, VersionSize
 
 
 def _publish_no_overwrite(
@@ -262,6 +262,26 @@ def download_response_to_path_dry_run(
     return True
 
 
+def _request_media(logger, icloud, photo, download_path, version, size, offset):
+    # Record only facts about this request; the caller still owns retries and
+    # the final asset result. Never include the URL, response body or headers.
+    def log_status(status):
+        if type(status) is int and 400 <= status <= 599:
+            component = "live" if isinstance(size, LivePhotoVersionSize) else "asset"
+            logger.warning(
+                "Media download response: HTTP %d; component=%s-%s; file=%s",
+                status, component, size.value, os.path.basename(download_path),
+            )
+
+    try:
+        response = photo.download(icloud.photos.session, version.url, offset)
+    except PyiCloudAPIResponseException as error:
+        log_status(error.http_status)
+        raise
+    log_status(response.status_code)
+    return response
+
+
 def download_media(
     logger: logging.Logger,
     dry_run: bool,
@@ -283,7 +303,7 @@ def download_media(
         def request(offset: int) -> Response:
             if not 0 <= offset < version.size:
                 raise ValueError("Invalid media offset")
-            return photo.download(icloud.photos.session, version.url, offset)
+            return _request_media(logger, icloud, photo, download_path, version, size, offset)
 
         written = stream_sink(version.size, request)
         return type(written) is int and written == version.size
@@ -324,7 +344,7 @@ def _download_to_temp(logger, dry_run, icloud, photo, download_path, version, si
             if append_mode:
                 logger.debug(f"Resuming downloading of {download_path} from {current_size}")
 
-            photo_response = photo.download(icloud.photos.session, version.url, current_size)
+            photo_response = _request_media(logger, icloud, photo, download_path, version, size, current_size)
             try:
                 logger.debug(
                     "Response for %s: status %s, Content-Range %s, Content-Length %s",

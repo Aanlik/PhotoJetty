@@ -56,6 +56,12 @@ export function DirectoryPicker({
   const [loadedRoot, setLoadedRoot] = useState<string | null>(null);
   const ready = !busy && loadedRoot === selectedRoot;
   const reqIdRef = useRef(0);
+  const dialog = useRef<HTMLDialogElement>(null);
+
+  function close() {
+    dialog.current?.close();
+    onClose();
+  }
 
   async function load(rootId: string, create?: string) {
     const reqId = ++reqIdRef.current;
@@ -80,7 +86,7 @@ export function DirectoryPicker({
       setDirs(res.dirs ?? []);
       if (create && res.currentRoot === rootId && res.permission?.ok) {
         onSelect(create, rootId === "default" ? undefined : rootId);
-        onClose();
+        close();
       }
     } catch {
       if (reqId !== reqIdRef.current) return;
@@ -113,9 +119,22 @@ export function DirectoryPicker({
     void load(currentRoot || "default");
     return () => { ++reqIdRef.current; };
   }, []);
+  useEffect(() => {
+    const picker = dialog.current!;
+    picker.showModal();
+    return () => picker.close();
+  }, []);
 
   return (
-    <div className="modal" role="dialog" aria-label="选择 NAS 本地目录">
+    <dialog
+      className="directory-dialog"
+      ref={dialog}
+      aria-label="选择 NAS 本地目录"
+      onCancel={(event) => {
+        event.preventDefault();
+        close();
+      }}
+    >
       <div className="dir-picker">
         <div className="card-head">
           <div>
@@ -126,7 +145,7 @@ export function DirectoryPicker({
             <button type="button" className="btn-ghost btn-sm" onClick={() => void load(selectedRoot)} disabled={busy}>
               <RefreshCw size={14} /> 刷新
             </button>
-            <button type="button" className="btn-ghost btn-sm" onClick={onClose} aria-label="关闭">
+            <button type="button" className="btn-ghost btn-sm" onClick={close} aria-label="关闭">
               <X size={14} />
             </button>
           </div>
@@ -206,6 +225,7 @@ export function DirectoryPicker({
               <div className="dir-create">
                 <input
                   type="text"
+                  aria-label="新子目录名称"
                   placeholder="输入新子目录名，例如 家庭相册"
                   value={newName}
                   onKeyDown={(e) => {
@@ -236,7 +256,7 @@ export function DirectoryPicker({
                     className={`dir-row ${isRootCurrent ? "active" : ""}`}
                     onClick={() => {
                       onSelect(".", selectedRoot === "default" ? undefined : selectedRoot);
-                      onClose();
+                      close();
                     }}
                   >
                     <span className="dir-row-main">
@@ -267,7 +287,7 @@ export function DirectoryPicker({
                       className={`dir-row ${isCurrent ? "active" : ""}`}
                       onClick={() => {
                         onSelect(d.name, selectedRoot === "default" ? undefined : selectedRoot);
-                        onClose();
+                        close();
                       }}
                     >
                       <span className="dir-row-main">
@@ -285,6 +305,6 @@ export function DirectoryPicker({
           </>
         )}
       </div>
-    </div>
+    </dialog>
   );
 }

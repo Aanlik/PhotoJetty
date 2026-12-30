@@ -227,3 +227,15 @@ class GatewayTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 200)
                     self.assertTrue(response.json()['has_update'])
                     check.assert_called_once()
+
+    def test_removed_smtp_import_leaves_regular_settings_accessible(self):
+        client = self.client()
+        before = client.post(API + 'smtp-read', json={}, headers=WRITE)
+        self.assertEqual(before.status_code, 200)
+        removed = client.post(API + 'smtp-preview', json={
+            'fields': {'smtp_host': 'smtp.example.invalid'},
+        }, headers=WRITE)
+        self.assertEqual(removed.status_code, 422)
+        after = client.post(API + 'smtp-read', json={}, headers=WRITE)
+        self.assertEqual(after.status_code, 200)
+        self.assertEqual(after.json(), before.json())

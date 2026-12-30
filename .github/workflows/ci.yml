@@ -52,6 +52,8 @@ jobs:
           python -m playwright install --with-deps chrome
           python tests/ui/test_task_storage_browser.py
           python tests/ui/test_conflict_browser.py
+          python tests/ui/test_run_logs_browser.py
+          python tests/ui/test_workspace_layout_browser.py
 
   engine-contract:
     runs-on: ubuntu-latest

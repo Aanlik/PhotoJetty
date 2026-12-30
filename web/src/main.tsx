@@ -14,9 +14,11 @@ import {
   type Advanced,
   type DiscoveryInfo,
 } from "./AdvancedSettings";
-import { RunLogsPanel, type RunSummary } from "./RunLogsPanel";
+import { ConflictWorkspace, cleanupPendingTotal, type CleanupPending } from "./ConflictWorkspace";
+import { SettingsTabs, SettingsTabPanel, SettingsStorageLayout } from "./ConfigurationLayout";
+import { RunLogsPanel, runTone, type RunSummary } from "./RunLogsPanel";
 import { RetentionCard } from "./RetentionCard";
-import { StoreUpdateCard, UpdateCard, type UpdateInfo } from "./UpdateCard";
+import { StoreUpdateCard, UpdateCard, useUpdateCheck } from "./UpdateCard";
 import { TrialCleanupPanel } from "./TrialCleanupPanel";
 import { OtpInput } from "./OtpInput";
 import { DirectoryPicker, fmtGB, type ArchivePermission } from "./DirectoryPicker";
@@ -43,7 +45,10 @@ import {
   CheckCircle2,
   Clock,
   Trash2,
-  SlidersHorizontal,
+  Cloud,
+  Layers,
+  ListChecks,
+  ChevronRight,
   PanelLeftClose,
   PanelLeftOpen,
   Sparkles,
@@ -55,6 +60,13 @@ import "./style.css";
 
 const gateway = import.meta.env.MODE === "gateway";
 const pages = ["概览", "Apple 账号", "运行日志", "系统设置", "冲突处理"];
+const pageDescriptions = [
+  "查看备份任务、文件待办和最近运行。",
+  "管理 Apple 账号、备份目录和运行计划。",
+  "按运行查看结果、失败明细和完整日志。",
+  "管理 NAS 存储、邮件通知与应用版本。",
+  "集中处理文件冲突、待核验文件和清理恢复。",
+];
 const icons = [LayoutDashboard, UserRound, History, Settings, AlertTriangle];
 const stages: Record<string, string> = {
   completed: "运行结束",
@@ -103,13 +115,18 @@ type Run = {
   files: number | null;
   summary?: RunSummary | null;
 };
-type ConflictRow = {can_dismiss?:boolean;id:number; run:string; keep:boolean; decision:"open"|"keep"|"save"|"verify"|"mismatch"|"running"|"retry"|"allow_delete"|"changed"|"saved"|"interrupted"|"verified"; can_save?:boolean; can_verify?:boolean; can_retry?:boolean; can_allow_delete?:boolean; stale_cleanup?:boolean; rule?:string; detail?:string; asset?:string; version?:string; component?:string; copy_path?:string; recovery_paths?:string[]; interrupted_state?:string; path:string; reason:string; expected:number|null; actual:number|null; task_alias?:string; archive_root?:string|null; folder?:string; library?:string|null};
 type State = {
   lastVerified?: number | null;
   conflictCount?: number;
   taskConflictCount?: number;
+  manualConflictCount?: number;
+  fileQueueCount?: number;
+  cleanupPending?: CleanupPending;
+  conflictRevision?: number;
   cleanupRecoveryCount?: number;
+  cleanupRecoveryRevision?: number;
   pendingImports?: number;
+  hiddenImports?: number;
   conflictHistory?: number;
   queuedVerification?: number;
   id?: string;
@@ -121,10 +138,15 @@ type State = {
       | "quarantineProblem"
       | "lastVerified"
       | "pendingImports"
+      | "hiddenImports"
       | "conflictHistory"
       | "queuedVerification"
       | "conflictCount"
       | "taskConflictCount"
+      | "manualConflictCount"
+      | "fileQueueCount"
+      | "cleanupPending"
+      | "conflictRevision"
       | "recent"
       | "version"
       | "linked"
@@ -239,7 +261,7 @@ function StorageLocation({ state, folder, draft = false }: {
 
 const brand = (
   <strong>
-    <BrandLogo size={28} />
+    <BrandLogo size={33} />
     PhotoJetty
   </strong>
 );
@@ -291,6 +313,10 @@ async function request(op: string, data?: object) {
     if (gatewaySignal.aborted) throw new RequestRejected(gatewaySignal.reason);
   }
   if (res.status === 404 && op === "notice-detail") throw new NoticeNotFound();
+  if (res.status === 409 && op === "retention-save") {
+    const detail = (await res.json().catch(() => null))?.detail;
+    throw new RequestRejected(typeof detail === "string" ? detail : "保留设置已变化，请重新读取后再保存。");
+  }
   if ([409, 422].includes(res.status) && (taskWrites.includes(op) || ["preview", "start", "manual"].includes(op))) {
     const detail = (await res.clone().json().catch(() => null))?.detail;
     if (typeof detail === "string" && /[\u3400-\u9fff]/.test(detail)) throw new DraftConflict(detail);
@@ -778,6 +804,17 @@ function Draft({
             </label>
           )}
         </section>
+        <AdvancedSettingsPanel
+          value={task.advanced}
+          videos={task.videos === true}
+          jpegPatchAvailable={Boolean(s.jpegPatchAvailable)}
+          boundedRetryAvailable={Boolean(s.boundedRetryAvailable)}
+          discovery={s.discovery}
+          linked={Boolean(s.linked)}
+          taskId={s.id ?? "primary"}
+          onDiscover={(tid) => api("discover", { task_id: tid })}
+          onChange={(next) => set({ ...task, advanced: next })}
+        />
       </div>
 
       <aside className="editor-side">
@@ -875,17 +912,6 @@ function Draft({
           </p>
         </section>
       </aside>
-      <AdvancedSettingsPanel
-        value={task.advanced}
-        videos={task.videos === true}
-        jpegPatchAvailable={Boolean(s.jpegPatchAvailable)}
-        boundedRetryAvailable={Boolean(s.boundedRetryAvailable)}
-        discovery={s.discovery}
-        linked={Boolean(s.linked)}
-        taskId={s.id ?? "primary"}
-        onDiscover={(tid) => api("discover", { task_id: tid })}
-        onChange={(next) => set({ ...task, advanced: next })}
-      />
     </form>
   );
 }
@@ -904,153 +930,12 @@ function currentNoticeTarget(state: State, target: { id: string; version: string
 
 type AccountNotice = { version: string; event: number; expired?: boolean };
 
-function ConflictList({taskId="",version="",count,latest="",center=false,title="",email="",pendingImports=0,historyCount=0,queuedCount=0,imports=false,history=false,queued=false,recovery=false,onChange}:{taskId?:string;version?:string;count:number;latest?:string;center?:boolean;title?:string;email?:string;pendingImports?:number;historyCount?:number;queuedCount?:number;imports?:boolean;history?:boolean;queued?:boolean;recovery?:boolean;onChange?:()=>void}) {
-  const confirm = useConfirm();
-  const [open,setOpen]=useState(center||recovery),[pages,setPages]=useState<(number|null)[]>([null]);
-  const [rows,setRows]=useState<ConflictRow[]>([]),[more,setMore]=useState(false);
-  const [busy,setBusy]=useState(false),[message,setMessage]=useState(""),[refresh,reload]=useState(0);
-  const [picked,pick]=useState<number[]>([]);
-  const [verifyAll,setVerifyAll]=useState<{count:number;through:number}|null>(null);
-  const before=pages[pages.length-1];
-  useEffect(()=>{
-    if (!open) return;
-    let current=true;
-    setBusy(true); pick([]); setMessage(""); setRows([]); setMore(false); setVerifyAll(null);
-    const request=recovery ? api("cleanup-recovery-list",{before}) :
-      api("conflict-list",{task_id:taskId,version,before,...(imports?{imports:true}:history?{history:true}:queued?{queued:true}:center?{exclude_recovery:true}:{})});
-    request.then(result=>{
-      if(current){setRows(result.rows);setMore(result.more);setVerifyAll(result.verify_all??null);}
-    }).catch(()=>{if(current)setMessage("无法读取异常记录，请重新展开后再试。");})
-      .finally(()=>{if(current)setBusy(false);});
-    return ()=>{current=false;};
-  },[taskId,version,open,before,refresh,count,latest,imports,history,queued,recovery,center]);
-  async function decide(row:ConflictRow,choice:string){
-    if(choice==="allow-delete" && !await confirm(
-      `只放行这一个 NAS 文件：\n${row.path}\n\n下次正式备份复核通过后永久删除。不删除 iCloud 文件，也不放行同组实况或 XMP。执行前可撤回。`,
-      { action: "放行删除", danger: true }
-    )) return;
-    if(choice==="verify" && !await confirm("下次备份会读取云端原件并逐字节比对。一致才登记；不会覆盖本地文件。登记后，文件受该任务的清理规则约束。", { action: "下次核验" })) return;
-    if(choice==="retry" && !await confirm(`下次备份将重新核对「${row.rule}」：${row.path}。核对通过后会执行该规则，继续吗？`, { action: "重新核对", danger: true })) return;
-    if(choice==="acknowledge-recovery" && !await confirm(
-      row.recovery_paths?.length
-        ? "确认已检查清单、处理需要恢复的文件？此操作仅关闭提示，不会移动或删除文件。"
-        : "确认已核对本地文件及隔离目录？此操作仅关闭提示，不会移动或删除文件。",
-      { action: "确认已处理" },
-    )) return;
-    setBusy(true);
-    try {
-      if(recovery){
-        await api("cleanup-recovery-ack",{id:row.id,run:row.run});
-        if(rows.length===1 && !more && pages.length>1) setPages(p=>p.slice(0,-1));
-      } else await api("conflict-decision",{task_id:taskId,version,id:row.id,run:row.run,choice});
-      reload(x=>x+1); onChange?.();
-    } catch {setMessage("记录可能已变化，请重新展开并核对。");setBusy(false);}
-  }
-  const chosen=rows.filter(row=>picked.includes(row.id));
-  async function apply(choice:string){
-    if(choice==="verify" && !await confirm(`下次备份会逐字节核验选中的 ${chosen.length} 项。一致才登记，不另存或覆盖；登记后适用该任务的清理规则。`, { action: "下次核验" })) return;
-    if(choice==="verify-all" && (!verifyAll || !await confirm(`下次备份将读取此任务可批量核验的 ${verifyAll.count} 项云端原件，逐字节比对。实况 MOV 仅忽略容器创建和修改时间；仅时间不同的副本不会获得清理资格。不会覆盖原文件。`, { action: "排队核验" }))) return;
-    if(choice==="retry" && !await confirm(`下次备份将重新核对选中的 ${chosen.length} 项，并执行符合条件的删除或隔离规则，继续吗？`, { action: "重新核对", danger: true })) return;
-    if(choice==="dismiss" && !await confirm(`隐藏此任务当前的 ${count} 条待核验提示？不会删除照片。文件、云端版本或归属发生变化时会重新提示。`, { action: "隐藏提示" })) return;
-    if(choice==="clear" && !await confirm("只清空此任务已结束的冲突日志？待处理项和待执行选择会保留，不删除照片。", { action: "清空冲突日志", danger: true })) return;
-    setBusy(true);
-    try {
-      if(choice==="verify-all") await api("conflict-verify-all",{task_id:taskId,version,...verifyAll});
-      else if(choice==="dismiss") await api("dismiss-imports",{task_id:taskId,version,through:rows[0].id,count});
-      else if(choice==="clear") await api("conflict-clear",{task_id:taskId,version});
-      else await api("conflict-batch",{task_id:taskId,version,choice,items:chosen.map(({id,run,decision})=>({id,run,decision}))});
-      if(choice==="clear")setPages([null]);
-      reload(x=>x+1); onChange?.();
-    } catch {setMessage("操作未完成。请刷新后核对记录。");setBusy(false);}
-  }
-  const labels:Record<ConflictRow["decision"],string>={open:"待处理",keep:"已保留",save:"待另存",verify:"待核验原件",mismatch:"内容不同",retry:"待复核",allow_delete:"待执行删除",running:"执行中",changed:"条件已变化",saved:"已另存",verified:"已核实",interrupted:"待核查"};
-  const reasons=(c:ConflictRow)=>c.reason==="cleanup_recovery"
-    ? c.decision==="running" ? "已记录隔离批次，正在清理。" : "清理批次已中断。按清单核对原位置与隔离位置，只恢复仍在隔离中且原位置无同名文件的组件。"
-    : c.decision==="changed" ? "旧观察已失效，不代表当前有冲突。" :
-    c.decision==="verified" ? "已完成核对。" :
-    c.decision==="interrupted" && c.reason==="unverified" ? "核验或另存未完成，原文件已保留。下次备份会重新检查现状。" :
-    c.decision==="interrupted" && c.reason==="cleanup" ? (c.interrupted_state==="partial"
-      ? "清理执行已中断，部分文件可能已移入隔离目录。请先核对恢复清单与本地文件，确认后再关闭此记录；此操作不会移动或删除文件。"
-      : "清理执行意外中断，文件状态不明。请先核对本地文件及 .icloudpd-pruned 隔离目录，确认后再关闭此记录；此操作不会移动或删除文件。") :
-    c.decision==="mismatch" ? "本地与 iCloud 原件内容不同，已保留本地文件。" : c.reason==="cleanup" ? `${c.rule}：${c.detail}` :
-    c.reason==="size" ? `大小不一致：本地 ${c.actual} 字节，云端 ${c.expected} 字节。` :
-    c.reason==="transfer" ? "下载未完成，下次备份会重试。" : c.reason==="xmp" ? "未能生成 XMP。" :
-    c.reason==="xmp_preserved" ? "现有 XMP 与本次元数据不同，原文件已保留。" : "无法确认本地文件属于这条云端记录。";
-  const selectable=rows.filter(c=>c.reason!=="cleanup_recovery" && c.decision!=="interrupted");
-  const body=<>
-    {message && <div className="cf-message" role="status">{message} <button onClick={()=>reload(n=>n+1)}>重新读取</button></div>}
-    {imports && before===null && rows.length>0 && <button disabled={busy} onClick={()=>apply("dismiss")}>隐藏全部 {count} 条待核验提示</button>}
-    {center && verifyAll && <div className="cf-tools">
-      <button disabled={busy} onClick={()=>apply("verify-all")}>核验全部 {verifyAll.count} 项</button>
-      <span className="cf-count">包含可核验的待处理文件和报「内容不同」的实况 MOV</span>
-    </div>}
-    {center && queuedCount>0 && <div className="cf-import"><ConflictList queued onChange={onChange} taskId={taskId} version={version} count={queuedCount} latest={latest}/></div>}
-    {center && pendingImports>0 && <div className="cf-import"><ConflictList imports onChange={onChange} taskId={taskId} version={version} count={pendingImports} latest={latest}/></div>}
-    {busy && !rows.length && <div className="cf-empty">正在读取记录…</div>}
-    {!busy && !message && !rows.length && !(center && pendingImports) && <div className="cf-empty"><CheckCircle2 size={20}/>当前没有备份异常记录。</div>}
-    {(center || imports) && !!selectable.length && <div className={"cf-tools"+(chosen.length?" has-picks":"")}>
-      <button className="cf-select" type="button" disabled={busy} onClick={()=>pick(picked.length===selectable.length?[]:selectable.map(r=>r.id))}>
-        <span className={"cf-check"+(chosen.length?" filled":"")} aria-hidden="true">{chosen.length?"✓":""}</span>{picked.length===selectable.length?"取消全选":"全选本页"}</button>
-      {!!chosen.length && <><span className="cf-count">已选 {chosen.length} 项</span>
-        {chosen.every(c=>c.can_verify) && <button disabled={busy} onClick={()=>apply("verify")}>批量核验并接纳</button>}
-        {!imports && chosen.every(c=>c.decision==="open") && <button disabled={busy} onClick={()=>apply("keep")}>批量保留</button>}
-        {chosen.every(c=>c.decision==="open"&&c.can_save) && <button disabled={busy} onClick={()=>apply("save")}>批量另存</button>}
-        {chosen.every(c=>c.decision==="open"&&c.can_retry) && <button disabled={busy} onClick={()=>apply("retry")}>批量复核清理</button>}
-        {chosen.every(c=>["save","keep","retry","verify","allow_delete"].includes(c.decision)) && <button disabled={busy} onClick={()=>apply("open")}>批量撤回</button>}
-        {!chosen.every(c=>c.can_verify || c.decision==="open") && !chosen.every(c=>["save","keep","retry","verify","allow_delete"].includes(c.decision)) && <span className="cf-count">请选择相同状态的记录</span>}
-      </>}
-    </div>}
-    {rows.map(c=><div className={"cf-row"+(picked.includes(c.id)?" picked":"")} key={c.id}>
-      {(center || imports) && c.reason!=="cleanup_recovery" && c.decision!=="interrupted" && <input type="checkbox" className="cf-box" aria-label={`选择记录 ${c.id}`} checked={picked.includes(c.id)} disabled={busy} onChange={e=>pick(e.target.checked?[...picked,c.id]:picked.filter(i=>i!==c.id))}/>}
-      <div className="cf-content">
-        <div className="cf-title"><strong>{c.reason==="cleanup_recovery"?"清理批次恢复":c.path.split("/").filter(Boolean).pop()||c.path}</strong><span className={"cf-state state-"+c.decision}>{labels[c.decision]}</span></div>
-        {recovery && <p className="cf-reason">原任务：{c.task_alias} · 原备份目录：{c.folder}{c.library && ` · 图库：${c.library}`}</p>}
-        <p className="cf-reason">{reasons(c)}</p>
-        {c.decision==="allow_delete" && <p className="cf-reason">下次正式备份复核通过后，只删除此文件。</p>}
-        {c.stale_cleanup && <p className="cf-reason">这条记录来自旧任务设置，不能批准。请用当前设置运行备份，再处理新的复核记录。</p>}
-        {c.recovery_paths?.length ? <div className="cf-info cf-recovery"><strong>恢复清单</strong>
-          <ul>{c.recovery_paths.map(path=><li key={path}><code>{path}</code></li>)}</ul>
-        </div> : null}
-        <details className="cf-info"><summary>查看文件详情</summary><dl><dt>本地路径</dt><dd>{c.path}</dd>
-          {recovery && c.archive_root && <><dt>原存储目录 ID</dt><dd>{c.archive_root}</dd></>}
-          {c.asset && <><dt>云端记录</dt><dd>{c.asset}{c.version && ` · ${c.version}`}</dd></>}
-          {c.component && <><dt>组件</dt><dd>{c.component}</dd></>}{c.copy_path && <><dt>另存位置</dt><dd>{c.copy_path}</dd></>}</dl></details>
-        <div className="cf-actions">
-          {(c.reason==="cleanup_recovery" || c.reason==="cleanup") && c.decision==="interrupted" && <button disabled={busy} onClick={()=>decide(c,"acknowledge-recovery")}>确认已处理</button>}
-          {(imports || c.can_dismiss) && <button disabled={busy} onClick={()=>decide(c,"dismiss")}>保留文件，隐藏提示</button>}
-          {!imports && c.decision==="open" && <button disabled={busy} onClick={()=>decide(c,"keep")}>保留，下次复查</button>}
-          {c.can_verify && <button disabled={busy} onClick={()=>decide(c,"verify")}>下次核验并接纳</button>}
-          {["open","mismatch"].includes(c.decision) && c.can_save && <button disabled={busy} onClick={()=>decide(c,"save")}>保留旧文件，下次另存一份</button>}
-          {c.decision==="open" && c.can_retry && <button disabled={busy} onClick={()=>decide(c,"retry")}>下次复核并按规则处理</button>}
-          {c.decision==="open" && c.reason==="cleanup" && c.can_allow_delete &&
-            <button className="cf-allow-delete" disabled={busy} onClick={()=>decide(c,"allow-delete")}>放行删除</button>}
-          {c.decision==="allow_delete" && <button disabled={busy} onClick={()=>decide(c,"open")}>撤回放行</button>}
-          {["save","keep","retry","verify"].includes(c.decision) && <button disabled={busy} onClick={()=>decide(c,"open")}>撤回选择</button>}
-        </div>
-      </div>
-    </div>)}
-    {center && historyCount>0 && <div className="cf-import"><ConflictList history taskId={taskId} version={version} count={historyCount} latest={latest}/></div>}
-    {(pages.length>1||more) && <div className="cf-pages"><span>第 {pages.length} 页</span><div>
-      {pages.length>1 && <button disabled={busy} onClick={()=>setPages(p=>p.slice(0,-1))}>上一页</button>}
-      {more && <button disabled={busy||!rows.length} onClick={()=>setPages(p=>[...p,rows[rows.length-1].id])}>下一页</button>}</div></div>}
-  </>;
-  if(recovery) return <section className="cf-panel" aria-label="清理恢复">
-    <div className="cf-task"><span className="cf-task-icon"><FolderOpen size={21}/></span>
-      <div className="cf-task-name"><h2>清理恢复<span>{count} 项待核查</span></h2><small>更换目录或删除任务后，仍可在这里查看恢复清单。</small></div>
-    </div>{body}</section>;
-  if(center) return <div className="cf-panel"><div className="cf-task"><span className="cf-task-icon"><FolderOpen size={21}/></span>
-    <div className="cf-task-name"><h2>{title}<span>{count} 条活跃异常</span></h2><small>{email}</small></div>
-    <button className="cf-clear" disabled={busy||!historyCount} onClick={()=>apply("clear")}><Trash2 size={15}/>清空已结束日志</button></div>{body}</div>;
-  return <details className="cf-account" open={open} onToggle={e=>{if(e.target===e.currentTarget)setOpen(e.currentTarget.open)}}>
-      <summary>{history?"已结束日志":queued?"已排队，下次备份核验":"已有文件待核验"} · {count} 项</summary>{imports && <p>这些文件已保留，不必逐项处理。同名、同大小不能证明归属；不会据此覆盖或删除。</p>}{body}</details>;
-
-}
-
 function App() {
   const confirm = useConfirm();
   const [imported, select] = useState<NewTaskDraft>();
 
   const [conflictFilter,setConflictFilter]=useState("");
+  const [conflictSection, setConflictSection] = useState<"manual" | "queue" | "imports" | "cleanup">("manual");
   const [storageResult, reportStorage] = useState("");
   const [stateRevision,refreshState]=useState(0);
   const [noticeKey, bump] = useState(0);
@@ -1066,6 +951,7 @@ function App() {
   const [logRefreshKey, setLogRefreshKey] = useState(0);
   const [logAccountFilter, setLogAccountFilter] = useState<string>("all");
   const [clearingLogs, setClearingLogs] = useState(false);
+  const [logClearMessage, setLogClearMessage] = useState("");
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem("pj_sidebar_collapsed") === "1";
@@ -1084,8 +970,18 @@ function App() {
       return next;
     });
   }
-  const [updateModal, setUpdateModal] = useState<UpdateInfo | null>(null);
-  const autoUpdateCheckedRef = useRef(false);
+  const appVersion = raw?.appVersion || "1.1.0";
+  const updates = useUpdateCheck(api, appVersion, Boolean(raw?.login && !raw.fnosStore));
+  const updateModal = updates.offer;
+  function dismissUpdateOffer() {
+    if (!updateModal) return;
+    try {
+      sessionStorage.setItem("pj_dismissed_update", updateModal.latest_version);
+    } catch {
+      // The offer can still be dismissed for this session.
+    }
+    updates.dismissOffer();
+  }
   const [dismissedRuns, setDismissedRuns] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem("photojetty.dismissedRuns");
@@ -1113,6 +1009,7 @@ function App() {
       setAccountEditor(false);
       choose("primary");
     }
+    if (page !== index) window.scrollTo(0, 0);
     setPage(index);
   }
   function openAccountSettings(taskId: string) {
@@ -1224,31 +1121,6 @@ function App() {
     };
   }, [fragment, raw?.login, busy, readback, linkError]);
   useEffect(() => reportStorage(""), [page, raw?.login]);
-  useEffect(() => {
-    if (!raw?.login || raw.fnosStore || autoUpdateCheckedRef.current) return;
-    autoUpdateCheckedRef.current = true;
-    let alive = true;
-    api("update-check", {})
-      .then((res: UpdateInfo) => {
-        if (!alive || !res || res.error || res.has_update !== true || !res.latest_version) {
-          return;
-        }
-        try {
-          if (sessionStorage.getItem("pj_dismissed_update") === res.latest_version) {
-            return;
-          }
-        } catch {
-          // ignore storage errors
-        }
-        setUpdateModal(res);
-      })
-      .catch(() => {
-        // Silent on network or API errors; only prompt when a newer version is confirmed.
-      });
-    return () => {
-      alive = false;
-    };
-  }, [raw?.login, raw?.fnosStore]);
   const other = raw?.others?.[selected];
   const s =
     raw?.login && selected !== "primary"
@@ -1822,10 +1694,10 @@ function App() {
         className={`shell ${sidebarCollapsed ? "collapsed" : ""}`}
         style={readback ? { display: "none" } : undefined}
       >
-        <aside>
+        <aside className="workspace-sidebar">
           <div className="sidebar-head">
             <div className="brand-wrap">
-              <BrandLogo size={28} />
+              <BrandLogo size={33} />
               <div className="brand-text">
                 <strong>PhotoJetty</strong>
                 <span>v{s.appVersion || "1.2.0"}</span>
@@ -1846,11 +1718,13 @@ function App() {
               <button
                 key={i}
                 title={pages[i]}
+                aria-label={pages[i]}
                 aria-current={page === i ? "page" : undefined}
                 className={page === i ? "selected" : ""}
                 onClick={() => {
                   if (imported && i === 1) return;
                   select(undefined);
+                  if (i === 4) { setConflictFilter(""); setConflictSection("manual"); }
                   go(i);
                   error("");
                 }}
@@ -1860,27 +1734,27 @@ function App() {
               </button>
             ); })}
           </nav>
-          {!gateway && <button title="退出" onClick={() => act("logout")}>
+          {!gateway && <button className="sidebar-exit" title="退出" aria-label="退出" onClick={() => act("logout")}>
             <LogOut size={16} />
             <span className="nav-label">退出</span>
           </button>}
         </aside>
-        <main>
+        <main className="workspace-main" data-page={page}>
           <header className="top-header">
-            <div className="header-title-row">
+            <div>
               <h1>{pages[page]}</h1>
+              <p>{pageDescriptions[page]}</p>
+            </div>
+            <div className="header-status">
               <span className={`chip ${s.schedulerEnabled ? "ok" : "muted"}`}>
                 <span className={`header-status-dot ${s.schedulerEnabled ? "" : "muted"}`} />
                 {s.schedulerEnabled ? "自动调度运行中" : "手动调度"}
               </span>
-              {needsFolderAuth && (
-                <span
-                  className="chip warn clickable"
-                  onClick={() => { setSettingsTab("storage"); go(3); }}
-                >
-                  <HardDrive size={13} />
-                  尚未授权目录 · 点击前往
-                </span>
+              {needsFolderAuth && page !== 0 && (
+                <button type="button" className="chip warn"
+                  onClick={() => { setSettingsTab("storage"); go(3); }}>
+                  <HardDrive size={13} /> 授权存储目录
+                </button>
               )}
             </div>
           </header>
@@ -1888,7 +1762,7 @@ function App() {
             page === 1 && accountEditor && !imported &&
             (selected !== "primary" ||
               Object.keys(raw.others ?? {}).length > 0) && (
-              <label>
+              <label className="account-task-switcher">
                 切换账号 / 任务
                 <select
                   disabled={!!job || busy || !!imported}
@@ -1918,9 +1792,9 @@ function App() {
                 </select>
               </label>
             )}
-          {err && !challenge && <p role="alert">{err}</p>}
+          {err && !challenge && <p className="inline-error" role="alert">{err}</p>}
           {s.writeBlocked && (
-            <p role="alert">
+            <p className="inline-error" role="alert">
               运行记录无法写入，已暂停新任务。请检查状态卷的剩余空间和写入权限，修复后重启服务。
             </p>
           )}
@@ -1947,36 +1821,6 @@ function App() {
               </button>
             </section>
           )}
-          {job?.stage === "completed" && <section>账号验证已完成</section>}
-          {job?.cancelling && page !== 0 && (
-            <section role="status">正在中止，等待进程退出…</section>
-          )}
-          {job &&
-            !job.cancelling &&
-            !challenge &&
-            job.stage !== "completed" &&
-            (page !== 0 || job.action === "auth") && (
-              <section>
-                正在
-                {job.action === "auth"
-                  ? "验证账号"
-                  : job.action === "backup"
-                    ? "手动备份"
-                    : job.action === "list_names"
-                      ? "列出预计下载文件名"
-                      : job.action === "xmp_only"
-                        ? "仅写入 XMP"
-                        : "小批试备份"}
-                …{" "}
-                <button
-                  className="light"
-                  disabled={busy}
-                  onClick={() => act("cancel", { id: job.id })}
-                >
-                  中止本次
-                </button>
-              </section>
-            )}
           {page === 0 && (() => {
             const allEntries = Object.entries({ primary: raw!, ...(raw?.others ?? {}) });
             const configured = allEntries.filter(([, item]) => Boolean(item?.task));
@@ -2061,7 +1905,20 @@ function App() {
                 },
               });
             }
-            const topTodo = todoItems[0];
+            const fileTotals = configured.reduce((counts, [, item]) => ({
+              manual: counts.manual + (item.manualConflictCount ?? 0),
+              imports: counts.imports + (item.pendingImports ?? 0),
+              queued: counts.queued + (item.fileQueueCount ?? 0),
+              cleanup: counts.cleanup + cleanupPendingTotal(item.cleanupPending),
+            }), { manual: 0, imports: 0, queued: 0, cleanup: 0 });
+            const recoveryCount = raw?.cleanupRecoveryCount ?? 0;
+            const featuredRun = job || raw?.history?.find(r => r.action !== "auth");
+            const openRun = (id?: string) => {
+              setLogAccountFilter("all");
+              if (id) setSelectedRunLog(id);
+              go(2);
+            };
+            const scrollTasks = () => document.getElementById("overview-tasks")?.scrollIntoView({ block: "start" });
             const recentRuns = (raw?.history ?? []).slice(0, 6);
             const runTitle = (action: string, scheduled?: boolean) =>
               action === "auth"
@@ -2083,25 +1940,79 @@ function App() {
             };
             return (
               <>
-                {topTodo && (
-                  <div className={`alert-strip ${topTodo.tone}`} role="status">
-                    <div className="alert-strip-text">
-                      <AlertTriangle size={15} />
-                      <span className="alert-strip-msg">
-                        <strong>{todoItems.length} 项待处理：</strong>
-                        {topTodo.text}
-                        {todoItems.length > 1 ? `（另有 ${todoItems.length - 1} 项）` : ""}
-                      </span>
+                <section className="card overview-hero" aria-labelledby="overview-title">
+                  <div className="overview-run">
+                    <span className="workspace-icon"><Cloud size={19} aria-hidden="true" /></span>
+                    <div className="overview-run-copy">
+                      <div className="overview-run-title">
+                        <h2 id="overview-title">{job ? "当前运行" : featuredRun ? "最近备份" : "照片与视频备份"}</h2>
+                        {featuredRun && (
+                          <span className={`pill ${featuredRun.cancelling ? "warn" : runTone(featuredRun.stage)}`}
+                            role={job ? "status" : undefined}>
+                            {featuredRun.cancelling ? "正在中止" : stages[featuredRun.stage] || featuredRun.stage}
+                          </span>
+                        )}
+                      </div>
+                      <small>{featuredRun ? [
+                        (featuredRun.task_id && taskLookup[featuredRun.task_id]?.label) || featuredRun.account,
+                        runTitle(featuredRun.action, featuredRun.scheduled),
+                        !job && new Date(featuredRun.started * 1000).toLocaleString("zh-CN", { hour12: false }),
+                      ].filter(Boolean).join(" · ") : "将 iCloud 照片和视频备份到 NAS。"}</small>
                     </div>
-                    <button type="button" className="btn-ghost btn-sm" onClick={topTodo.onAction}>
-                      {topTodo.actionLabel}
-                    </button>
                   </div>
+                  <div className="btn-group overview-run-actions">
+                    <button type="button" className="btn-sm" onClick={job ? () => openRun(job.id) : scrollTasks}>
+                      {job ? "查看当前运行" : "查看备份任务"} <ArrowRight size={14} aria-hidden="true" />
+                    </button>
+                    {job && !job.cancelling && !challenge && job.stage !== "completed" && (
+                      <button type="button" className="btn-ghost btn-sm" disabled={busy}
+                        onClick={() => act("cancel", { id: job.id })}>
+                        中止本次
+                      </button>
+                    )}
+                    {!job && featuredRun && (
+                      <button type="button" className="btn-ghost btn-sm" onClick={() => openRun(featuredRun.id)}>
+                        <History size={14} aria-hidden="true" /> 查看最近运行
+                      </button>
+                    )}
+                  </div>
+                </section>
+
+                <div className={`overview-shortcuts${fileTotals.cleanup || recoveryCount ? " has-cleanup" : ""}`} aria-label="文件处理快捷入口">
+                  {([
+                    ...(recoveryCount ? [[ShieldCheck, recoveryCount, "项清理中断待核查",
+                      fileTotals.cleanup ? `另有 ${fileTotals.cleanup} 项清理待执行` : "查看清理恢复记录", "cleanup"] as const]
+                      : fileTotals.cleanup ? [[ShieldCheck, fileTotals.cleanup, "项清理待执行", "查看或撤回", "cleanup"] as const] : []),
+                    [AlertTriangle, fileTotals.manual, "项需要处理", "查看需人工决定的文件", "manual"],
+                    [Layers, fileTotals.queued, "项在队列中", "查看核验和重试进度", "queue"],
+                    [FolderOpen, fileTotals.imports, "项待核验", "查看已有文件与隐藏提示", "imports"],
+                  ] as const).map(([Icon, count, label, hint, target]) => (
+                    <button type="button" key={label} onClick={() => {
+                      setConflictFilter("");
+                      setConflictSection(target);
+                      go(4);
+                    }}>
+                      <span className={`workspace-icon ${(target === "manual" || target === "cleanup") && count ? "warn" : ""}`}><Icon size={18} /></span>
+                      <span><strong>{count.toLocaleString("zh-CN")} {label}</strong><small>{hint}</small></span>
+                      <ChevronRight size={15} className="overview-chevron" />
+                    </button>
+                  ))}
+                </div>
+
+                {todoItems.length > 0 && (
+                  <details className="overview-attention">
+                    <summary><ListChecks size={17} /> <strong>{todoItems.length} 项运行提醒</strong><span>{todoItems[0].text}</span></summary>
+                    <ul>{todoItems.map(item => (
+                      <li key={item.key}><span><AlertTriangle size={14} className={item.tone} />{item.text}</span>
+                        <button type="button" className="btn-ghost btn-sm" onClick={item.onAction}>{item.actionLabel}</button>
+                      </li>
+                    ))}</ul>
+                  </details>
                 )}
 
                 {needsFolderAuth && authGuideCard}
 
-                <section className="card">
+                <section id="overview-tasks" className="card overview-tasks">
                   <div className="card-head">
                     <div>
                       <h2>我的备份任务</h2>
@@ -2183,6 +2094,7 @@ function App() {
                         }
                         return (
                           <div key={id} className="task-hero-row">
+                            <span className="workspace-icon" aria-hidden="true"><Cloud size={19} /></span>
                             <div className="task-hero-info">
                               <div className="task-hero-title">
                                 <strong>{title}</strong>
@@ -2215,7 +2127,7 @@ function App() {
                                   </span>
                                 ) : null}
                               </div>
-                              <div className="task-hero-sub">{t.email} · {storeInfo.fullPath}</div>
+                              <div className="task-hero-sub" title={storeInfo.fullPath}>{t.email} · {storeInfo.fullPath}</div>
                               <div className="task-hero-plan">
                                 <Clock size={12} />
                                 {item.schedule?.manual_paused && item.schedule.rule.mode !== "manual" ? (
@@ -2359,57 +2271,28 @@ function App() {
                     ) : (
                       <div className="recent-compact-list">
                         {recentRuns.map((r) => {
-                          const ok = r.stage === "completed";
-                          const bad = failedStages.includes(r.stage);
-                          const tone = r.stage === "running" ? "info" : ok ? "ok" : bad ? "bad" : "warn";
+                          const tone = runTone(r.stage);
                           const tInfo = r.task_id ? taskLookup[r.task_id] : undefined;
                           const downloaded = r.summary?.downloaded ?? 0;
                           const deleted = r.summary?.deleted ?? 0;
                           return (
-                            <div
-                              key={r.id}
-                              className="recent-compact-row"
-                              role="button"
-                              tabIndex={0}
-                              onClick={() => {
-                                setLogAccountFilter("all");
-                                setSelectedRunLog(r.id);
-                                go(2);
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" || e.key === " ") {
-                                  setLogAccountFilter("all");
-                                  setSelectedRunLog(r.id);
-                                  go(2);
-                                }
-                              }}
-                            >
-                              <div className="recent-compact-left">
+                            <button type="button" className="recent-compact-row" key={r.id}
+                              onClick={() => openRun(r.id)}>
+                              <span className="workspace-icon" aria-hidden="true"><Clock size={17} /></span>
+                              <span className="recent-compact-left">
                                 <strong>{runTitle(r.action, r.scheduled)}</strong>
-                                <span className="recent-compact-task">{tInfo?.label || r.account || ""}</span>
-                                {r.stage === "pending_verification" || r.stage === "incomplete" ? (
-                                  <span className={`pill ${r.stage === "incomplete" ? "bad" : "warn"}`}>{stages[r.stage]}</span>
-                                ) : r.summary && (
-                                  <span className={`pill ${r.summary.scope === "full" || r.summary.scope === "baseline" ? "ok" : r.summary.scope === "partial" ? "warn" : "bad"}`}>
-                                    {r.summary.scope === "baseline" ? "基线" : r.summary.scope === "full" ? "全量" : r.summary.scope === "partial" ? "局部" : "未完成"}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="recent-compact-right">
-                                {downloaded > 0 && <span className="recent-delta">+{downloaded}</span>}
-                                {deleted > 0 && <span className="recent-delta recent-delta-del">-{deleted}</span>}
-                                <span className={`pill ${tone}`}>{stages[r.stage] || r.stage}</span>
-                                <span className="recent-time">
-                                  {new Date(r.started * 1000).toLocaleString("zh-CN", {
-                                    month: "2-digit",
-                                    day: "2-digit",
-                                    hour: "2-digit",
-                                    minute: "2-digit",
-                                    hour12: false,
-                                  })}
-                                </span>
-                              </div>
-                            </div>
+                                <small>{[
+                                  tInfo?.label || r.account,
+                                  new Date(r.started * 1000).toLocaleString("zh-CN", {
+                                    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+                                  }),
+                                  downloaded > 0 ? `新下载 ${downloaded}` : "",
+                                  deleted > 0 ? `清理 ${deleted}` : "",
+                                ].filter(Boolean).join(" · ")}</small>
+                              </span>
+                              <span className={`pill ${tone}`}>{stages[r.stage] || r.stage}</span>
+                              <ChevronRight size={14} className="overview-chevron" />
+                            </button>
                           );
                         })}
                       </div>
@@ -2543,17 +2426,18 @@ function App() {
             );
           })()}
           {page === 1 && !staleAccount && (
-            <div hidden={s.repair}>
+            <div className="configuration-page account-workspace" hidden={s.repair}>
               {!accountEditor && !imported ? (
                 <>
-                  <section className="card">
+                  <section className="card account-index">
                     <div className="card-head">
                       <div>
                         <h2>已添加的 Apple 账号</h2>
-                        <p className="hint">每个账号绑定独立任务名称、NAS 本地目录、相册与补丁开关；点击齿轮进入详细设置。</p>
+                        <p className="hint">添加或管理备份任务。选择「编辑任务设置」可调整目录、备份范围和运行计划。</p>
                       </div>
                       <div className="btn-group">
                         <button
+                          className="account-add-action"
                           disabled={!!job || busy}
                           onClick={() => {
                             if (raw?.task) {
@@ -2574,6 +2458,9 @@ function App() {
                         </button>
                       </div>
                     </div>
+                    {!raw?.task && !Object.values(raw?.others ?? {}).some(item => item.task) && (
+                      <p className="empty-note">还没有备份任务。新增任务后可选择备份目录并验证账号。</p>
+                    )}
                     <div className="account-grid">
                       {Object.entries({ primary: raw!, ...(raw?.others ?? {}) })
                         .filter(([, item]) => Boolean(item?.task))
@@ -2611,12 +2498,12 @@ function App() {
                                 </div>
                                 <button
                                   type="button"
-                                  className="icon-btn"
+                                  className="btn-ghost btn-sm account-edit-action"
                                   title="账号与备份设置"
                                   aria-label={`设置 ${title}`}
                                   onClick={() => openAccountSettings(id)}
                                 >
-                                  <Settings size={16} />
+                                  <Settings size={16} /> 编辑任务设置
                                 </button>
                               </header>
                               <dl className="account-card-meta">
@@ -2896,21 +2783,34 @@ function App() {
               )}
             </section>
           )}
-          {page === 4 && (() => {
-            const tasks=Object.entries({primary:raw!,...raw?.others}).filter(([,item])=>item.task);
-            const shown=tasks.filter(([key])=>!conflictFilter||key===conflictFilter);
-            const taskConflicts=(item: (typeof shown)[number][1])=>item.taskConflictCount??item.conflictCount??0;
-            const visible=shown.filter(([,item])=>!!conflictFilter||!!taskConflicts(item)||!!item.pendingImports||!!item.conflictHistory||!!item.queuedVerification);
-            return <div className="conflict-center">
-              <div className="cf-bar"><div><h2>异常记录</h2><p>未处理的文件会保留，其他文件继续备份。</p></div>
-                <label className="cf-filter"><SlidersHorizontal size={16}/><select aria-label="按任务筛选" value={conflictFilter} onChange={e=>setConflictFilter(e.target.value)}>
-                  <option value="">全部任务</option>{tasks.map(([key,item])=><option key={key} value={key}>{item.taskName||item.taskAlias} · {item.task!.email}</option>)}</select></label></div>
-              {!!raw?.cleanupRecoveryCount && <ConflictList recovery count={raw.cleanupRecoveryCount} onChange={()=>refreshState(n=>n+1)}/>}
-              {!visible.length && !raw?.cleanupRecoveryCount && <div className="cf-panel cf-empty"><CheckCircle2 size={21}/>当前没有备份异常记录。</div>}
-              {visible.map(([key,item])=><ConflictList onChange={()=>refreshState(n=>n+1)} key={key} center taskId={key} title={item.taskName||item.taskAlias||item.task!.folder}
-                email={item.task!.email} pendingImports={item.pendingImports} historyCount={item.conflictHistory} queuedCount={item.queuedVerification} count={taskConflicts(item)} version={item.version} latest={item.recent?.[0]?.id+":"+item.recent?.[0]?.stage}/>)}</div>;
-          })()}
-          {page === 3 && alertView && storagePanel}
+          {page === 4 && (
+            <ConflictWorkspace
+              api={api}
+              tasks={allTaskEntries.map(([id, item]) => ({
+                id,
+                version: item.version,
+                title: taskLookup[id].label,
+                email: taskLookup[id].email,
+                manual: item.manualConflictCount,
+                imports: item.pendingImports,
+                queued: item.fileQueueCount,
+                history: item.conflictHistory,
+                hidden: item.hiddenImports,
+                cleanupPending: item.cleanupPending,
+                revision: item.conflictRevision,
+              }))}
+              initialTaskId={conflictFilter}
+              initialSection={conflictSection}
+              recoveryCount={raw?.cleanupRecoveryCount ?? 0}
+              recoveryRevision={raw?.cleanupRecoveryRevision}
+              onChange={() => refreshState(n => n + 1)}
+              onOpenRun={(_taskId, runId) => {
+                setLogAccountFilter("all");
+                setSelectedRunLog(runId);
+                go(2);
+              }}
+            />
+          )}
           {page === 2 && (() => {
             const activeRunId = selectedRunLog || alertView?.runId || s.active?.id || s.history[0]?.id || "";
             const runLabel = (action: string, scheduled?: boolean) =>
@@ -2925,36 +2825,41 @@ function App() {
                       : action === "rebuild_baseline"
                         ? "重建基线"
                         : "小批试备份";
-            async function clearOneRun(rid: string) {
-              if (!await confirm("删除这条运行记录及其明细日志？已结束的冲突日志也会清空；待处理决定和照片会保留。", { action: "删除运行记录", danger: true })) return;
+            async function clearRunRecords(runId?: string) {
+              const accepted = runId
+                ? await confirm("删除这条运行记录及其明细日志？已结束的冲突日志也会清空；待处理决定和照片会保留。", { action: "删除运行记录", danger: true })
+                : await confirm("清空所有已结束的运行记录、详细日志和失败计数？已结束的冲突日志也会清空；待处理决定和照片会保留。", { action: "清空运行记录", danger: true });
+              if (!accepted) return;
+              setLogClearMessage("");
               setClearingLogs(true);
               try {
-                await api("run-logs-clear", { run_id: rid });
-                if (selectedRunLog === rid) setSelectedRunLog("");
-                set(await api("state"));
-                setLogRefreshKey((n) => n + 1);
-              } catch {
-                error("删除该运行记录失败，请确认任务不在运行中。");
-              } finally {
-                setClearingLogs(false);
-              }
-            }
-            async function clearAllLogs() {
-              if (!await confirm("清空所有已结束的运行记录、详细日志和失败计数？已结束的冲突日志也会清空；待处理决定和照片会保留。", { action: "清空运行记录", danger: true })) return;
-              setClearingLogs(true);
-              try {
-                await api("run-logs-clear", {});
-                setSelectedRunLog("");
-                set(await api("state"));
-                setLogRefreshKey((n) => n + 1);
-              } catch {
-                error("清空日志失败，请确认当前没有正在运行的任务。");
+                let result;
+                try {
+                  result = await api("run-logs-clear", runId ? { run_id: runId } : {});
+                } catch (cause) {
+                  setLogClearMessage(cause instanceof RequestRejected
+                    ? "删除请求未获接受。若任务还在运行或等待对账，请稍后重试。"
+                    : "删除结果未确认。请先重新读取运行列表，再决定是否重试。");
+                  refreshState((n) => n + 1);
+                  return;
+                }
+                if (!runId || selectedRunLog === runId) setSelectedRunLog("");
+                const retained = result.protected_runs ? "仍有计划任务等待对账，已保留其运行记录和明细。" : "";
+                try {
+                  set(await api("state"));
+                  setLogRefreshKey((n) => n + 1);
+                  if (retained) setLogClearMessage(retained);
+                } catch {
+                  setLogClearMessage(`清理已完成，但运行列表未能立即刷新。${retained}列表将自动重读。`);
+                  refreshState((n) => n + 1);
+                }
               } finally {
                 setClearingLogs(false);
               }
             }
             return (
-              <div className="settings-layout">
+              <div className="runtime-workspace">
+                {logClearMessage && <p className="status-note" role="status">{logClearMessage}</p>}
                 {(() => {
                   const effectiveFilter =
                     logAccountFilter !== "all" && taskLookup[logAccountFilter]
@@ -2963,16 +2868,18 @@ function App() {
                   const filteredHistory = effectiveFilter === "all"
                     ? runs
                     : runs.filter((r) => r.task_id === effectiveFilter);
+                  const referencedRunId = selectedRunLog || alertView?.runId;
                   const effectiveRunId =
-                    filteredHistory.some((r) => r.id === activeRunId)
-                      ? activeRunId
-                      : filteredHistory[0]?.id || "";
+                    (effectiveFilter === "all" && referencedRunId) ||
+                    (filteredHistory.some((r) => r.id === activeRunId)
+                      ? activeRunId : filteredHistory[0]?.id || "");
                   const selectedRun = filteredHistory.find((r) => r.id === effectiveRunId);
                   return (
                   <div className="logs-master-detail">
-                    <div className="logs-rail">
+                    <div className="logs-rail" aria-label="运行记录列表">
                       <div className="logs-rail-head">
-                        <strong>运行记录（{filteredHistory.length}）</strong>
+                        <h2>运行记录</h2>
+                        <span className="pill muted">{filteredHistory.length}</span>
                       </div>
                       <select
                         className="logs-filter-select"
@@ -2990,75 +2897,68 @@ function App() {
                           </option>
                         ))}
                       </select>
-                      {filteredHistory.length === 0 ? (
-                        <p className="empty-note">暂无运行记录</p>
-                      ) : (
-                        filteredHistory.slice(0, 50).map((r) => {
-                          const ok = r.stage === "completed";
-                          const bad = ["failed", "launch_failed", "event_write_failed", "storage_lost", "timeout", "incomplete", "network", "service", "limited"].includes(r.stage);
-                          const tone = r.stage === "running" ? "info" : ok ? "ok" : bad ? "bad" : "warn";
-                          const rInfo = r.task_id ? taskLookup[r.task_id] : undefined;
-                          return (
-                            <div
-                              key={r.id}
-                              className={`logs-rail-item ${effectiveRunId === r.id ? "active" : ""}`}
-                              role="button"
-                              tabIndex={0}
-                              onClick={() => setSelectedRunLog(r.id)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" || e.key === " ") setSelectedRunLog(r.id);
-                              }}
-                            >
-                              <div className="logs-rail-row">
-                                <b>{runLabel(r.action, r.scheduled)}</b>
-                                <div className="row" style={{ gap: 4 }}>
+                      <div className="logs-rail-scroll">
+                        {filteredHistory.length === 0 ? (
+                          <p className="empty-note">暂无运行记录</p>
+                        ) : (
+                          filteredHistory.map((r) => {
+                            const tone = runTone(r.stage);
+                            const rInfo = r.task_id ? taskLookup[r.task_id] : undefined;
+                            return (
+                              <div
+                                key={r.id}
+                                className={`logs-rail-item ${effectiveRunId === r.id ? "active" : ""}`}
+                              >
+                                <button
+                                  className="logs-rail-open"
+                                  type="button"
+                                  aria-pressed={effectiveRunId === r.id}
+                                  onClick={() => setSelectedRunLog(r.id)}
+                                >
+                                  <b>{runLabel(r.action, r.scheduled)}</b>
+                                  <small>{new Date(r.started * 1000).toLocaleString("zh-CN", { hour12: false })}</small>
+                                  {rInfo && <small title={rInfo.email}>{rInfo.label}</small>}
                                   <span className={`pill ${tone}`}>{stages[r.stage] || r.stage}</span>
-                                  {r.stage !== "running" && (
-                                    <button
-                                      type="button"
-                                      className="rail-delete-btn"
-                                      title="删除此条记录"
-                                      aria-label={`删除 ${runLabel(r.action, r.scheduled)}`}
-                                      disabled={clearingLogs}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void clearOneRun(r.id);
-                                      }}
-                                    >
-                                      <Trash2 size={12} />
-                                    </button>
-                                  )}
-                                </div>
+                                </button>
+                                {s.active?.id !== r.id && r.stage !== "running" && (
+                                  <button
+                                    type="button"
+                                    className="rail-delete-btn"
+                                    title="删除此条记录"
+                                    aria-label={`删除 ${runLabel(r.action, r.scheduled)}`}
+                                    disabled={clearingLogs}
+                                    onClick={() => void clearRunRecords(r.id)}
+                                  >
+                                    <Trash2 size={14} />
+                                  </button>
+                                )}
                               </div>
-                              {rInfo && (
-                                <span className="rail-account-badge">
-                                  {rInfo.label} · {rInfo.email}
-                                </span>
-                              )}
-                              <small>
-                                {new Date(r.started * 1000).toLocaleString("zh-CN", { hour12: false })}
-                                {r.summary
-                                  ? ` · ${r.summary.scope === "baseline" ? "基线已重建" : r.summary.scope === "full" ? "全量" : r.summary.scope === "partial" ? "局部" : "未完成"}`
-                                  : ""}
-                                {r.files != null && r.files > 0 ? ` · ${r.files} 个文件` : ""}
-                              </small>
-                            </div>
-                          );
-                        })
-                      )}
+                            );
+                          })
+                        )}
+                      </div>
                     </div>
                     <RunLogsPanel
                       runId={effectiveRunId}
                       active={Boolean(s.active && effectiveRunId === s.active.id)}
+                      title={effectiveRunId && !selectedRun ? "关联运行不在最近记录中" : undefined}
                       summary={selectedRun?.summary ?? null}
+                      run={selectedRun && {
+                        actionLabel: runLabel(selectedRun.action, selectedRun.scheduled),
+                        stage: selectedRun.stage,
+                        stageLabel: stages[selectedRun.stage] || selectedRun.stage,
+                        started: selectedRun.started,
+                        taskLabel: (selectedRun.task_id && taskLookup[selectedRun.task_id]?.label) || selectedRun.account,
+                      }}
                       onConflicts={() => {
                         const id = selectedRun?.task_id;
                         setConflictFilter(id && taskLookup[id] ? id : "");
+                        setConflictSection("manual");
                         go(4);
                       }}
-                      clearing={clearingLogs}
+                      clearing={clearingLogs || !!s.active}
                       refreshKey={logRefreshKey}
-                      onClear={() => void clearAllLogs()}
+                      onClear={() => void clearRunRecords()}
                     />
                   </div>
                   );
@@ -3067,90 +2967,76 @@ function App() {
             );
           })()}
           {page === 3 && (
-            <div className="settings-layout">
-              <div className="subnav" role="tablist" aria-label="系统设置分类">
-                {(
-                  [
-                    ["storage", "存储与清理"],
-                    ["smtp", "邮件通知"],
-                    ["notices", "通知记录"],
-                    ["update", "版本与更新"],
-                  ] as const
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    role="tab"
-                    aria-selected={settingsTab === key}
-                    className={settingsTab === key ? "active" : ""}
-                    onClick={() => setSettingsTab(key)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              {settingsTab === "storage" && (
-                <>
-                  {!alertView && storagePanel}
-                  <RetentionCard
-                    initial={s.retention}
+            <div className="configuration-page settings-workspace">
+              <SettingsTabs active={settingsTab} onChange={setSettingsTab} />
+              <SettingsTabPanel active={settingsTab}>
+                {settingsTab === "storage" && (
+                  <SettingsStorageLayout
+                    storage={storagePanel}
+                    retention={
+                      <RetentionCard
+                        initial={s.retention}
+                        api={api}
+                        disabled={busy || !!job}
+                        onSaved={(saved) => {
+                          set((prev) => (prev ? { ...prev, retention: saved } : prev));
+                          setLogRefreshKey((n) => n + 1);
+                          refreshNotices();
+                          void api("state").then(set).catch(() => {});
+                        }}
+                      />
+                    }
+                    trial={<TrialCleanupPanel api={api} disabled={busy || !!job} />}
+                  />
+                )}
+                {settingsTab === "smtp" && (
+                  <Smtp
                     api={api}
-                    disabled={busy || !!job}
-                    onSaved={(saved) => {
-                      set((prev: any) => (prev ? { ...prev, retention: saved } : prev));
-                      setLogRefreshKey((n) => n + 1);
-                      refreshNotices();
-                      void api("state").then(set).catch(() => {});
+                    changed={refreshNotices}
+                    transportEnabled={Boolean(s.smtpTransportEnabled)}
+                  />
+                )}
+                {settingsTab === "update" &&
+                  (s.fnosStore ? (
+                    <StoreUpdateCard currentVersion={appVersion} />
+                  ) : (
+                    <UpdateCard
+                      currentVersion={appVersion}
+                      info={updates.info}
+                      busy={updates.busy}
+                      recheck={updates.recheck}
+                      nativeHost={Boolean(s.nativeHost)}
+                    />
+                  ))}
+                {settingsTab === "notices" && (
+                  <Notices
+                    openAlert={openAlert}
+                    initialId={returnNotice}
+                    key={noticeKey + ":" + (returnNotice ?? "list")}
+                    api={api}
+                    blocked={busy || !!job}
+                    onOpenSmtp={() => setSettingsTab("smtp")}
+                    taskLabel={(id) =>
+                      (id === "primary" ? raw : raw?.others?.[id])?.taskName ||
+                      (id === "primary" ? raw : raw?.others?.[id])?.taskAlias
+                    }
+                    openTarget={async (target, taskLink, active, detail) => {
+                      const latest: State = await api("state");
+                      if (!active()) return false;
+                      set(latest);
+                      if (latest.active || !currentNoticeTarget(latest, target, detail.kind))
+                        return false;
+                      select(undefined);
+                      choose(target.id);
+                      setAccountEditor(true);
+                      error("");
+                      go(1, taskLink ? undefined : { version: target.version, event: detail.id });
+                      window.scrollTo(0, 0);
+                      return true;
                     }}
                   />
-                  <TrialCleanupPanel api={api} disabled={busy || !!job} />
-                </>
-              )}
-              {settingsTab === "smtp" && (
-                <Smtp
-                  api={api}
-                  changed={refreshNotices}
-                  transportEnabled={Boolean(s.smtpTransportEnabled)}
-                />
-              )}
-              {settingsTab === "update" &&
-                (s.fnosStore ? (
-                  <StoreUpdateCard currentVersion={s.appVersion || "1.1.0"} />
-                ) : (
-                  <UpdateCard
-                    currentVersion={s.appVersion || "1.1.0"}
-                    api={api}
-                    nativeHost={Boolean(s.nativeHost)}
-                  />
-                ))}
-              {settingsTab === "notices" && (
-                <Notices
-                  openAlert={openAlert}
-                  initialId={returnNotice}
-                  key={noticeKey + ":" + (returnNotice ?? "list")}
-                  api={api}
-                  blocked={busy || !!job}
-                  onOpenSmtp={() => setSettingsTab("smtp")}
-                  taskLabel={(id) =>
-                    (id === "primary" ? raw : raw?.others?.[id])?.taskName ||
-                    (id === "primary" ? raw : raw?.others?.[id])?.taskAlias
-                  }
-                  openTarget={async (target, taskLink, active, detail) => {
-                    const latest: State = await api("state");
-                    if (!active()) return false;
-                    set(latest);
-                    if (latest.active || !currentNoticeTarget(latest, target, detail.kind))
-                      return false;
-                    select(undefined);
-                    choose(target.id);
-                    setAccountEditor(true);
-                    error("");
-                    go(1, taskLink ? undefined : { version: target.version, event: detail.id });
-                    window.scrollTo(0, 0);
-                    return true;
-                  }}
-                />
-              )}
+                )}
+              </SettingsTabPanel>
             </div>
           )}
         </main>
@@ -3183,14 +3069,7 @@ function App() {
                   type="button"
                   className="icon-btn"
                   aria-label="关闭更新提示"
-                  onClick={() => {
-                    try {
-                      sessionStorage.setItem("pj_dismissed_update", updateModal.latest_version);
-                    } catch {
-                      // ignore storage errors
-                    }
-                    setUpdateModal(null);
-                  }}
+                  onClick={dismissUpdateOffer}
                 >
                   <X size={16} />
                 </button>
@@ -3202,14 +3081,7 @@ function App() {
                 <button
                   type="button"
                   className="btn-ghost btn-sm"
-                  onClick={() => {
-                    try {
-                      sessionStorage.setItem("pj_dismissed_update", updateModal.latest_version);
-                    } catch {
-                      // ignore storage errors
-                    }
-                    setUpdateModal(null);
-                  }}
+                  onClick={dismissUpdateOffer}
                 >
                   稍后再说
                 </button>
@@ -3217,12 +3089,7 @@ function App() {
                   type="button"
                   className="btn-ghost btn-sm"
                   onClick={() => {
-                    try {
-                      sessionStorage.setItem("pj_dismissed_update", updateModal.latest_version);
-                    } catch {
-                      // ignore storage errors
-                    }
-                    setUpdateModal(null);
+                    dismissUpdateOffer();
                     setSettingsTab("update");
                     go(3);
                   }}
