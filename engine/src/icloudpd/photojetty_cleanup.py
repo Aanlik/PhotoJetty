@@ -356,6 +356,9 @@ class Cleanup:
     def local(self, library, full):
         inv=self.inv
         require_xmp=bool(self.rules.get('prune_orphans'))
+        if require_xmp and self.rules.get('auto_delete'):
+            self.notice = '同步删除和孤立文件隔离只能选择一种，请修改任务设置。'
+            return
         rule='隔离孤立文件' if require_xmp else LOCAL_DELETE
         if not full or (rule=='隔离孤立文件' and library.library_type!='shared'):
             self.notice = '未取得所需图库的完整清单，未检查本地文件是否失去引用'
@@ -371,6 +374,11 @@ class Cleanup:
                 raise ValueError('最近删除清单不完整')
         rows=self.db.execute("""SELECT DISTINCT json_extract(resource,'$.asset') FROM inventory_reference
             WHERE (task,account,destination)=(?,?,?)""",inv.scope).fetchall()
+        # Consume the previous complete pass. A gap, interruption or upgrade
+        # cannot make an older per-asset observation count as the previous pass.
+        previous = self.db.execute(
+            "DELETE FROM cleanup_baseline WHERE task=? RETURNING run", (inv.task,)
+        ).fetchone()
         for (asset,) in rows:
             key=encode([inv.scope,inv.zone,inv.volume,inv.settings,asset])
             refs=self.refs(asset)
@@ -383,7 +391,7 @@ class Cleanup:
                 continue
             prior=self.db.execute('SELECT run FROM cleanup_absence WHERE identity=?',(key,)).fetchone()
             self.db.execute('INSERT OR REPLACE INTO cleanup_absence VALUES(?,?)',(key,inv.run))
-            if not prior or prior[0]==inv.run:
+            if not prior or prior != previous or prior[0]==inv.run:
                 continue
             media=next(((r,p) for r,p,_,_ in refs if r['component']=='AssetVersionSize:original'),None)
             rev=media[0]['version'] if media else None
@@ -398,6 +406,7 @@ class Cleanup:
             self.move_group(permit,paths.items(),remove=rule==LOCAL_DELETE)
         if rule==LOCAL_DELETE:
             self.expire_local_approvals()
+        self.db.execute("INSERT INTO cleanup_baseline(task,run) VALUES(?,?)", (inv.task,inv.run))
         if self.rules.get('prune_orphans_adopt_existing'):
             # Adoption of an unindexed file is never automatic. Restrict to flat orphan
             # candidates and re-enumerate all visible and hidden expected names before moving.

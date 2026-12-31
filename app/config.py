@@ -251,7 +251,7 @@ class Task(BaseModel):
         return uuid.uuid5(uuid.NAMESPACE_URL, f'photojetty:{self.region}:{self.email}').hex
 
     @classmethod
-    def parse(cls, values):
+    def parse(cls, values, *, reading_existing=False):
         try:
             task = cls.model_validate(values)
         except ValidationError:
@@ -276,6 +276,8 @@ class Task(BaseModel):
                 or adv.keep_icloud_recent_days is not None
                 or adv.delete_list is not None
             )
+            if adv.auto_delete and adv.prune_orphans and not reading_existing:
+                raise Invalid('同步删除和孤立文件隔离只能选择一种，请关闭其中一项。')
             if adv.auto_delete and cloud_delete:
                 raise Invalid
             if adv.prune_orphans and cloud_delete:
@@ -307,6 +309,8 @@ def quarantine_problem(task):
     a = task.advanced if task else None
     if not a or not (a.prune_orphans or a.prune_orphans_adopt_existing):
         return None
+    if a.auto_delete and a.prune_orphans:
+        return '同步删除和孤立文件隔离只能选择一种，请关闭其中一项。'
     if not a.prune_orphans:
         return 'prune_orphans_adopt_existing 需要启用 prune_orphans。'
     if a.library in (None, 'PrimarySync'):
@@ -366,6 +370,9 @@ class Config:
             version = hashlib.sha256(raw).hexdigest()
             try:
                 values = tomlkit.parse(raw.decode()).unwrap()
+                # Old dual-rule tasks must remain editable. The worker blocks both rules.
+                if issubclass(self.schema, Task):
+                    return Snapshot(version, self.schema.parse(values, reading_existing=True))
                 return Snapshot(version, self.schema.parse(values))
             except UnsupportedRetry:
                 return Snapshot(version, None, repair=True, unsupported_retry=True)

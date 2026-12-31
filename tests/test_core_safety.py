@@ -117,6 +117,95 @@ class TestTrialCleanupProtection(unittest.TestCase):
             self.assertEqual(res['freed_files'], 1)
             self.assertFalse((root / name).exists())
 
+    def test_trial_preview_rejects_added_and_replaced_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vol = _make_volume(root)
+            name = 'trial-' + 'a'*24
+            _write_owner(vol, name, 'owner')
+            photo = root/name/'photo'
+            photo.write_bytes(b'old')
+            options = dict(valid_accounts={'owner'})
+            for path in (root/name/'extra', photo):
+                before, = preview_trials(vol, **options)
+                path.write_bytes(b'new')
+                result = cleanup_trials(vol, [name], revisions={name: before['revision']}, **options)
+                self.assertEqual(result['skipped'], [name])
+                self.assertTrue(photo.exists() and (root/name/'extra').exists())
+
+    def test_trial_interruption_keeps_marker_and_can_resume(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vol = _make_volume(root)
+            name = 'trial-' + 'a'*24
+            _write_owner(vol, name, 'owner')
+            (root/name/'album').mkdir()
+            (root/name/'album'/'photo').write_bytes(b'saved')
+            (root/name/'a').write_bytes(b'first')
+            options = dict(valid_accounts={'owner'})
+            before, = preview_trials(vol, **options)
+            unlink = os.unlink
+            def interrupt(path, **kwargs):
+                if path == 'photo':
+                    raise OSError('interrupted')
+                unlink(path, **kwargs)
+            with patch('app.trial_cleanup.os.unlink', side_effect=interrupt):
+                result = cleanup_trials(vol, [name], revisions={name: before['revision']}, **options)
+            self.assertEqual(result['skipped'], [name])
+            after, = preview_trials(vol, **options)
+            self.assertEqual(after['file_count'], 1)
+            self.assertNotEqual(before['revision'], after['revision'])
+            cleanup_trials(vol, [name], revisions={name: after['revision']}, **options)
+            self.assertFalse((root/name).exists())
+
+    def test_trial_api_requires_current_preview_for_full_batch(self):
+        from fastapi.testclient import TestClient
+        from app.admin import Admin
+        from app.main import create
+        from app.scheduler import ScheduledTask
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            state, archive = root/'state', root/'archive'
+            state.mkdir()
+            archive.mkdir()
+            vol = _make_volume(archive)
+            config = cfg.Config(state/'config.toml', ScheduledTask)
+            config.save(_make_task_dict(), 'new')
+            owner = config.read().task.identity
+            for i in range(100):
+                _write_owner(vol, f'trial-{i:024x}', owner)
+            Admin(state).initialize('test-password-123')
+            app = create(state, vol, engine=lambda *args: None, manual=True, allow_http=True)
+            with TestClient(app, base_url='http://localhost') as client:
+                def post(op, payload):
+                    return client.post('/api/'+op, json=payload,
+                                       headers={'Origin':'http://localhost','X-PhotoJetty':'1'})
+                self.assertEqual(post('login', {'password':'test-password-123'}).status_code, 200)
+                rows = post('trial-cleanup-preview', {}).json()['items']
+                items = [dict(root=r['root_id'], name=r['name'], revision=r['revision']) for r in rows]
+                self.assertEqual(len(items), 100)
+                name = items[0]['name']
+                (archive/name/'late').write_bytes(b'keep')
+                self.assertEqual(post('trial-cleanup', {'names':[name]}).status_code, 409)
+                self.assertEqual(post('trial-cleanup', {'items':items+[items[0]]}).status_code, 422)
+                response = post('trial-cleanup', {'items':items})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(len(response.json()['removed']), 99)
+                self.assertEqual(response.json()['skipped'], [name])
+                self.assertEqual((archive/name/'late').read_bytes(), b'keep')
+
+    def test_legacy_dual_rule_can_be_opened_and_corrected(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)/'config.toml'
+            path.write_text('email="test@example.com"\nregion="com"\nvideos=true\nfolder="Photos"\n'
+                            '[advanced]\nlibrary="SharedSync"\nauto_delete=true\nprune_orphans=true\n')
+            config = cfg.Config(path)
+            current = config.read()
+            self.assertIn('只能选择一种', cfg.quarantine_problem(current.task))
+            config.save(_make_task_dict(advanced={'auto_delete':True}), current.version)
+            self.assertIsNone(cfg.quarantine_problem(config.read().task))
+
     def test_cleanup_refuses_unowned_or_wrong_account_dir(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1313,6 +1402,7 @@ class TestBatch2ReliabilityUpgrades(unittest.TestCase):
 
         base = {'email': 'u@example.com', 'folder': 'Photos', 'region': 'com', 'videos': True}
         cases = [
+            {'auto_delete': True, 'prune_orphans': True, 'library': 'shared'},
             {'auto_delete': True, 'delete_after_download': True},
             {'auto_delete': True, 'keep_icloud_recent_days': 30},
             {'auto_delete': True, 'delete_list': 'del.txt'},

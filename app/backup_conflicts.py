@@ -113,6 +113,7 @@ def task_settings(task):
 
 def revoke_cleanup_approvals(db, task_id):
     """Settings changes revoke queued grants, including grants for older destinations."""
+    db.execute("DELETE FROM cleanup_baseline WHERE task=?", (task_id,))
     return db.execute("""UPDATE backup_conflict SET decision='open', keep=0, claim=NULL, approval_stamp=NULL
                          WHERE task=? AND decision IN ('retry','allow_delete')""",(task_id,)).rowcount
 
@@ -333,6 +334,7 @@ def setup_inventory(db):
         END;
         UPDATE backup_conflict SET finished_at=unixepoch()
         WHERE finished_at IS NULL AND decision IN ('changed','verified','saved');
+        CREATE TABLE IF NOT EXISTS cleanup_baseline(task TEXT PRIMARY KEY, run TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS cleanup_absence(identity TEXT PRIMARY KEY, run TEXT);
         CREATE TABLE IF NOT EXISTS cleanup_request(identity TEXT PRIMARY KEY, state TEXT);
         CREATE TABLE IF NOT EXISTS inventory_scan(

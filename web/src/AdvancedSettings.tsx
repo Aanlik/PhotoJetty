@@ -785,7 +785,7 @@ export function AdvancedSettingsPanel({
               <div>
                 <strong>高危操作区：以下命令可能永久删除本地或 iCloud 云端照片</strong>
                 <small>
-                  冲突文件会保留，其他文件继续备份。删除云端和孤立文件隔离会生成并验证 XMP；同步删除本地文件不强制导出 XMP。默认全部关闭。仅在你完全理解后果、并已做好独立备份后再开启；开启前会弹出二次确认，且仅对正式备份生效。本地同步删除（--auto-delete / --prune-orphans）与删除云端选项互斥，防止双重误删。
+                  冲突文件会保留，其他文件继续备份。删除云端和孤立文件隔离会生成并验证 XMP；同步删除本地文件不强制导出 XMP。默认全部关闭。仅在你完全理解后果、并已做好独立备份后再开启；开启前会弹出二次确认，且仅对正式备份生效。同步删除与孤立文件隔离只能选择一种，且均不能与删除云端选项同时开启。
                 </small>
               </div>
             </div>
@@ -794,7 +794,7 @@ export function AdvancedSettingsPanel({
               <label className={`danger-card ${adv.auto_delete ? "on" : ""}`}>
                 <input
                   type="checkbox"
-                  disabled={!adv.auto_delete && hasCloudDelete}
+                  disabled={!adv.auto_delete && (hasCloudDelete || !!adv.prune_orphans)}
                   checked={adv.auto_delete ?? false}
                   onChange={(e) =>
                     confirmDangerToggle(
@@ -847,7 +847,7 @@ export function AdvancedSettingsPanel({
               <label className={`danger-card ${adv.prune_orphans ? "on" : ""}`}>
                 <input
                   type="checkbox"
-                  disabled={!adv.prune_orphans && hasCloudDelete}
+                  disabled={!adv.prune_orphans && (hasCloudDelete || !!adv.auto_delete)}
                   checked={adv.prune_orphans ?? false}
                   onChange={async (e) => {
                     if (!e.target.checked) {

@@ -77,6 +77,7 @@ async def exercise(url):
     if snapshots:
         Path(snapshots).mkdir(parents=True, exist_ok=True)
     unsupported = []
+    trial_count = 1
     other_cleanup = file_rows(7000,1,'cleanup',decision='allow_delete',rule='同步删除本地文件')
     pending = dict(local=1,cloud=0,isolation=0)
 
@@ -134,7 +135,12 @@ async def exercise(url):
         elif op == 'notice-list':
             result = dict(rows=[], more=False)
         elif op == 'trial-cleanup-preview':
-            result = dict(items=[dict(name='trial-' + RUN, file_count=12, total_bytes=34567890, modified_at=AT)])
+            result = dict(items=[dict(name='trial-' + f'{i:024x}', file_count=12, total_bytes=34567890,
+                                      revision=f'{i:048x}', modified_at=AT) for i in range(trial_count)])
+        elif op == 'trial-cleanup':
+            assert data['items'] == [dict(root='default',name='trial-' + f'{i:024x}',revision=f'{i:048x}')
+                                     for i in range(100)]
+            result = dict(removed=[], skipped=['changed'])
         elif op == 'update-check':
             result = {}
         else:
@@ -290,6 +296,15 @@ async def exercise(url):
             await main.get_by_label('全选试备份目录').check()
             await expect(main.get_by_role('button', name='清理所选（1）')).to_be_visible()
             assert await measure('05-trial') == edges
+            if width == 1440:
+                trial_count = 101
+                await main.get_by_role('button', name='扫描试备份目录').click()
+                await main.get_by_label('选择前 100 个目录').check()
+                await expect(main.locator('.trial-directory input').last).to_be_disabled()
+                await main.get_by_role('button', name='清理所选（100）').click()
+                await page.get_by_role('button', name='删除试备份目录', exact=True).click()
+                await expect(main.get_by_text('有 1 个目录未完成清理', exact=False)).to_be_visible()
+                trial_count = 1
             if width in (1440, 390):
                 tabs = main.get_by_role('tablist', name='系统设置分类')
                 for label in ('邮件通知', '通知记录', '版本与更新'):

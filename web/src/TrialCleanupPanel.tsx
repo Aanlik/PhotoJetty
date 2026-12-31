@@ -3,7 +3,10 @@ import { useState } from "react";
 import { FolderSearch, Trash2 } from "lucide-react";
 import { RunLogsPanel } from "./RunLogsPanel";
 
+const LIMIT = 100;
+
 type TrialItem = {
+  revision: string;
   name: string;
   file_count: number;
   total_bytes: number;
@@ -67,11 +70,14 @@ export function TrialCleanupPanel({
     setMsg("");
     try {
       const res = await api("trial-cleanup", {
-        items: chosen.map((i) => ({ root: i.root_id ?? "default", name: i.name })),
+        items: chosen.map((i) => ({ root: i.root_id ?? "default", name: i.name, revision: i.revision })),
       });
       setMsg(
         `已清理 ${res.removed?.length ?? 0} 个目录，删除 ${res.freed_files ?? 0} 个文件，释放 ${fmtBytes(res.freed_bytes ?? 0)}`,
       );
+      if (res.skipped?.length) {
+        setErr(`有 ${res.skipped.length} 个目录未完成清理。目录可能已变化或无法读写，请重新扫描后核对剩余文件。`);
+      }
       if (res.log_run_id) setLogRunId(res.log_run_id);
       const removedSet = new Set(
         (res.removed ?? []).map((r: { root_id?: string; name: string }) => `${r.root_id ?? "default"}:${r.name}`),
@@ -97,7 +103,7 @@ export function TrialCleanupPanel({
         <div>
           <h2>试备份目录</h2>
           <p className="hint">
-            仅列出 PhotoJetty 已核对归属的 <code>trial-*</code> 临时目录。清理选中的目录不会影响正式备份。
+            仅列出 PhotoJetty 已核对归属的 <code>trial-*</code> 临时目录。每次最多清理 100 个目录。扫描后内容有变化的目录将跳过。
           </p>
         </div>
         <div className="btn-group">
@@ -120,14 +126,15 @@ export function TrialCleanupPanel({
           <label className="trial-select-all">
             <input
               type="checkbox"
-              checked={chosen.length === items.length}
+              disabled={busy || disabled}
+              checked={items.slice(0, LIMIT).every((i) => selected[itemKey(i)])}
               onChange={(e) => {
                 const next: Record<string, boolean> = {};
-                if (e.target.checked) items.forEach((i) => (next[itemKey(i)] = true));
+                if (e.target.checked) items.slice(0, LIMIT).forEach((i) => (next[itemKey(i)] = true));
                 setSelected(next);
               }}
             />
-            全选试备份目录
+            {items.length > LIMIT ? "选择前 100 个目录" : "全选试备份目录"}
           </label>
           <ul aria-label="可清理的试备份目录" className="trial-directory-list">
             {items.map((item) => {
@@ -137,6 +144,7 @@ export function TrialCleanupPanel({
                   <label className="trial-directory-name">
                     <input
                       type="checkbox"
+                      disabled={busy || disabled || (!selected[key] && chosen.length >= LIMIT)}
                       checked={Boolean(selected[key])}
                       onChange={(e) =>
                         setSelected((prev) => ({ ...prev, [key]: e.target.checked }))

@@ -672,3 +672,33 @@ def test_local_cleanup_ignores_stale_inode_reuse_and_cleans_refs(backup):
         "SELECT 1 FROM inventory_reference WHERE task='primary' AND path=? AND stamp=?",
         (str(media), raw_stamp),
     ).fetchone() is None
+
+
+@pytest.mark.parametrize('gap', ['no_recent', 'disabled', 'settings_change'])
+def test_local_delete_needs_consecutive_eligible_scans(backup, gap):
+    run, root, db, task = backup
+    a, b = assets()
+    rules = {'auto_delete': True}
+    run([a,b], rules, xmp=False)
+    run([b], rules, [a], xmp=False)
+    if gap == 'no_recent':
+        run([b], rules, xmp=False)
+    elif gap == 'disabled':
+        run([a,b], {}, xmp=False)
+    else:
+        c.revoke_cleanup_approvals(db, 'primary')
+    run([b], rules, [a], xmp=False)
+    assert (root/'first.JPG').read_bytes() == b'photo'
+    run([b], rules, [a], xmp=False)
+    assert not (root/'first.JPG').exists()
+
+
+def test_legacy_combined_local_rules_do_not_move_files(backup):
+    run, root, db, task = backup
+    a, b = assets()
+    rules = {'auto_delete': True, 'prune_orphans': True}
+    run([a,b], rules)
+    for _ in range(2):
+        result, _ = run([b], rules, [a])
+        assert '只能选择一种' in result['cleanup_notice']
+    assert (root/'first.JPG').exists() and (root/'first.JPG.xmp').exists()

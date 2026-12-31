@@ -30,7 +30,7 @@ from .events import EventLog, TERMINAL
 from .retention import load_retention, save_retention
 from .run_logs import CATEGORIES as LOG_CATEGORIES
 from .discovery import DiscoveryCache, discover_account
-from .trial_cleanup import cleanup_trials, preview_trials
+from .trial_cleanup import TRIAL_DIR, cleanup_trials, preview_trials
 from .authorized_mounts import AuthorizedVolume, NoDefaultVolume, migrate_legacy_bindings, ROOT_ID, _read_regular_marker, _write_marker_nofollow, list_roots, resolve_volume
 from .update_check import check_latest_release
 from .proxy import Ingress
@@ -280,7 +280,9 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
             return JSONResponse({},403)
         if req.method == 'POST':
             length = req.headers.get('content-length','')
-            if not length.isdecimal() or len(length)>5 or int(length)>8192:
+            # A full batch includes 100 directory revisions plus root IDs and names.
+            limit = 16384 if req.scope['path'] == '/api/trial-cleanup' else 8192
+            if not length.isdecimal() or len(length)>5 or int(length)>limit:
                 return JSONResponse({},413)
         res = await call_next(req)
         res.headers['Cache-Control'] = 'no-store'
@@ -811,27 +813,23 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                 merged.sort(key=lambda r: r['modified_at'], reverse=True)
                 return {'items': merged}
             if op == 'trial-cleanup':
-                if not isinstance(data, dict) or set(data) not in ({'names'}, {'items'}):
+                # Bare names cannot identify the directory contents the user reviewed.
+                if not isinstance(data, dict) or set(data) != {'items'}:
+                    raise Conflict('请重新扫描试备份目录后再清理。')
+                items = data['items']
+                if not isinstance(items, list) or not 1 <= len(items) <= 100:
                     raise ValueError
-                grouped: dict[str, list[str]] = {}
-                if 'names' in data:
-                    names = data['names']
-                    if not isinstance(names, list) or not names or len(names) > 100:
+                grouped: dict[str, dict[str, str]] = {}
+                for entry in items:
+                    if not isinstance(entry, dict) or set(entry) != {'root', 'name', 'revision'}:
                         raise ValueError
-                    grouped['default'] = names
-                else:
-                    raw_items = data['items']
-                    if not isinstance(raw_items, list) or not raw_items or len(raw_items) > 100:
+                    rid, name, revision = entry['root'], entry['name'], entry['revision']
+                    if (not isinstance(rid, str) or (rid != 'default' and not ROOT_ID.fullmatch(rid))
+                            or not isinstance(name, str) or not TRIAL_DIR.fullmatch(name)
+                            or not isinstance(revision, str) or not re.fullmatch('[0-9a-f]{48}', revision)
+                            or name in grouped.get(rid, {})):
                         raise ValueError
-                    for entry in raw_items:
-                        if not isinstance(entry, dict) or set(entry) != {'root', 'name'}:
-                            raise ValueError
-                        rid = entry['root']
-                        name = entry['name']
-                        if (not isinstance(rid, str) or (rid != 'default' and not ROOT_ID.fullmatch(rid))
-                                or not isinstance(name, str)):
-                            raise ValueError
-                        grouped.setdefault(rid, []).append(name)
+                    grouped.setdefault(rid, {})[name] = revision
                 log_id = 'cleanup-' + secrets.token_hex(8)
 
                 def _run_cleanup():
@@ -849,11 +847,12 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         skipped = []
                         freed_bytes = 0
                         freed_files = 0
-                        for rid, names in grouped.items():
+                        for rid, revisions in grouped.items():
                             vol = resolve_volume(rid, volume, runner.state)
                             res = cleanup_trials(
                                 vol,
-                                names,
+                                list(revisions),
+                                revisions=revisions,
                                 log_fn=log_fn,
                                 valid_accounts=known_accounts,
                                 blocked=destinations.trial_guard(rid, tasks),

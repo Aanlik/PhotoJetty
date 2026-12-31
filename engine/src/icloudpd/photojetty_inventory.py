@@ -72,6 +72,10 @@ class Inventory:
         row = self.db.execute("SELECT task,account,destination,settings FROM inventory_scan WHERE run=?",
                               (self.run,)).fetchone()
         self.task, self.account, self.destination, self.settings = row
+        rules = spec.get("cleanup") or {}
+        if bool(rules.get("auto_delete")) == bool(rules.get("prune_orphans")):
+            # No single local rule is active. Never carry an older baseline across this run.
+            self.db.execute("DELETE FROM cleanup_baseline WHERE task=?", (self.task,))
         self.db.execute("UPDATE inventory_scan SET zone=? WHERE run=?",(encode(self.zone),self.run))
         self.db.execute("""UPDATE backup_conflict SET decision='changed',keep=0
                 WHERE task=? AND account=? AND decision IN ('open','keep','save','verify','mismatch')

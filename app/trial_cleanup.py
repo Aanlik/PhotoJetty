@@ -1,5 +1,7 @@
 """Preview and safely clean up verified trial-* backup directories."""
+import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -48,62 +50,96 @@ def _open_verified_root(volume) -> int:
     return root_fd
 
 
-def _stat_trial_dir(root_fd: int, name: str, *, volume=None,
-                    valid_accounts: set[str] | None = None) -> dict | None:
-    if not TRIAL_DIR.fullmatch(name):
-        return None
-    try:
-        dir_fd = os.open(name, _DIR_FLAGS, dir_fd=root_fd)
-    except OSError:
-        return None
-    try:
-        if not _has_owner_marker(dir_fd, volume=volume, name=name, valid_accounts=valid_accounts):
-            return None
-        file_count = 0
-        total_bytes = 0
-        dir_stat = os.fstat(dir_fd)
-        modified_at = int(dir_stat.st_mtime)
+def _proof(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
-        def walk(cur_fd: int, depth: int) -> bool:
-            nonlocal file_count, total_bytes, modified_at
-            with os.scandir(cur_fd) as entries:
-                for entry in entries:
-                    if depth == 0 and entry.name == '.owner':
-                        continue
-                    info = entry.stat(follow_symlinks=False)
-                    if stat.S_ISDIR(info.st_mode):
-                        if depth >= MAX_DEPTH:
-                            return False
-                        modified_at = max(modified_at, int(info.st_mtime))
-                        try:
-                            sub_fd = os.open(entry.name, _DIR_FLAGS, dir_fd=cur_fd)
-                        except OSError:
-                            return False
-                        try:
-                            if not walk(sub_fd, depth + 1):
-                                return False
-                        finally:
-                            os.close(sub_fd)
-                    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                        file_count += 1
-                        total_bytes += int(info.st_size)
-                        modified_at = max(modified_at, int(info.st_mtime))
-                    else:
-                        return False
-            return True
 
-        if not walk(dir_fd, 0):
-            return None
-        return {
-            'name': name,
-            'file_count': file_count,
-            'total_bytes': total_bytes,
-            'modified_at': modified_at,
-        }
-    except OSError:
-        return None
-    finally:
-        os.close(dir_fd)
+def _snapshot(fd, depth=0):
+    """Pin each directory while enumerating. Never follow links or cross devices."""
+    before = _proof(os.fstat(fd))
+    entries = {}
+    for name in sorted(os.listdir(fd)):
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        proof = _proof(info)
+        children = None
+        if stat.S_ISDIR(info.st_mode):
+            if depth >= MAX_DEPTH or info.st_dev != before[0]:
+                raise ValueError('unsafe directory')
+            child = os.open(name, _DIR_FLAGS, dir_fd=fd)
+            try:
+                actual, children = _snapshot(child, depth + 1)
+                if actual != proof:
+                    raise ValueError('directory changed')
+            finally:
+                os.close(child)
+        elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError('unsafe file')
+        entries[name] = (proof, children)
+    if _proof(os.fstat(fd)) != before:
+        raise ValueError('directory changed')
+    return before, entries
+
+
+def _revision(tree):
+    return hashlib.blake2b(json.dumps(tree, ensure_ascii=True).encode(), digest_size=24).hexdigest()
+
+
+def _stats(tree, *, root=False):
+    proof, entries = tree
+    count = size = 0
+    modified = proof[5]
+    for name, (entry, children) in entries.items():
+        if root and name == ".owner":
+            continue
+        if children is None:
+            count += 1
+            size += entry[4]
+            modified = max(modified, entry[5])
+        else:
+            n, total, latest = _stats((entry, children))
+            count += n
+            size += total
+            modified = max(modified, latest)
+    return count, size, modified
+
+
+def _inspect(fd, name, volume, valid_accounts):
+    if not _has_owner_marker(fd, volume=volume, name=name, valid_accounts=valid_accounts):
+        raise ValueError('invalid owner')
+    tree = _snapshot(fd)
+    if '.owner' not in tree[1]:
+        raise ValueError('missing owner')
+    count, size, modified = _stats(tree, root=True)
+    return tree, dict(name=name, file_count=count, total_bytes=size,
+                      modified_at=modified // 1_000_000_000, revision=_revision(tree))
+
+
+def _remove_snapshot(fd, tree, *, root=False):
+    """Remove only enumerated entries. Preserve the owner marker until all data is gone."""
+    proof, entries = tree
+    if _proof(os.fstat(fd)) != proof:
+        raise ValueError('directory changed')
+    for name, (expected, children) in entries.items():
+        if root and name == '.owner':
+            continue
+        if _proof(os.stat(name, dir_fd=fd, follow_symlinks=False)) != expected:
+            raise ValueError('entry changed')
+        if children is None:
+            os.unlink(name, dir_fd=fd)
+        else:
+            child = os.open(name, _DIR_FLAGS, dir_fd=fd)
+            try:
+                _remove_snapshot(child, (expected, children))
+                if not os.path.samestat(os.fstat(child), os.stat(name, dir_fd=fd, follow_symlinks=False)):
+                    raise ValueError('directory replaced')
+                os.rmdir(name, dir_fd=fd)
+            finally:
+                os.close(child)
+    if root:
+        if os.listdir(fd) != ['.owner'] or _proof(os.stat('.owner', dir_fd=fd, follow_symlinks=False)) != entries['.owner'][0]:
+            raise ValueError('directory changed')
+        os.unlink('.owner', dir_fd=fd)
 
 
 def preview_trials(volume, *, valid_accounts: set[str] | None = None,
@@ -120,21 +156,21 @@ def preview_trials(volume, *, valid_accounts: set[str] | None = None,
                 if entry.name.casefold() in protected or (blocked and blocked(entry.name)):
                     continue
                 try:
-                    info = entry.stat(follow_symlinks=False)
-                except OSError:
+                    fd = os.open(entry.name, _DIR_FLAGS, dir_fd=root_fd)
+                    try:
+                        _, item = _inspect(fd, entry.name, volume, valid_accounts)
+                    finally:
+                        os.close(fd)
+                except (OSError, ValueError):
                     continue
-                if not stat.S_ISDIR(info.st_mode):
-                    continue
-                item = _stat_trial_dir(root_fd, entry.name, volume=volume, valid_accounts=valid_accounts)
-                if item is not None:
-                    results.append(item)
+                results.append(item)
         results.sort(key=lambda r: r['modified_at'], reverse=True)
         return results
     finally:
         os.close(root_fd)
 
 
-def cleanup_trials(volume, names: list[str], *, log_fn=None,
+def cleanup_trials(volume, names: list[str], *, log_fn=None, revisions: dict[str, str] | None = None,
                    valid_accounts: set[str] | None = None,
                    protected_folders: set[str] | None = None, blocked=None) -> dict:
     """Remove only explicitly selected, verified trial-<24hex> directories."""
@@ -163,75 +199,23 @@ def cleanup_trials(volume, names: list[str], *, log_fn=None,
                     log_fn(f'跳过清理 {name}：目录正被正式任务引用', level='warn', category='delete')
                 continue
             try:
-                dir_fd = os.open(name, _DIR_FLAGS, dir_fd=root_fd)
-            except FileNotFoundError:
+                fd = os.open(name, _DIR_FLAGS, dir_fd=root_fd)
+                try:
+                    tree, item = _inspect(fd, name, volume, valid_accounts)
+                    if revisions is not None and revisions.get(name) != item['revision']:
+                        raise ValueError('preview changed')
+                    dir_files, dir_bytes = item['file_count'], item['total_bytes']
+                    _remove_snapshot(fd, tree, root=True)
+                    if not os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=root_fd, follow_symlinks=False)):
+                        raise ValueError('directory replaced')
+                    os.rmdir(name, dir_fd=root_fd)
+                finally:
+                    os.close(fd)
+            except (OSError, ValueError):
                 skipped.append(name)
+                if log_fn:
+                    log_fn(f'未完成清理 {name}：目录已变化、归属不符或读写失败，请重新扫描', level='warn', category='delete')
                 continue
-            except OSError:
-                skipped.append(name)
-                continue
-            try:
-                if not _has_owner_marker(dir_fd, volume=volume, name=name, valid_accounts=valid_accounts):
-                    skipped.append(name)
-                    if log_fn:
-                        log_fn(f'跳过清理 {name}：缺少有效归属标记 .owner', level='warn', category='delete')
-                    continue
-                def _validate_tree(cur_fd: int, depth: int) -> tuple[int, int]:
-                    files = 0
-                    total = 0
-                    with os.scandir(cur_fd) as entries:
-                        for entry in entries:
-                            info = entry.stat(follow_symlinks=False)
-                            if stat.S_ISDIR(info.st_mode):
-                                if depth >= MAX_DEPTH:
-                                    raise ValueError(f'unsafe entry in {name}')
-                                try:
-                                    sub_fd = os.open(entry.name, _DIR_FLAGS, dir_fd=cur_fd)
-                                except OSError:
-                                    raise ValueError(f'unsafe entry in {name}') from None
-                                try:
-                                    sub_files, sub_bytes = _validate_tree(sub_fd, depth + 1)
-                                    files += sub_files
-                                    total += sub_bytes
-                                finally:
-                                    os.close(sub_fd)
-                            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                                if not (depth == 0 and entry.name == '.owner'):
-                                    files += 1
-                                    total += int(info.st_size)
-                            else:
-                                raise ValueError(f'unsafe entry in {name}')
-                    return files, total
-
-                def _remove_tree(cur_fd: int, depth: int) -> None:
-                    with os.scandir(cur_fd) as entries:
-                        names_to_unlink = []
-                        subdirs = []
-                        for entry in entries:
-                            info = entry.stat(follow_symlinks=False)
-                            if stat.S_ISDIR(info.st_mode):
-                                if depth >= MAX_DEPTH:
-                                    raise ValueError(f'unsafe entry in {name}')
-                                subdirs.append(entry.name)
-                            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                                names_to_unlink.append(entry.name)
-                            else:
-                                raise ValueError(f'unsafe entry in {name}')
-                    for fname in names_to_unlink:
-                        os.unlink(fname, dir_fd=cur_fd)
-                    for dname in subdirs:
-                        sub_fd = os.open(dname, _DIR_FLAGS, dir_fd=cur_fd)
-                        try:
-                            _remove_tree(sub_fd, depth + 1)
-                        finally:
-                            os.close(sub_fd)
-                        os.rmdir(dname, dir_fd=cur_fd)
-
-                dir_files, dir_bytes = _validate_tree(dir_fd, 0)
-                _remove_tree(dir_fd, 0)
-            finally:
-                os.close(dir_fd)
-            os.rmdir(name, dir_fd=root_fd)
             removed.append({'name': name, 'file_count': dir_files, 'total_bytes': dir_bytes})
             freed_bytes += dir_bytes
             freed_files += dir_files
