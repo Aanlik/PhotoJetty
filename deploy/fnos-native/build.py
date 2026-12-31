@@ -79,6 +79,12 @@ def main() -> None:
     deps = tomllib.loads((ROOT / 'engine' / 'pyproject.toml').read_text(encoding='utf-8'))['project']['dependencies']
 
     description = ''.join((ROOT / 'docs/fnos/app-introduction.html').read_text(encoding='utf-8').splitlines())
+    notes_path = ROOT / 'docs' / 'fnos' / 'changelog' / f'{args.version}.txt'
+    changelog = ''
+    if notes_path.is_file():
+        notes = ' '.join(line.strip() for line in notes_path.read_text(encoding='utf-8').splitlines() if line.strip())
+        if notes:
+            changelog = f'changelog             = {notes}\n'
 
     with TemporaryDirectory(dir=BUILD) as tmp:
         subprocess.run([str(fnpack), 'create', args.app_id, '--template', 'native'], cwd=tmp, check=True)
@@ -92,7 +98,7 @@ def main() -> None:
 version               = {args.version}
 display_name          = PhotoJetty
 desc                  = {description}
-platform              = x86
+{changelog}platform              = x86
 os_min_version        = 1.2.1200
 source                = thirdparty
 maintainer            = PhotoJetty

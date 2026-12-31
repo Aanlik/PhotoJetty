@@ -24,13 +24,15 @@ HTTP 写请求即使不带 `Sec-Fetch-Site`，也必须带有效的 `Origin`、�
 
 默认使用 `app/deployment.py` 中的源码版本，产出 `.build/photojetty-native-<版本>.fpk`。正式发布时用 `--version` 明确指定与发布标签一致的版本号。
 
+发布前在 `docs/fnos/changelog/<版本>.txt` 编写简短的中文更新说明。构建时会把对应版本的内容合并成一行写入 FPK 根目录 `manifest` 的 `changelog` 字段；没有对应说明的构建不写入该字段。
+
 > 注意：纯原生版与旧 Docker 过渡版 `photojettyshare` 使用独立 `appname = photojetty`，不会覆盖已有运行实例。
 
 
 默认构建供手动侧载，不带商店签名。提交应用中心时，在已配置开发者证书的机器上运行：
 
 ```bash
-.venv/bin/python -B deploy/fnos-native/build.py --version 1.7.2 --channel store --signed
+.venv/bin/python -B deploy/fnos-native/build.py --version 1.7.3 --channel store --signed
 ```
 
 测试并提交对应版本的 `.build/photojetty-native-<版本>-signed.fpk`。签名失败时构建终止，不会改用调试包。
