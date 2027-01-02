@@ -209,6 +209,38 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
     catalog = Catalog(root,runner,clock)
     migrate_legacy_bindings(root, catalog, runner.db)
 
+    scan_lock = asyncio.Lock()
+
+    def scan_trials():
+        with runner.lock:
+            known = {r[0] for r in runner.db.execute('SELECT id FROM sessions')}
+            tasks = list(catalog.tasks())
+            known.update(t.identity for t in tasks)
+        destinations = Destinations(runner.state, volume)
+        merged, issues, scanned = [], [], []
+        for r in list_roots(volume, runner.state, archive_label):
+            label = r['label']
+            if not r['permission']['ok']:
+                issues.append(f'{label}：存储不可用，请检查挂载和权限。')
+                continue
+            try:
+                vol = resolve_volume(r['id'], volume, runner.state)
+                unreadable = []
+                rows = preview_trials(vol, valid_accounts=known, unreadable=unreadable,
+                                      blocked=destinations.trial_guard(r['id'], tasks))
+            except OSError:
+                issues.append(f'{label}：读取失败，请检查挂载和权限。')
+                continue
+            if unreadable:
+                issues.append(f'{label}：有 {len(unreadable)} 个目录无法读取。')
+            else:
+                scanned.append(label)
+            merged.extend({**item, 'root_id': r['id'], 'root_label': label} for item in rows)
+        if not scanned and not issues:
+            issues.append('没有可扫描的存储位置，请先配置存储。')
+        merged.sort(key=lambda r: r['modified_at'], reverse=True)
+        return dict(items=merged, issues=issues, scanned=scanned)
+
     async def maintain_history():
         await asyncio.to_thread(runner.prune_logs)
         app.state.notices.prune_old(max_age_days=load_retention(runner.state)['notice_retention_days'])
@@ -791,27 +823,10 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
             if op == 'trial-cleanup-preview':
                 if data != {}:
                     raise ValueError
-                with runner.lock:
-                    known_accounts = {r[0] for r in runner.db.execute('SELECT id FROM sessions').fetchall()}
-                    tasks = list(catalog.tasks())
-                    known_accounts.update(t.identity for t in tasks)
-                    destinations = Destinations(runner.state, volume)
-                merged = []
-                for r in list_roots(volume, runner.state, archive_label):
-                    if not r['permission']['ok']:
-                        continue
-                    try:
-                        vol = resolve_volume(r['id'], volume, runner.state)
-                        for item in preview_trials(
-                            vol,
-                            valid_accounts=known_accounts,
-                            blocked=destinations.trial_guard(r['id'], tasks),
-                        ):
-                            merged.append({**item, 'root_id': r['id'], 'root_label': r['label']})
-                    except OSError:
-                        continue
-                merged.sort(key=lambda r: r['modified_at'], reverse=True)
-                return {'items': merged}
+                if scan_lock.locked():
+                    raise Conflict('正在扫描试备份目录，请稍后重试。')
+                async with scan_lock:
+                    return await asyncio.to_thread(scan_trials)
             if op == 'trial-cleanup':
                 # Bare names cannot identify the directory contents the user reviewed.
                 if not isinstance(data, dict) or set(data) != {'items'}:
@@ -845,26 +860,38 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         )
                         removed = []
                         skipped = []
+                        partial = []
+                        failed_roots = []
                         freed_bytes = 0
                         freed_files = 0
                         for rid, revisions in grouped.items():
-                            vol = resolve_volume(rid, volume, runner.state)
-                            res = cleanup_trials(
-                                vol,
-                                list(revisions),
-                                revisions=revisions,
-                                log_fn=log_fn,
-                                valid_accounts=known_accounts,
-                                blocked=destinations.trial_guard(rid, tasks),
-                            )
+                            try:
+                                vol = resolve_volume(rid, volume, runner.state)
+                                res = cleanup_trials(
+                                    vol,
+                                    list(revisions),
+                                    revisions=revisions,
+                                    log_fn=log_fn,
+                                    valid_accounts=known_accounts,
+                                    blocked=destinations.trial_guard(rid, tasks),
+                                )
+                            except OSError:
+                                failed_roots.append(dict(root_id=rid, count=len(revisions)))
+                                skipped.extend(revisions)
+                                log_fn(f'{rid} 无法访问，跳过 {len(revisions)} 个目录，请检查挂载和授权',
+                                       level='warn')
+                                continue
                             for item in res['removed']:
                                 removed.append({**item, 'root_id': rid})
                             skipped.extend(res['skipped'])
+                            partial.extend({**item, 'root_id': rid} for item in res['partial'])
                             freed_bytes += res['freed_bytes']
                             freed_files += res['freed_files']
                         return {
                             'removed': removed,
                             'skipped': skipped,
+                            'partial': partial,
+                            'failed_roots': failed_roots,
                             'freed_bytes': freed_bytes,
                             'freed_files': freed_files,
                             'at': int(time.time()),
@@ -1004,8 +1031,8 @@ def create(root, volume, engine=execute, public=None, *, manual=False, notice_fa
                         raise Conflict('当前无法安全写入状态，请先处理存储故障。')
                     if data['scope'] not in ('task', 'account'):
                         raise ValueError
-                    catalog.delete(plans, data['version'], remove_account=data['scope'] == 'account')
-                    return {}
+                    pending = catalog.delete(plans, data['version'], remove_account=data['scope'] == 'account')
+                    return {'cleanup_pending': True} if pending else {}
                 elif op=='schedule-sync':
                     plans.retry_sync(data['version'])
                 elif op in ('save','task-add'):

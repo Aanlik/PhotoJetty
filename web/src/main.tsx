@@ -1344,6 +1344,9 @@ function App() {
         set(state);
         select(undefined);
         setAccountEditor(false);
+        if (response?.cleanup_pending) {
+          error("任务已删除，部分本地配置或登录文件未清理。请检查存储权限，重启应用后会重试。");
+        }
         refreshNotices();
         return;
       }

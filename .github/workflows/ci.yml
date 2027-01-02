@@ -62,7 +62,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: icloud-photos-downloader/icloud_photos_downloader
-          ref: 3801d2676c32f8c173c92e64026a8ce4e97cb677
+          ref: fe65bc4d62053e95157395453b33d0193de45e1f
           path: .upstream
       - uses: actions/setup-python@v5
         with:
@@ -70,10 +70,8 @@ jobs:
       - name: Exercise PhotoJetty contracts with original upstream fixtures
         run: |
           python -c "import tomllib,pathlib; print('\n'.join(tomllib.loads(pathlib.Path('engine/pyproject.toml').read_text())['project']['dependencies']))" > /tmp/engine-requirements.txt
-          pip install -r requirements.txt -r /tmp/engine-requirements.txt pytest mock freezegun vcrpy pytest-timeout
-          root=$PWD
-          cd .upstream
-          TZ=Etc/UTC PYTHONPATH="$root/engine/src:$PWD:$root" python -m pytest -q "$root/tests/upstream"
+          pip install -r requirements.txt -r /tmp/engine-requirements.txt pytest==9.2.0 mock freezegun vcrpy pytest-timeout
+          PYTHON=python sh tests/run_upstream_engine.sh .upstream --check-baseline
 
   container:
     runs-on: ubuntu-latest

@@ -47,7 +47,7 @@ from tqdm.contrib.logging import logging_redirect_tqdm
 from tzlocal import get_localzone
 
 from foundation.core import identity, map_, partial_1_1
-from icloudpd import download, exif_datetime, photojetty_inventory
+from icloudpd import download, exif_datetime, photojetty_inventory, photojetty_stage
 from icloudpd.activity import activity_log
 from icloudpd.authentication import authenticator
 from icloudpd.autodelete import autodelete_photos
@@ -161,13 +161,17 @@ def get_password_from_webui(
     _user: str,
 ) -> str | None:
     """Request password through Webui."""
+    # when a session expires during a run, nothing says that the password was accepted; being
+    # asked for one again means that it was, because a refused one restarts the sign-in
+    status_exchange.replace_status(Status.CHECKING_PASSWORD, Status.NO_INPUT_NEEDED)
     if not status_exchange.replace_status(Status.NO_INPUT_NEEDED, Status.NEED_PASSWORD):
         logger.error("Expected NO_INPUT_NEEDED, but got something else")
         return None
 
-    # Notify before the wait, which lasts until somebody opens the web UI. An error means the
-    # password is asked again right after an attempt there, so nobody has to be called.
-    if status_exchange.get_error() is None:
+    # Notify before the wait, which lasts until somebody opens the web UI, unless the password is
+    # asked again right after an attempt there
+    logger.info("Waiting for the iCloud password in the web UI")
+    if not status_exchange.is_attended():
         notificator()
 
     # wait for input
@@ -193,6 +197,9 @@ def get_password_from_webui(
 def update_password_status_in_webui(status_exchange: StatusExchange, _u: str, _p: str) -> None:
     status_exchange.replace_status(Status.CHECKING_PASSWORD, Status.NO_INPUT_NEEDED)
 
+
+# passwords that are the same every time they are read; the others are typed by somebody
+STORED_PASSWORDS = (PasswordProvider.PARAMETER, PasswordProvider.KEYRING)
 
 # Apple's code when it refuses the password (#1348, #1240)
 WRONG_PASSWORD_CODE = "-20101"
@@ -232,10 +239,13 @@ def apple_sign_in_error(error: PyiCloudFailedLoginException) -> str:
 
 
 def log_sign_in_hints(
-    logger: logging.Logger, user_config: UserConfig, error: PyiCloudFailedLoginException
+    logger: logging.Logger,
+    user_config: UserConfig,
+    error: PyiCloudFailedLoginException,
+    asks_in_webui: bool = False,
 ) -> None:
     """What to try after Apple refused the password"""
-    if error.password_provider == PasswordProvider.KEYRING.value:
+    if error.password_provider == PasswordProvider.KEYRING.value and not asks_in_webui:
         logger.info(
             "The password came from the keyring and may be out of date; remove it with "
             "`icloud --username %s --delete-from-keyring` and run icloudpd again to enter it",
@@ -2190,6 +2200,7 @@ def core_single_run(
     listing_incomplete = False
     rebuild_baseline = os.environ.get("PHOTOJETTY_REBUILD_BASELINE") == "1"
     summary_path = os.environ.get("PHOTOJETTY_SUMMARY_PATH")
+    stage = photojetty_stage.StageState(managed=bool(summary_path))
     asset_results: dict[str, str] = {}
     new_files: set[str] = set()
     def write_summary(complete: bool) -> None:
@@ -2198,6 +2209,11 @@ def core_single_run(
             for result in asset_results.values():
                 if result in counts:
                     counts[result] += 1
+            if stage.pending:
+                summary_stats["cleanup_notice"] = "临时目录未清理完毕，本轮已暂停自动清理，请检查目录内容和存储权限"
+                summary_stats["inventory_complete"] = False
+            if not complete:
+                summary_stats["inventory_complete"] = False
             _write_run_summary(summary_path, {
                 **summary_stats,
                 **{f"assets_{key}": value for key, value in counts.items()},
@@ -2215,6 +2231,29 @@ def core_single_run(
     deleted_records: set[str] = set()
     sidecars: SidecarTracker | None = None
     planned_download_sizes: dict[str, int] = {}
+
+    # stored passwords that Apple refused in this run
+    refused_passwords: set[str] = set()
+    # the last password given to Apple, and where it came from
+    given: tuple[PasswordProvider, str] | None = None
+
+    def read_password(
+        provider: PasswordProvider, read: Callable[[str], str | None], username: str
+    ) -> str | None:
+        nonlocal given
+        password = read(username)
+        if password and provider in STORED_PASSWORDS and password in refused_passwords:
+            return None  # ask the next provider
+        if password:
+            given = (provider, password)
+        return password
+
+    # A failed sign-in is only repeated with new input: something was entered in the web UI or
+    # the console, or the refused password is left out. Anything else ends the run, because
+    # repeating it right away floods Apple, which can lock the account. `attended`: that input
+    # was just given, so nobody has to be called; after the sign-in it can be hours old
+    error_to_show: str | None = None
+    attended = False
     while True:  # retry loop (not watch - only for immediate retries)
         summary_stats: dict[str, Any] = {
             "assets_scanned": 0,
@@ -2227,8 +2266,10 @@ def core_single_run(
             "rebuilt_bound": 0,
             "early_stopped": False,
         }
+        status_exchange.restart_sign_in(error_to_show, attended)
+        signed_in = False
+        finished = False
         auto_delete_manifest: AutoDeleteManifest | None = None
-        authenticated = False
         prune_snapshot: PruneSnapshot | None = None
         inventory = None
         cleanup = None
@@ -2237,13 +2278,14 @@ def core_single_run(
         def append_response(captured: List[Mapping[str, Any]], response: Mapping[str, Any]) -> None:
             captured.append(response)
 
+        stage_token = photojetty_stage.current.set(stage)
         try:
             icloud = (authenticate or authenticator)(
                 logger,
                 global_config.domain,
                 {
-                    provider.value: functions
-                    for provider, functions in password_providers_dict.items()
+                    provider.value: (partial(read_password, provider, read), save)
+                    for provider, (read, save) in password_providers_dict.items()
                 },
                 global_config.mfa_provider,
                 status_exchange,
@@ -2256,6 +2298,10 @@ def core_single_run(
                 user_config.ignore_indexing_state,
                 global_config.mfa_auto_push,
             )
+            signed_in = True
+            refused_passwords.clear()  # for a session that expires later in this run
+            error_to_show, attended = None, False
+            status_exchange.restart_sign_in()
 
             # dump captured responses for debugging
             # dump_responses(logger.debug, captured_responses)
@@ -2268,7 +2314,6 @@ def core_single_run(
                 return 0
 
             else:
-                authenticated = True
                 photos_service = icloud.photos
 
                 if user_config.list_libraries:
@@ -2299,9 +2344,11 @@ def core_single_run(
 
                 library_object.ensure_indexing_checked()
                 if spec := os.environ.get("PHOTOJETTY_INVENTORY"):
-                    inventory = photojetty_inventory.Inventory(json.loads(spec), library_object.zone_id)
+                    inventory_spec = json.loads(spec)
+                    stage.pending |= bool(inventory_spec.get("scratch_pending"))
+                    inventory = photojetty_inventory.Inventory(inventory_spec, library_object.zone_id)
                     inventory_token = photojetty_inventory.active.set(inventory)
-                    if rules := json.loads(spec).get("cleanup"):
+                    if rules := inventory_spec.get("cleanup"):
                         from icloudpd.photojetty_cleanup import Cleanup
                         cleanup = Cleanup(inventory,rules)
 
@@ -2533,11 +2580,22 @@ def core_single_run(
                                 if inventory is not None:
                                     inventory.asset(item)
                                 passer_result = passer(item)
-                                download_result = (
-                                    download_photo(consecutive_files_found, item)
-                                    if passer_result
-                                    else NOT_DOWNLOADED
-                                )
+                                try:
+                                    download_result = (
+                                        download_photo(consecutive_files_found, item)
+                                        if passer_result
+                                        else NOT_DOWNLOADED
+                                    )
+                                except OSError as error:
+                                    # Requests errors inherit OSError but use the bounded stream retry policy.
+                                    if not stage.managed or isinstance(error, RequestException):
+                                        raise
+                                    asset_results[item._asset_record["recordName"]] = "failed"
+                                    logger.error("备份存储读写失败，停止本轮下载，请检查空间、挂载和权限（%s，errno=%s）",
+                                                 type(error).__name__, error.errno)
+                                    return 1
+                                if stage.pending:
+                                    auto_delete_complete = prune_complete = False
                                 if summary_path:
                                     record_id = item._asset_record["recordName"]
                                     album_records.add(record_id)
@@ -2565,6 +2623,9 @@ def core_single_run(
                                     asset_results[record_id] = outcome
                                     if cleanup and passer_result:
                                         cleanup.remember(item,outcome)
+                                if stage.storage_failed:
+                                    logger.error("存储不可写，停止本轮下载，请检查剩余空间和挂载状态")
+                                    return 1
                                 if auto_delete_manifest is not None and auto_delete_complete:
                                     try:
                                         record_id = item._asset_record["recordName"]
@@ -2723,6 +2784,8 @@ def core_single_run(
                                             ),
                                         )
 
+                                if stage.pending:
+                                    should_delete = False
                                 if should_delete and sidecars is not None:
                                     if not sidecars.can_delete(download_result.expected_paths):
                                         logger.warning(
@@ -3074,7 +3137,7 @@ def core_single_run(
                                     return 1
                         if rebuild_baseline and not rebuild_saved:
                             return 1
-                if cleanup and not user_config.dry_run:
+                if cleanup and not user_config.dry_run and not stage.pending:
                     if listing_incomplete or not summary_stats.get('inventory_complete') and (
                             cleanup.rules.get('auto_delete') or cleanup.rules.get('prune_orphans')):
                         cleanup.notice = "本轮云端清单不足以验证清理范围"
@@ -3092,6 +3155,7 @@ def core_single_run(
                     summary_stats["cleanup_held"]=cleanup.held
                     summary_stats["files_deleted"]+=cleanup.done
                     summary_stats["files_quarantined"]=cleanup.quarantined
+            finished = True
         except AutoDeleteLockError as error:
             logger.warning("Skipping overlapping auto-delete run: %s", error)
             return 1
@@ -3099,24 +3163,33 @@ def core_single_run(
             sign_in_error = apple_sign_in_error(error)
             logger.error(sign_in_error)
             service_error = apple_service_error(error)
-            if service_error is not None and service_error[1] == WRONG_PASSWORD_CODE:
-                log_sign_in_hints(logger, user_config, error)
+            wrong_password = service_error is not None and service_error[1] == WRONG_PASSWORD_CODE
+            ask_again = (
+                wrong_password and PasswordProvider.WEBUI in global_config.password_providers
+            )
+            if wrong_password:
+                log_sign_in_hints(logger, user_config, error, ask_again)
             if captured_responses:
                 logger.debug("Sign-in requests and responses (for a bug report):")
             dump_responses(logger.debug, captured_responses)
-            if PasswordProvider.WEBUI in global_config.password_providers:
-                update_auth_error_in_webui(status_exchange, sign_in_error)
+            if update_auth_error_in_webui(status_exchange, sign_in_error):
+                # it was entered in the web UI, which asks again
+                error_to_show, attended = sign_in_error, not signed_in
                 continue
-            else:
-                return 1
+            if ask_again and given is not None:
+                provider, password = given
+                if provider in STORED_PASSWORDS:
+                    refused_passwords.add(password)
+                error_to_show, attended = sign_in_error, False
+                continue
+            return 1
         except PyiCloudFailedMFAException as error:
             logger.error(str(error))
             dump_responses(logger.debug, captured_responses)
-            if global_config.mfa_provider == MFAProvider.WEBUI:
-                update_auth_error_in_webui(status_exchange, str(error))
+            if update_auth_error_in_webui(status_exchange, str(error)):
+                error_to_show, attended = str(error), not signed_in
                 continue
-            else:
-                return 1
+            return 1
         except (
             PyiCloudServiceNotActivatedException,
             PyiCloudServiceUnavailableException,
@@ -3125,19 +3198,10 @@ def core_single_run(
         ) as error:
             logger.error(error)
             dump_responses(logger.debug, captured_responses)
-            # webui will display error and wait for password again
-            if (
-                PasswordProvider.WEBUI in global_config.password_providers
-                or global_config.mfa_provider == MFAProvider.WEBUI
-            ):
-                if update_auth_error_in_webui(status_exchange, str(error)):
-                    # retry if it was during auth
-                    continue
-                else:
-                    pass
-            else:
-                pass
-            # In single run mode, return error after webui retry attempts
+            if update_auth_error_in_webui(status_exchange, str(error)):
+                # it happened while something from the web UI was checked: it asks again
+                error_to_show, attended = str(error), not signed_in
+                continue
             return 1
         except (
             ChunkedEncodingError,
@@ -3145,11 +3209,17 @@ def core_single_run(
             StreamConsumedError,
             UnrewindableBodyError,
         ) as error:
-            logger.debug(error)
-            write_summary(False)
-            if archive is not None and (retry_fd is None or not authenticated):
+            if not signed_in:
+                write_summary(False)
+                logger.error("Connection to iCloud was interrupted during the sign-in: %s", error)
+                if update_auth_error_in_webui(status_exchange, str(error)):
+                    error_to_show, attended = str(error), True
+                    continue
                 return 1
-            if retry_fd is not None and authenticated:
+            logger.debug(error)
+            if archive is not None and retry_fd is None:
+                return 1
+            if retry_fd is not None:
                 delay = next(delays, None)
                 if delay is None:
                     logger.error("Stream retry budget exhausted (%s)", type(error).__name__)
@@ -3183,9 +3253,16 @@ def core_single_run(
             dump_responses(logger.debug, captured_responses)
             raise
         finally:
+            photojetty_stage.current.reset(stage_token)
+            if signed_in and not finished and not user_config.auth_only:
+                write_summary(False)
             if inventory is not None:
                 photojetty_inventory.active.reset(inventory_token)
-                inventory.close()
+                try:
+                    if stage.pending:
+                        inventory.invalidate_baseline()
+                finally:
+                    inventory.close()
             if auto_delete_manifest is not None:
                 try:
                     auto_delete_manifest.close()

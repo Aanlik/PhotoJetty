@@ -135,12 +135,15 @@ async def exercise(url):
         elif op == 'notice-list':
             result = dict(rows=[], more=False)
         elif op == 'trial-cleanup-preview':
-            result = dict(items=[dict(name='trial-' + f'{i:024x}', file_count=12, total_bytes=34567890,
+            result = dict(issues=['存储二：读取失败，请检查挂载和权限。'], items=[dict(root_id='ext-aaaaaaaaaaaa' if i == 1 else 'default',
+                                      root_label='离线相册' if i == 1 else '主相册',
+                                      name='trial-' + f'{i:024x}', file_count=12, total_bytes=34567890,
                                       revision=f'{i:048x}', modified_at=AT) for i in range(trial_count)])
         elif op == 'trial-cleanup':
-            assert data['items'] == [dict(root='default',name='trial-' + f'{i:024x}',revision=f'{i:048x}')
+            assert data['items'] == [dict(root='ext-aaaaaaaaaaaa' if i == 1 else 'default',name='trial-' + f'{i:024x}',revision=f'{i:048x}')
                                      for i in range(100)]
-            result = dict(removed=[], skipped=['changed'])
+            result = dict(removed=[], skipped=['changed', 'offline'], partial=[dict(file_count=1)],
+                          failed_roots=[dict(root_id='ext-aaaaaaaaaaaa', count=1)], freed_files=1, freed_bytes=5)
         elif op == 'update-check':
             result = {}
         else:
@@ -293,6 +296,7 @@ async def exercise(url):
             assert trial['y'] >= policy['y'] + policy['height']
             assert all(abs(trial[key] - policy[key]) <= 1 for key in ('x', 'width'))
             await main.get_by_role('button', name='扫描试备份目录').click()
+            await expect(main.get_by_text('存储二：读取失败，请检查挂载和权限。')).to_be_visible()
             await main.get_by_label('全选试备份目录').check()
             await expect(main.get_by_role('button', name='清理所选（1）')).to_be_visible()
             assert await measure('05-trial') == edges
@@ -303,7 +307,10 @@ async def exercise(url):
                 await expect(main.locator('.trial-directory input').last).to_be_disabled()
                 await main.get_by_role('button', name='清理所选（100）').click()
                 await page.get_by_role('button', name='删除试备份目录', exact=True).click()
-                await expect(main.get_by_text('有 1 个目录未完成清理', exact=False)).to_be_visible()
+                await expect(main.get_by_text('有 2 个目录未完成清理', exact=False)).to_be_visible()
+                await expect(main.get_by_text('「离线相册」无法访问，跳过 1 个目录', exact=False)).to_be_visible()
+                await expect(main.get_by_text('其中 1 个目录已删除文件', exact=False)).to_be_visible()
+                await expect(main.get_by_text('删除 1 个文件', exact=False)).to_be_visible()
                 trial_count = 1
             if width in (1440, 390):
                 tabs = main.get_by_role('tablist', name='系统设置分类')

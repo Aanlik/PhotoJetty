@@ -702,3 +702,102 @@ def test_legacy_combined_local_rules_do_not_move_files(backup):
         result, _ = run([b], rules, [a])
         assert '只能选择一种' in result['cleanup_notice']
     assert (root/'first.JPG').exists() and (root/'first.JPG.xmp').exists()
+
+
+def test_private_directory_failure_defers_managed_deletion(backup):
+    run, root, db, task = backup
+    a, b = assets()
+    original = os.rmdir
+    refused = []
+
+    def locked(path, *args, **kwargs):
+        if not refused and Path(path).name.startswith('.photojetty-'):
+            refused.append(path)
+            raise PermissionError('locked')
+        return original(path, *args, **kwargs)
+
+    with patch('os.rmdir', locked):
+        result, remove = run([a, b], {'delete_after_download': True})
+    assert refused and result['assets_downloaded'] == 2
+    assert result['cleanup_notice'] and not result['inventory_complete']
+    assert (root/'second.JPG').read_bytes() == b'photo'
+    remove.assert_not_called()
+
+
+@pytest.mark.parametrize('mode', ['auto_delete', 'prune_orphans'])
+@pytest.mark.parametrize('restored', [True, False])
+def test_staging_gap_restarts_both_confirmations(backup, monkeypatch, mode, restored):
+    from app import scratch
+    run, root, db, task = backup
+    scratch.init(db)
+    monkeypatch.setenv('PHOTOJETTY_STAGE_DB', str(root.parent/'runtime.db'))
+    a, b = assets()
+    third = shared((2,))[0]
+    third._master_record['recordName'] = 'third.jpg'
+    third._master_record['fields']['filenameEnc']['value'] = 'third.jpg'
+    rules = {mode: True}
+    media = root/'first.JPG'
+    run([a, b], rules)
+    run([b], rules, [a])
+    assert media.exists()
+    with patch('os.rmdir', side_effect=PermissionError('locked')):
+        result, _ = run(([a] if restored else []) + [b, third], rules, [] if restored else [a])
+    assert result['cleanup_notice'] and media.exists()
+    assert not db.execute('SELECT 1 FROM cleanup_baseline').fetchone()
+    if restored:
+        assert not db.execute('SELECT 1 FROM cleanup_absence').fetchone()
+    assert scratch.recover(db, [root], lambda: None) == 0
+    run([b, third], rules, [a])
+    assert media.exists()
+    last, _ = run([b, third], rules, [a])
+    assert not media.exists()
+    assert last['files_deleted' if mode == 'auto_delete' else 'files_quarantined'] > 0
+
+
+def test_foreign_staging_files_hold_cloud_deletion(backup, monkeypatch, caplog):
+    from app import scratch
+    from icloudpd import photojetty_stage
+    run, root, db, task = backup
+    scratch.init(db)
+    monkeypatch.setenv('PHOTOJETTY_STAGE_DB', str(root.parent/'runtime.db'))
+    create = photojetty_stage.mkdtemp
+    foreign = []
+
+    def unexpected(**kwargs):
+        path = create(**kwargs)
+        foreign.append(Path(path)/'new.file')
+        foreign[-1].write_bytes(b'keep')
+        return path
+
+    with patch.object(photojetty_stage, 'mkdtemp', unexpected):
+        result, remove = run(list(assets()), {'delete_after_download': True})
+    remove.assert_not_called()
+    assert result['cleanup_notice'] and not result['inventory_complete']
+    assert '临时目录清理失败' in caplog.text
+    assert len(foreign) == scratch.recover(db, [root], lambda: None) > 0
+    for entry in foreign:
+        assert entry.read_bytes() == b'keep'
+        entry.unlink()
+    assert scratch.recover(db, [root], lambda: None) == 0
+    assert not db.execute('SELECT 1 FROM download_scratch').fetchone()
+    third = shared((2,))[0]
+    third._asset_record["recordChangeTag"] = "r1"
+    third._master_record['recordName'] = 'third.jpg'
+    third._master_record['fields']['filenameEnc']['value'] = 'third.jpg'
+    normal, remove = run([*assets(), third], {'delete_after_download': True})
+    assert 'cleanup_notice' not in normal
+    assert [call.args[2]._asset_record['recordName'] for call in remove.call_args_list] == ['A2']
+
+
+def test_positive_sighting_during_partial_scan_revokes_prior_absence(backup):
+    run, root, db, task = backup
+    a, b = assets()
+    rules = {'auto_delete': True}
+    run([a, b], rules)
+    run([b], rules, [a])
+    run([a, b], rules, limits=('--recent', '1'))
+    assert not db.execute('SELECT 1 FROM cleanup_absence').fetchone()
+    first, _ = run([b], rules, [a])
+    assert first['files_deleted'] == 0 and (root/'first.JPG').exists()
+    run([b], rules, [a])
+    assert not (root/'first.JPG').exists()

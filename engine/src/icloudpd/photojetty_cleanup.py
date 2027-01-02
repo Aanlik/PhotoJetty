@@ -380,7 +380,7 @@ class Cleanup:
             "DELETE FROM cleanup_baseline WHERE task=? RETURNING run", (inv.task,)
         ).fetchone()
         for (asset,) in rows:
-            key=encode([inv.scope,inv.zone,inv.volume,inv.settings,asset])
+            key=inv.absence_key(asset)
             refs=self.refs(asset)
             if asset in visible or any(r['master'] in active for r,*_ in refs):
                 self.db.execute('DELETE FROM cleanup_absence WHERE identity=?',(key,))

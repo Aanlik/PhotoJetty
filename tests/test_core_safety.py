@@ -152,11 +152,33 @@ class TestTrialCleanupProtection(unittest.TestCase):
             with patch('app.trial_cleanup.os.unlink', side_effect=interrupt):
                 result = cleanup_trials(vol, [name], revisions={name: before['revision']}, **options)
             self.assertEqual(result['skipped'], [name])
+            self.assertEqual((result['freed_files'], result['freed_bytes']), (1, 5))
+            self.assertEqual(result['partial'], [dict(name=name, file_count=1, total_bytes=5)])
             after, = preview_trials(vol, **options)
             self.assertEqual(after['file_count'], 1)
             self.assertNotEqual(before['revision'], after['revision'])
             cleanup_trials(vol, [name], revisions={name: after['revision']}, **options)
             self.assertFalse((root/name).exists())
+
+    def test_failed_rmdir_restores_only_empty_trial(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vol = _make_volume(root)
+            name = 'trial-' + 'c'*24
+            _write_owner(vol, name, 'owner')
+            options = dict(valid_accounts={'owner'})
+            before, = preview_trials(vol, **options)
+            with patch('app.trial_cleanup.os.rmdir', side_effect=PermissionError()):
+                cleanup_trials(vol, [name], revisions={name: before['revision']}, **options)
+            after, = preview_trials(vol, **options)
+            self.assertEqual(after['file_count'], 0)
+            def incoming(*args, **kwargs):
+                (root/name/'new').write_bytes(b'keep')
+                raise OSError()
+            with patch('app.trial_cleanup.os.rmdir', side_effect=incoming):
+                cleanup_trials(vol, [name], revisions={name: after['revision']}, **options)
+            self.assertFalse((root/name/'.owner').exists())
+            self.assertEqual((root/name/'new').read_bytes(), b'keep')
 
     def test_trial_api_requires_current_preview_for_full_batch(self):
         from fastapi.testclient import TestClient
@@ -182,6 +204,22 @@ class TestTrialCleanupProtection(unittest.TestCase):
                     return client.post('/api/'+op, json=payload,
                                        headers={'Origin':'http://localhost','X-PhotoJetty':'1'})
                 self.assertEqual(post('login', {'password':'test-password-123'}).status_code, 200)
+                import threading
+                request_threads = []
+                worker_threads = []
+                def roots(*args):
+                    worker_threads.append(threading.get_ident())
+                    return [dict(id='default', label='NAS', permission={'ok':False})]
+                from app import main
+                original = main.asyncio.to_thread
+                async def track(fn, *args, **kwargs):
+                    request_threads.append(threading.get_ident())
+                    return await original(fn, *args, **kwargs)
+                with patch('app.main.list_roots', roots), patch('app.main.asyncio.to_thread', track):
+                    result = post('trial-cleanup-preview', {}).json()
+                self.assertIn('NAS', result['issues'][0])
+                self.assertTrue(request_threads)
+                self.assertNotIn(worker_threads[0], request_threads)
                 rows = post('trial-cleanup-preview', {}).json()['items']
                 items = [dict(root=r['root_id'], name=r['name'], revision=r['revision']) for r in rows]
                 self.assertEqual(len(items), 100)
@@ -194,6 +232,44 @@ class TestTrialCleanupProtection(unittest.TestCase):
                 self.assertEqual(len(response.json()['removed']), 99)
                 self.assertEqual(response.json()['skipped'], [name])
                 self.assertEqual((archive/name/'late').read_bytes(), b'keep')
+
+    def test_trial_cleanup_keeps_totals_when_mount_disappears(self):
+        from fastapi.testclient import TestClient
+        from app.admin import Admin
+        from app.main import create
+        from app.scheduler import ScheduledTask
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            state, archive = root/'state', root/'archive'
+            state.mkdir()
+            archive.mkdir()
+            vol = _make_volume(archive)
+            config = cfg.Config(state/'config.toml', ScheduledTask)
+            config.save(_make_task_dict(), 'new')
+            owner = config.read().task.identity
+            Admin(state).initialize('test-password-123')
+            app = create(state, vol, engine=lambda *args: None, manual=True, allow_http=True)
+            headers = {'Origin': 'http://localhost', 'X-PhotoJetty': '1'}
+            with TestClient(app, base_url='http://localhost', headers=headers) as client:
+                self.assertEqual(client.post('/api/login', json={'password':'test-password-123'}).status_code, 200)
+                for offline_first in (True, False):
+                    name = 'trial-' + '1'*24
+                    _write_owner(vol, name, owner)
+                    photo = archive/name/'a.jpg'
+                    photo.write_bytes(b'test')
+                    row, = client.post('/api/trial-cleanup-preview', json={}).json()['items']
+                    good = dict(root='default', name=name, revision=row['revision'])
+                    offline = dict(root='ext-aaaaaaaaaaaa', name=name, revision='a'*48)
+                    items = [offline, good] if offline_first else [good, offline]
+                    response = client.post('/api/trial-cleanup', json=dict(items=items))
+                    self.assertEqual(response.status_code, 200)
+                    result = response.json()
+                    self.assertEqual((result['freed_files'], result['freed_bytes']), (1, 4))
+                    self.assertEqual(result['removed'][0]['root_id'], 'default')
+                    self.assertEqual(result['skipped'], [name])
+                    self.assertEqual(result['failed_roots'], [dict(root_id=offline['root'], count=1)])
+                    self.assertFalse(photo.exists())
 
     def test_legacy_dual_rule_can_be_opened_and_corrected(self):
         with tempfile.TemporaryDirectory() as td:

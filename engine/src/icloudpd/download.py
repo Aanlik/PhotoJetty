@@ -18,7 +18,7 @@ from requests.exceptions import ConnectionError as RequestsConnectionError
 from tzlocal import get_localzone
 
 # Import the constants object so that we can mock WAIT_SECONDS in tests
-from icloudpd import constants, photojetty_inventory
+from icloudpd import constants, photojetty_inventory, photojetty_stage
 from pyicloud_ipd.asset_version import AssetVersion, calculate_version_filename
 from pyicloud_ipd.base import PyiCloudService
 from pyicloud_ipd.exceptions import (
@@ -150,7 +150,8 @@ def mkdirs_for_path(logger: logging.Logger, download_path: str) -> bool:
         download_dir = os.path.dirname(download_path)
         os.makedirs(name=download_dir, exist_ok=True)
         return True
-    except OSError:
+    except OSError as error:
+        photojetty_stage.check_storage(error)
         logger.error(
             "Could not create folder %s",
             download_dir,
@@ -315,8 +316,7 @@ def download_media(
     # Only continue partial responses from this invocation. An old file in a
     # shared destination is not proof of provenance, even with the right name.
     if not dry_run:
-        from icloudpd.photojetty_stage import staging as private_stage
-        with private_stage(os.path.dirname(download_path) or ".", ".photojetty-", "media" + temp_suffix) as staging:
+        with photojetty_stage.staging(os.path.dirname(download_path) or ".", ".photojetty-", "media" + temp_suffix) as staging:
             return _download_to_temp(logger, dry_run, icloud, photo, download_path, version,
                                      size, filename_builder, os.path.join(staging, "media" + temp_suffix))
     return _download_to_temp(logger, dry_run, icloud, photo, download_path, version,
@@ -334,12 +334,10 @@ def _download_to_temp(logger, dry_run, icloud, photo, download_path, version, si
     started_over = False
     while True:
         try:
-            append_mode, current_size = _validate_or_discard_partial(
-                logger,
-                temp_download_path,
-                download_path,
-                version.size,
-                dry_run,
+            # The real writer starts in an empty private directory. A preview
+            # must not infer a Range offset from unrelated public files.
+            append_mode, current_size = (False, 0) if dry_run else _validate_or_discard_partial(
+                logger, temp_download_path, download_path, version.size, dry_run
             )
             if append_mode:
                 logger.debug(f"Resuming downloading of {download_path} from {current_size}")
@@ -395,7 +393,7 @@ def _download_to_temp(logger, dry_run, icloud, photo, download_path, version, si
                         return False
                     # The response ended before the size in its Content-Range (iCloud sends one on
                     # every download); ask for the rest while that brings more data, otherwise keep
-                    # the partial file for the next run
+                    # the partial file only until the private writer exits
                     downloaded_size = os.path.getsize(temp_download_path)
                     total_size = content_range_total(photo_response)
                     if downloaded_size > current_size:
@@ -407,7 +405,7 @@ def _download_to_temp(logger, dry_run, icloud, photo, download_path, version, si
                         )
                         continue
                     logger.error(
-                        "Could not download all of %s (%d of %d bytes); it will be resumed on the next run",
+                        "Could not download all of %s (%d of %d bytes); a later run will restart this file",
                         download_path,
                         downloaded_size,
                         total_size,
@@ -457,7 +455,7 @@ def _download_to_temp(logger, dry_run, icloud, photo, download_path, version, si
 
         except PyiCloudConnectionErrorException as error:
             # The request itself couldn't reach iCloud (#1347). Skip this file instead of
-            # ending the whole run; a partial file stays and is resumed on the next run
+            # ending the whole run. A later run uses a new private file.
             logger.error("Could not connect to iCloud to download %s: %s", download_path, error)
             break
 
@@ -489,15 +487,16 @@ def _download_to_temp(logger, dry_run, icloud, photo, download_path, version, si
                 error.expected_size,
             )
             if error.remove_error is not None:
-                # left in place it would be resumed past its end on every run
-                logger.error(
-                    "Could not remove %s, please remove it by hand: %s",
+                photojetty_stage.check_storage(error.remove_error)
+                logger.warning(
+                    "Could not remove %s; retrying during private staging cleanup: %s",
                     temp_download_path,
                     error.remove_error,
                 )
             break
 
         except OSError as error:
+            photojetty_stage.check_storage(error)
             logger.error(
                 "IOError while writing file to %s: %s. Skipping this file...",
                 download_path,

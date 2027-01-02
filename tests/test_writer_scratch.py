@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from app.scratch import init, recover
-from icloudpd.photojetty_stage import staging
+from icloudpd.photojetty_stage import StageState, current, staging
 
 
 class WriterScratch(unittest.TestCase):
@@ -45,7 +45,7 @@ class WriterScratch(unittest.TestCase):
             root = Path(tmp).resolve()
             with patch.dict(os.environ, PHOTOJETTY_STAGE_DB=str(root/'ledger')):
                 with staging(root,'.photojetty-','media.partial') as d:
-                    recover(db,[root],lambda: None)
+                    self.assertEqual(recover(db,[root],lambda: None), 1)
                     self.assertTrue((Path(d)/'media.partial').exists())
 
     def test_normal_exit_does_not_remove_foreign_entries(self):
@@ -54,3 +54,54 @@ class WriterScratch(unittest.TestCase):
                 mine = Path(d)/'my-file'
                 mine.write_text('mine')
             self.assertEqual(mine.read_text(),'mine')
+
+    def test_locked_leaf_preserves_original_failure_and_retries_only_registered_file(self):
+        with TemporaryDirectory() as tmp, sqlite3.connect(Path(tmp)/'ledger') as db:
+            init(db)
+            root = Path(tmp).resolve()
+            with patch.dict(os.environ, PHOTOJETTY_STAGE_DB=str(root/'ledger')):
+                with patch('os.unlink', side_effect=PermissionError('locked')):
+                    with self.assertLogs('icloudpd', level='WARNING') as logs:
+                        with self.assertRaisesRegex(RuntimeError, 'transfer'):
+                            with staging(root, '.photojetty-', 'media.partial') as folder:
+                                raise RuntimeError('transfer')
+                    self.assertIn(Path(folder).name, logs.output[0])
+                    self.assertEqual(recover(db, [root], lambda: None), 1)
+                    self.assertEqual(db.execute('SELECT count(*) FROM download_scratch').fetchone(), (1,))
+                    with self.assertRaises(PermissionError):
+                        recover(db, [root], unittest.mock.Mock(side_effect=PermissionError()))
+                self.assertEqual(recover(db, [root], lambda: None), 0)
+                self.assertFalse(Path(folder).exists())
+                self.assertFalse(db.execute('SELECT * FROM download_scratch').fetchall())
+
+    def test_replaced_stage_or_file_stays_pending_until_identity_restored(self):
+        for replace_directory in (True, False):
+            with self.subTest(directory=replace_directory), TemporaryDirectory() as tmp, \
+                    sqlite3.connect(Path(tmp)/'ledger') as db, \
+                    patch.dict(os.environ, PHOTOJETTY_STAGE_DB=str(Path(tmp)/'ledger')):
+                init(db)
+                root = Path(tmp).resolve()
+                status = StageState(managed=True)
+                token = current.set(status)
+                try:
+                    with self.assertLogs('icloudpd', level='WARNING') as logs:
+                        with staging(root, '.photojetty-', 'media.partial') as folder:
+                            original = Path(folder) if replace_directory else Path(folder)/'media.partial'
+                            saved = root/'saved'
+                            original.rename(saved)
+                            if replace_directory:
+                                original.mkdir(mode=0o700)
+                            foreign = Path(folder)/'media.partial'
+                            foreign.write_bytes(b'foreign')
+                    self.assertTrue(status.pending)
+                    self.assertIn('已被替换', logs.output[0])
+                    self.assertEqual(recover(db, [root], lambda: None), 1)
+                    self.assertEqual(foreign.read_bytes(), b'foreign')
+                    foreign.unlink()
+                    if replace_directory:
+                        original.rmdir()
+                    saved.rename(original)
+                    self.assertEqual(recover(db, [root], lambda: None), 0)
+                    self.assertFalse(Path(folder).exists())
+                finally:
+                    current.reset(token)

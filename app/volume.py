@@ -250,7 +250,7 @@ class Volume:
                         checkpoint()
                     guard()
 
-                # Permit the engine to resume partial downloads.
+                # Recover registered private staging files before inspecting the destination.
                 if before_inspect:
                     before_inspect(preflight)
                 target.inspect(preflight)

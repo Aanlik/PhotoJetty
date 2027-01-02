@@ -333,15 +333,23 @@ class Runner:
             self.db.execute("UPDATE runs SET stage='interrupted' WHERE stage='running'")
         self._prune_orphan_sessions()
 
-    def _remove_session_dir(self, generation: str | None) -> None:
-        if not generation or not _SESSION_DIR.fullmatch(generation):
-            return
-        if self.db.execute('SELECT 1 FROM sessions WHERE generation=?', (generation,)).fetchone():
-            return
-        path = self.state / generation
-        if path.is_symlink() or not path.is_dir():
-            return
-        shutil.rmtree(path, ignore_errors=True)
+    def _remove_session_dir(self, generation: str | None) -> bool:
+        if not generation:
+            return True
+        if not _SESSION_DIR.fullmatch(generation):
+            return False
+        try:
+            if self.db.execute('SELECT 1 FROM sessions WHERE generation=?', (generation,)).fetchone():
+                return True
+            path = self.state / generation
+            if path.is_symlink():
+                return False
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            return not path.exists()
+        except (OSError, sqlite3.Error):
+            return False
+        return True
 
     def _prune_orphan_sessions(self) -> None:
         active = {row[0] for row in self.db.execute('SELECT generation FROM sessions').fetchall() if row[0]}
@@ -823,13 +831,18 @@ class Runner:
         with ExitStack() as stack:
             # A former worker may have stopped between publication and temp cleanup.
             # The current root grant must still match before removing its pinned scratch file.
+            pending_scratch = 0
             def recover_writer(folder, check):
+                nonlocal pending_scratch
                 with self.lock:
-                    scratch.recover(self.db, [(active_volume.root/folder).absolute()], check)
+                    pending_scratch += scratch.recover(self.db, [(active_volume.root/folder).absolute()], check)
             job.scratch_db = str(self.state/'runtime.db')
             guards = [stack.enter_context(active_volume.target(f, task.identity, checkpoint=job.check,
                        before_inspect=lambda guard, folder=f: recover_writer(folder, guard)))
                       for f in folders]
+            if pending_scratch:
+                self.record_log(job, f'{pending_scratch} 个临时目录尚未核实，已保留记录，请检查目录内容和权限',
+                                level='warn', category='delete')
             def guard_all():
                 check_root()
                 for g in guards:
@@ -842,7 +855,7 @@ class Runner:
                 if job.action == 'backup':
                     with self.lock:
                         backup_conflicts.begin_scan(self.db,job.task_id or 'primary',task,job.id)
-                job.inventory = dict(db=str(self.state/'runtime.db'),run=job.id,volume=active_volume.check(),
+                job.inventory = dict(scratch_pending=bool(pending_scratch), db=str(self.state/'runtime.db'),run=job.id,volume=active_volume.check(),
                                      roots=[str((active_volume.root / f).absolute()) for f in folders])
                 if job.action=='backup' and task.advanced and task.advanced.has_destructive():
                     job.inventory['cleanup']=task.advanced.model_dump(exclude_defaults=True)

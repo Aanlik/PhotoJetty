@@ -3,6 +3,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import sqlite3
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -53,7 +54,14 @@ class TaskDeleteTests(unittest.TestCase):
                 self.assertTrue(client.get('/api/state').json()['others'][key]['linked'])
                 self.assertTrue((state/generation/'cookie').exists())
                 self.assertEqual(delete(key, other_version, 'task').status_code, 409)
-                res = delete(key, other_version, 'account')
+                original = Path.unlink
+                def fail_parked(path, *args, **kwargs):
+                    if path.name.startswith('.deleted-'):
+                        raise PermissionError()
+                    return original(path, *args, **kwargs)
+                with patch.object(Path, 'unlink', fail_parked):
+                    res = delete(key, other_version, 'account')
+                self.assertTrue(res.json()['cleanup_pending'])
                 self.assertEqual(res.status_code, 200, res.text)
                 self.assertEqual(client.get('/api/state').json()['others'], {})
                 self.assertFalse((state/generation).exists())
@@ -63,6 +71,13 @@ class TaskDeleteTests(unittest.TestCase):
                 with sqlite3.connect(state/'runtime.db') as db:
                     self.assertIsNone(db.execute('SELECT id FROM sessions').fetchone())
                     self.assertIsNone(db.execute('SELECT account_id FROM discovery_cache').fetchone())
+
+            parked, = state.glob('.deleted-*')
+            uncertain = state/('.deleted-' + 'f'*32)
+            uncertain.write_text('retain')
+            with TestClient(create(state, vol, engine=lambda *args: None, allow_http=True)):
+                self.assertFalse(parked.exists())
+                self.assertTrue(uncertain.exists())
 
     def test_delete_primary_revokes_cleanup_approvals_before_recreate(self):
         with TemporaryDirectory() as tmp:

@@ -41,16 +41,21 @@ export function TrialCleanupPanel({
   const [err, setErr] = useState("");
   const [logRunId, setLogRunId] = useState<string>("");
 
+  const [issues, setIssues] = useState<string[]>([]);
+
   async function scan() {
     setBusy(true);
     setErr("");
     setMsg("");
+    setIssues([]);
+    setItems(null);
+    setSelected({});
     try {
       const res = await api("trial-cleanup-preview", {});
       const list: TrialItem[] = res.items ?? [];
       setItems(list);
-      setSelected({});
-      setMsg(list.length ? `扫描到 ${list.length} 个已校验的试备份目录` : "当前没有可清理的试备份目录");
+      setIssues(res.issues ?? []);
+      setMsg(list.length ? `扫描到 ${list.length} 个已校验的试备份目录` : res.issues?.length ? "" : "当前没有可清理的试备份目录");
     } catch {
       setErr("扫描试备份目录失败，请检查存储挂载状态。");
     } finally {
@@ -72,11 +77,24 @@ export function TrialCleanupPanel({
       const res = await api("trial-cleanup", {
         items: chosen.map((i) => ({ root: i.root_id ?? "default", name: i.name, revision: i.revision })),
       });
-      setMsg(
-        `已清理 ${res.removed?.length ?? 0} 个目录，删除 ${res.freed_files ?? 0} 个文件，释放 ${fmtBytes(res.freed_bytes ?? 0)}`,
-      );
+      setMsg(res.removed?.length || res.freed_files
+        ? `已清理 ${res.removed?.length ?? 0} 个目录，删除 ${res.freed_files ?? 0} 个文件，释放 ${fmtBytes(res.freed_bytes ?? 0)}`
+        : "");
       if (res.skipped?.length) {
-        setErr(`有 ${res.skipped.length} 个目录未完成清理。目录可能已变化或无法读写，请重新扫描后核对剩余文件。`);
+        const partial = res.partial?.length ?? 0;
+        const failed: { root_id: string; count: number }[] = res.failed_roots ?? [];
+        const inaccessible = failed.map(({ root_id, count }) => {
+          const label = chosen.find((i) => (i.root_id ?? "default") === root_id)?.root_label;
+          return `「${label || root_id}」无法访问，跳过 ${count} 个目录。`;
+        });
+        const untouched = res.skipped.length - partial - failed.reduce((n, r) => n + r.count, 0);
+        setErr([
+          `有 ${res.skipped.length} 个目录未完成清理。`,
+          partial ? `其中 ${partial} 个目录已删除文件，仍需核对。` : "",
+          ...inaccessible,
+          partial && untouched > 0 ? `另有 ${untouched} 个目录未删除文件。` : "",
+          failed.length ? "请检查挂载和授权后重新扫描。" : "请核对剩余文件和存储权限后重试。",
+        ].join(""));
       }
       if (res.log_run_id) setLogRunId(res.log_run_id);
       const removedSet = new Set(
@@ -87,11 +105,13 @@ export function TrialCleanupPanel({
       try {
         const next = await api("trial-cleanup-preview", {});
         setItems(next.items ?? []);
+        setIssues(next.issues ?? []);
       } catch {
-        // Keep locally filtered list if post-cleanup rescan fails transiently.
+        setItems(null);
+        setIssues(["清理后无法刷新目录，请重新扫描。"]);
       }
     } catch {
-      setErr("清理失败（请确认没有正在运行的任务）。");
+      setErr("未能确认清理结果，请检查运行中的任务并重新扫描。");
     } finally {
       setBusy(false);
     }
@@ -119,6 +139,9 @@ export function TrialCleanupPanel({
       </div>
 
       {msg && <p className="status-note ok" role="status">{msg}</p>}
+      {issues.map((issue, index) => (
+        <p className="inline-error" role="alert" key={index}>{issue}</p>
+      ))}
       {err && <p className="inline-error" role="alert">{err}</p>}
 
       {items && items.length > 0 && (

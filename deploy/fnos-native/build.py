@@ -96,7 +96,7 @@ def main() -> None:
         (pkg / 'manifest').write_text(
             f"""appname               = {args.app_id}
 version               = {args.version}
-display_name          = PhotoJetty
+display_name          = PhotoJetty - iCloud 相册备份
 desc                  = {description}
 {changelog}platform              = x86
 os_min_version        = 1.2.1200
@@ -147,7 +147,7 @@ desktop_applaunchname = {args.app_id}.Application
                 {
                     '.url': {
                         f'{args.app_id}.Application': {
-                            'title': 'PhotoJetty',
+                            'title': 'iCloud 相册备份',
                             'icon': 'images/icon_{0}.png',
                             'type': 'iframe',
                             'gatewayPrefix': f'/app/{args.app_id}',

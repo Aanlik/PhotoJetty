@@ -1,6 +1,8 @@
 """Task TOMLs share a single Runner. Caller holds runner.lock for mutations."""
 from contextlib import closing
 import secrets
+import re
+import sqlite3
 import json
 
 from . import backup_conflicts
@@ -20,6 +22,10 @@ def task_alias(key):
 class Catalog:
     def __init__(self,root,runner,clock):
         self.root,self.runner,self.clock=root,runner,clock
+        runner.db.execute('CREATE TABLE IF NOT EXISTS deleted_configs(name TEXT PRIMARY KEY)')
+        for (name,) in runner.db.execute('SELECT name FROM deleted_configs').fetchall():
+            if re.fullmatch(r'\.deleted-[0-9a-f]{32}', name):
+                self._finish_delete(root / name)
         self.items={'primary':self._plan('primary',root/'config.toml')}
         for key,path in task_files(self.root):
             self.items[key]=self._plan(key,path)
@@ -129,6 +135,16 @@ class Catalog:
         self.items[key]=new
         return key
 
+    def _finish_delete(self, parked):
+        # Only committed deletions are queued; uncommitted files may be needed for recovery.
+        try:
+            parked.unlink(missing_ok=True)
+            with self.runner.db as db:
+                db.execute('DELETE FROM deleted_configs WHERE name=?', (parked.name,))
+        except (OSError, sqlite3.Error):
+            return False
+        return True
+
     def delete(self, plan, version, *, remove_account):
         """Remove a configured task, and unlink the account on its last task."""
         config = plan.config
@@ -151,6 +167,7 @@ class Catalog:
             try:
                 db.execute('BEGIN IMMEDIATE')
                 with db:
+                    db.execute('INSERT INTO deleted_configs VALUES(?)', (parked.name,))
                     for table in ('schedule_state', 'schedule_prior_resume', 'schedule_manual_pause'):
                         db.execute(f'DELETE FROM {table} WHERE task_id=?', (plan.task_id,))
                     backup_conflicts.revoke_cleanup_approvals(db, plan.task_id)
@@ -166,9 +183,8 @@ class Catalog:
                 raise
             if plan.task_id != 'primary':
                 del self.items[plan.task_id]
-            parked.unlink()
-            if remove_account:
-                self.runner._remove_session_dir(generation)
+            session_removed = not remove_account or self.runner._remove_session_dir(generation)
+            return not self._finish_delete(parked) or not session_removed
 
     def account_targets(self,identity,generation,kind):
         targets=[]

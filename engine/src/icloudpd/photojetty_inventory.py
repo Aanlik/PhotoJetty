@@ -9,6 +9,7 @@ import sqlite3
 import stat
 
 from icloudpd.photojetty_mov import timestamp_fields
+from icloudpd.photojetty_stage import check_storage
 
 active = ContextVar("photojetty_inventory", default=None)
 published = ContextVar("photojetty_published", default=None)
@@ -73,9 +74,9 @@ class Inventory:
                               (self.run,)).fetchone()
         self.task, self.account, self.destination, self.settings = row
         rules = spec.get("cleanup") or {}
-        if bool(rules.get("auto_delete")) == bool(rules.get("prune_orphans")):
-            # No single local rule is active. Never carry an older baseline across this run.
-            self.db.execute("DELETE FROM cleanup_baseline WHERE task=?", (self.task,))
+        self.local_cleanup = bool(rules.get("auto_delete")) != bool(rules.get("prune_orphans"))
+        if not self.local_cleanup or spec.get("scratch_pending"):
+            self.invalidate_baseline()
         self.db.execute("UPDATE inventory_scan SET zone=? WHERE run=?",(encode(self.zone),self.run))
         self.db.execute("""UPDATE backup_conflict SET decision='changed',keep=0
                 WHERE task=? AND account=? AND decision IN ('open','keep','save','verify','mismatch')
@@ -104,9 +105,20 @@ class Inventory:
                             AND json_extract(excluded.observation,'$.reason')='transfer')) THEN 0 ELSE backup_conflict.archived END""",
                        (*self.scope,encode(observation),self.run))
 
+    def invalidate_baseline(self):
+        if not self.metadata_only:
+            self.db.execute("DELETE FROM cleanup_baseline WHERE task=?", (self.task,))
+
+    def absence_key(self, asset):
+        return encode([self.scope, self.zone, self.volume, self.settings, asset])
+
     def asset(self, photo):
         if self.metadata_only:
             return
+        # Positive sightings refute absence even if this pass never reaches cleanup.
+        if self.local_cleanup:
+            self.db.execute("DELETE FROM cleanup_absence WHERE identity=?",
+                            (self.absence_key(photo._asset_record.get("recordName")),))
         self.db.execute("INSERT OR REPLACE INTO inventory_asset VALUES(?,?,?,?,?)",
                         (self.run,encode(self.zone),photo._asset_record.get('recordName'),photo.id,
                          photo._asset_record.get('recordChangeTag')))
@@ -441,7 +453,8 @@ class Inventory:
                     return str(dest),False,None
             finally:
                 os.close(fd)
-        except OSError:
+        except OSError as error:
+            check_storage(error)
             return path,False,obs
         finally:
             if state not in ('saved','verified'):
@@ -481,5 +494,8 @@ def write_sidecar(logger, path, record, size, *, media_proof=None):
             if f.read(len(content)+1)!=content or stamp(path)!=before:
                 return 'xmp_preserved',before
         return 'existing',before
-    except (OSError,ValueError):
+    except OSError as error:
+        check_storage(error)
+        return 'xmp',None
+    except ValueError:
         return 'xmp',None

@@ -1,6 +1,7 @@
-"""PhotoJetty contracts exercised with the upstream 1.37.0 fixture suite."""
+"""PhotoJetty contracts exercised with the upstream 1.37.1 fixture suite."""
 import base64
 import json
+import logging
 import os
 from pathlib import Path
 from unittest import mock
@@ -9,6 +10,9 @@ import pytest
 from requests import Response
 from requests.exceptions import ChunkedEncodingError
 
+from icloudpd.base import _process_all_users_once
+from icloudpd.cli import parse
+from icloudpd.status import StatusExchange
 from pyicloud_ipd.exceptions import PyiCloudAPIResponseException
 from pyicloud_ipd.session import PyiCloudSession
 from tests.test_autodelete_integration import library
@@ -35,6 +39,29 @@ def test_returned_asset_without_master_is_a_failed_listing(tmp_path, monkeypatch
     result = json.loads(summary.read_text())
     assert not result["listing_complete"]
     assert result["assets_scanned"] == result["assets_failed"] == 1
+
+
+def test_sign_in_interruption_never_consumes_download_retries(tmp_path, monkeypatch):
+    config, users = parse(["--username", "test@example.invalid", "--directory", str(tmp_path),
+                           "--password-provider", "console", "--mfa-provider", "console"])
+    summary = tmp_path / "summary.json"
+    monkeypatch.setenv("PHOTOJETTY_SUMMARY_PATH", str(summary))
+    login = mock.Mock(side_effect=ChunkedEncodingError("interrupted sign-in"))
+    monkeypatch.setattr("icloudpd.base.authenticator", login)
+    read, write = os.pipe()
+    try:
+        monkeypatch.setenv("PHOTOJETTY_RETRY_FD", str(write))
+        with mock.patch("icloudpd.base.time.sleep") as delay:
+            assert _process_all_users_once(config, users, logging.getLogger(__name__),
+                                           StatusExchange()) == 1
+        login.assert_called_once()
+        delay.assert_not_called()
+    finally:
+        os.close(write)
+        os.close(read)
+    result = json.loads(summary.read_text())
+    assert not result["listing_complete"]
+    assert result["assets_scanned"] == 0
 
 
 def test_retry_keeps_run_wide_download_counts(tmp_path, monkeypatch, media_writer):
